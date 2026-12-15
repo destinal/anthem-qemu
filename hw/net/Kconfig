@@ -224,6 +224,12 @@ config IWL_AX200
     depends on PCI
     select ANX_WIFI_AP
 
+config IWL_9000
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+    select ANX_WIFI_AP
+
 config YUKON_PCI_EXPRESS
     bool
     default y if PCI_DEVICES || PCIE_DEVICES
