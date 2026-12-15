@@ -23,6 +23,9 @@ PORTS = {0x6A: "GPIO community 4", 0x6B: "GPIO community 3", 0x6C: "GPIO communi
 KNOWN = {("io", 0x80): "POST code", ("io", 0x2FF): "COM2 (probe)", ("io", 0x2F9): "COM2 (probe)",
          ("io", 0x3E9): "COM3 (probe)", ("io", 0x2E9): "COM4 (probe)", ("mem", 0xFED40000): "TPM (probe)",
          ("io", 0x1830): "SMI_EN", ("io", 0x1834): "SMI_STS", ("io", 0x1850): "PM2_CNT", ("io", 0x1814): "C3 entry",
+         ("mem", 0xFE03401C): "LPSS UART (macOS's kernel looks for one)",
+         ("mem", 0xFE03601C): "LPSS UART (macOS's kernel looks for one)", ("mem", 0xFE001800): "PWRM +0x1800",
+         ("io", 0x4E): "a second Super I/O (probe)", ("io", 0x4F): "a second Super I/O (probe)",
          ("io", 0x1815): "C6 entry", ("io", 0x1816): "C7 entry"}
 
 
