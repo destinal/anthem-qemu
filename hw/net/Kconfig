@@ -64,6 +64,12 @@ config IGC_PCI_EXPRESS
     default y if PCI_DEVICES || PCIE_DEVICES
     depends on PCI_EXPRESS && MSI_NONBROKEN
 
+config I210_PCI_EXPRESS
+    bool
+    default y if PCI_DEVICES || PCIE_DEVICES
+    depends on PCI_EXPRESS && MSI_NONBROKEN
+    select IGB_PCI_EXPRESS
+
 config RTL8139_PCI
     bool
     default y if PCI_DEVICES

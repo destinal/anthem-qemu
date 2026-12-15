@@ -288,6 +288,9 @@ i219_flash_cycle(int cycle, uint32_t addr, int count, uint32_t data, bool ok) "f
 igb_write_config(uint32_t address, uint32_t val, int len) "CONFIG write 0x%"PRIx32", value: 0x%"PRIx32", len: %"PRId32
 igbvf_write_config(uint32_t address, uint32_t val, int len) "CONFIG write 0x%"PRIx32", value: 0x%"PRIx32", len: %"PRId32
 
+# i210.c
+i210_phy(const char *op, uint16_t page, uint32_t reg, uint32_t val) "PHY %s page %u reg %u = 0x%x"
+
 # igb_core.c
 igb_core_mdic_read(uint32_t addr, uint32_t data) "MDIC READ: PHY[%u] = 0x%x"
 igb_core_mdic_read_unhandled(uint32_t addr) "MDIC READ: PHY[%u] UNHANDLED"
