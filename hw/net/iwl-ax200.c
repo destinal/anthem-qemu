@@ -100,6 +100,8 @@ typedef struct RxQ {
     GQueue pending;         /* GByteArray packets waiting for a free RB */
 } RxQ;
 
+#define IWL_WRPTR_MOD 256       /* TX write pointers wrap here */
+
 typedef struct TxQ {
     bool valid;
     uint64_t tfd_ba;
@@ -1277,8 +1279,8 @@ static void handle_cmd(IwlState *s, const IwlHcmd *c)
     }
 }
 
-/* reads one TFD and the buffers it points to, and hands the host command in them to handle_cmd */
-static void tfd_gather(IwlState *s, TxQ *q, uint32_t slot, GByteArray *buf)
+/* reads one TFD and appends the buffers it points to; returns the number of buffers (TBs) the TFD lists */
+static unsigned tfd_gather(IwlState *s, TxQ *q, uint32_t slot, GByteArray *buf)
 {
     PCIDevice *pd = PCI_DEVICE(s);
     uint8_t tfd[IWL_TFD_SIZE];
@@ -1298,6 +1300,29 @@ static void tfd_gather(IwlState *s, TxQ *q, uint32_t slot, GByteArray *buf)
         p = buf->data + buf->len - len;
         pci_dma_read(pd, addr, p, len);
     }
+    return ntbs;
+}
+
+/*
+ * The byte-count table: one le16 per TFD of a data queue, which the scheduler uses to fetch the TFD and to size the
+ * transmission.  Bits 0-11 are the length of the 802.11 frame (the TX command's len: header and payload, without
+ * the command, the padding, or the CCMP header) in dwords, rounded up.  Bits 12-15 are how many 64-byte chunks of the
+ * TFD itself are in use, minus one.  This model finds the frame through the TFD and does not need the table, so
+ * check it: a driver that gets it wrong works here and not on a card.
+ */
+static bool byte_count_ok(IwlState *s, int qid, TxQ *q, uint32_t slot, unsigned flen, unsigned ntbs)
+{
+    uint16_t want = DIV_ROUND_UP(flen, 4) | ((DIV_ROUND_UP(2 + ntbs * 10, 64) - 1) << 12);
+    uint16_t got;
+
+    pci_dma_read(PCI_DEVICE(s), q->bc_ba + slot * sizeof(got), &got, sizeof(got));
+    got = le16_to_cpu(got);
+    if (got == want) {
+        return true;
+    }
+    qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: txq %d: byte-count entry %u is 0x%04x, should be 0x%04x for a %u-byte "
+                  "frame in %u TBs; frame not sent\n", qid, slot, got, want, flen, ntbs);
+    return false;
 }
 
 static void txq_process_cmd(IwlState *s, TxQ *q, uint32_t slot)
@@ -1344,10 +1369,11 @@ static void txq_process_frame(IwlState *s, int qid, TxQ *q, uint32_t slot)
     IwlTxResp r = {};
     IwlKey *key = NULL;
     g_autofree uint8_t *frame = NULL;
-    unsigned hdrlen, pad, flen, sta;
+    unsigned hdrlen, pad, flen, sta, ntbs;
     uint16_t seq, offload;
+    bool sent;
 
-    tfd_gather(s, q, slot, buf);
+    ntbs = tfd_gather(s, q, slot, buf);
     if (buf->len < cmd_end) {
         qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: txq %d: TFD %u with %u bytes\n", qid, slot, buf->len);
         return;
@@ -1363,6 +1389,7 @@ static void txq_process_frame(IwlState *s, int qid, TxQ *q, uint32_t slot)
                       qid, hdrlen, flen, buf->len);
         return;
     }
+    sent = byte_count_ok(s, qid, q, slot, flen, ntbs);
     frame = g_malloc(flen + IEEE80211_CCMP_HDR_LEN);
     memcpy(frame, buf->data + cmd_end, hdrlen);
     memcpy(frame + hdrlen, buf->data + cmd_end + hdrlen + pad, flen - hdrlen);
@@ -1407,12 +1434,14 @@ static void txq_process_frame(IwlState *s, int qid, TxQ *q, uint32_t slot)
     r.ra_tid = (sta << 4) | (q->tid & 0xf);
     r.frame_ctrl = cpu_to_le16(lduw_le_p(frame));
     r.tx_queue = cpu_to_le16(qid);
-    r.status = cpu_to_le16(ap_acks(s, frame) ? TX_STATUS_SUCCESS : TX_STATUS_FAIL_LONG_LIMIT);
+    r.status = cpu_to_le16(sent && ap_acks(s, frame) ? TX_STATUS_SUCCESS : TX_STATUS_FAIL_LONG_LIMIT);
     r.sequence = r.seq_ctl;
     r.scd_ssn = cpu_to_le32((slot + 1) & (q->size - 1));
     rx_packet(s, 0, LEGACY_GROUP, TX_CMD, seq, &r, sizeof(r));
 
-    ap_rx(s, frame, flen, key, offload & TX_CMD_OFFLD_L4_EN);
+    if (sent) {
+        ap_rx(s, frame, flen, key, offload & TX_CMD_OFFLD_L4_EN);
+    }
 }
 
 static void txq_kick(IwlState *s, int qid)
@@ -1617,7 +1646,19 @@ static void iwl_write(void *opaque, hwaddr a, uint64_t val, unsigned size)
         int q = (v >> 16) & 0x1ff;
 
         if (q < NUM_TXQ) {
-            s->txq[q].wr = v & 0xffff;
+            /*
+             * The pointer counts modulo 256 whatever the queue's size (iwlwifi's max_tfd_queue_size for this family),
+             * so one that wraps at a smaller ring's size looks like a jump far ahead: more TFDs than the ring has.
+             */
+            unsigned wr = v & 0xffff, pending = (wr - s->txq[q].rd) & (IWL_WRPTR_MOD - 1);
+
+            if (s->txq[q].valid && (wr >= IWL_WRPTR_MOD || pending > s->txq[q].size)) {
+                qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: txq %d: write pointer %u with the read pointer at %u: the "
+                              "ring has %u TFDs and the pointers wrap at %u; ignored\n", q, wr,
+                              s->txq[q].rd & (IWL_WRPTR_MOD - 1), s->txq[q].size, IWL_WRPTR_MOD);
+                return;
+            }
+            s->txq[q].wr = wr;
             qemu_bh_schedule(s->bh);
         }
         return;
