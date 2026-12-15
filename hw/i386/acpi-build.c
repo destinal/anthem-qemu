@@ -2247,8 +2247,7 @@ static void acpi_build_update(void *build_opaque)
     AcpiBuildState *build_state = build_opaque;
     AcpiBuildTables tables;
 
-    /* the firmware reads the tables: devices with a late identity show it */
-    pci_identity_firmware_done();
+    pci_identity_tables_read();
 
     /* No state to update or already patched? Nothing to do. */
     if (!build_state || build_state->patched) {

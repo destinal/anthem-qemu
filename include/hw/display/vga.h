@@ -24,4 +24,7 @@ extern enum vga_retrace_method vga_retrace_method;
 
 #define TYPE_VGA_MMIO "vga-mmio"
 
+/* told, if set, when a guest switches a Bochs-style display mode on: its display driver has found the device */
+extern void (*vga_mode_set_hook)(void);
+
 #endif

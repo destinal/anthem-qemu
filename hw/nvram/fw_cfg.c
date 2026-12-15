@@ -268,7 +268,7 @@ static inline uint32_t fw_cfg_max_entry(const FWCfgState *s)
 
 static int fw_cfg_select(FWCfgState *s, uint16_t key)
 {
-    int arch, ret;
+    int arch, ret, file;
     FWCfgEntry *e;
 
     s->cur_offset = 0;
@@ -283,6 +283,11 @@ static int fw_cfg_select(FWCfgState *s, uint16_t key)
         e = &s->entries[arch][key & FW_CFG_ENTRY_MASK];
         if (e->select_cb) {
             e->select_cb(e->callback_opaque);
+        }
+        file = (key & FW_CFG_ENTRY_MASK) - FW_CFG_FILE_FIRST;
+        if (s->watch_cb && !arch && file >= 0 && file < be32_to_cpu(s->files->count) &&
+            !strcmp(s->files->f[file].name, s->watch_file)) {
+            s->watch_cb();
         }
     }
 
@@ -905,6 +910,12 @@ void fw_cfg_add_file(FWCfgState *s,  const char *filename,
                      void *data, size_t len)
 {
     fw_cfg_add_file_callback(s, filename, NULL, NULL, NULL, data, len, true);
+}
+
+void fw_cfg_watch_file(FWCfgState *s, const char *filename, void (*cb)(void))
+{
+    s->watch_file = filename;
+    s->watch_cb = cb;
 }
 
 void *fw_cfg_modify_file(FWCfgState *s, const char *filename,

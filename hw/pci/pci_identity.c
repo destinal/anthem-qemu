@@ -16,7 +16,7 @@ typedef struct Patch {
 } Patch;
 
 static GPtrArray *patches;
-static bool late_shown;
+static bool late_shown, tables_read;
 
 static void patch_show(Patch *p)
 {
@@ -42,12 +42,17 @@ static void identity_reset(void *opaque)
             patch_hide(p);
         }
     }
-    late_shown = false;
+    late_shown = tables_read = false;
+}
+
+void pci_identity_tables_read(void)
+{
+    tables_read = true;
 }
 
 void pci_identity_firmware_done(void)
 {
-    if (!patches || late_shown) {
+    if (!patches || late_shown || !tables_read) {
         return;
     }
     late_shown = true;

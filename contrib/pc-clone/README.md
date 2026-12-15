@@ -43,7 +43,7 @@ the only thing that is not the PC's. Memory and processors come from the bundle 
 | _PRT | the virtual INTx lines are wired as the table says |
 | SMI | the two ACPI commands work. Every other command is noted and does nothing: the SMI handler is not recorded |
 | PCI functions | QEMU's closest model at the same address, with the recorded IDs, revision, class, subsystem. No model: `pci-recorded-stub`, the recorded config space and registers that only remember |
-| host bridge, graphics | show their IDs only once the firmware has read the ACPI tables: OVMF looks for QEMU's |
+| host bridge, graphics | show their IDs only once the firmware has set a display mode: OVMF looks for QEMU's |
 | chipset registers (PCR, PWRM, MCHBAR, ..) | remember what is written, read zero or the few values that are known; every access is noted |
 | embedded controller, Super I/O | small models: the EC's protocol over 256 zeros, the Super I/O's configuration ports |
 | processor | the nearest QEMU model with the real family, model, stepping, name and CPUID clock leaves (0x15, 0x16) |

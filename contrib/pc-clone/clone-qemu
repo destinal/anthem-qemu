@@ -7,7 +7,7 @@ It takes an ordinary q35 command line, Anthem's for one (a machine's setting qem
 where the real machine has them: the disk becomes the machine's NVMe or SATA disk, the network card its card, the
 USB controller its controller, the sound card its codec, the display the card in its graphics slot. A
 virtio-serial device (Anthem's adb) goes behind a root port the real machine has nothing in: it is the one thing
-the real machine does not have. PC_CLONE_PRINT=1 prints the command line and runs nothing.
+the real machine does not have. PC_CLONE_WAV=FILE: what the sound device plays goes into FILE. PC_CLONE_PRINT=1 prints the command line and runs nothing.
 
 SPDX-License-Identifier: GPL-2.0-or-later
 """
@@ -102,11 +102,14 @@ def main():
         devs += ["-device", text(driver, p)]
         if role == "sound":
             a = connect.get("sound", {}).get("audiodev")
-            if not a:
+            if os.environ.get("PC_CLONE_WAV"):
+                a = "clonewav"
+                devs += ["-audiodev", text("wav", {"id": a, "path": os.environ["PC_CLONE_WAV"]})]
+            elif not a:
                 a = "clonesilent"
                 devs += ["-audiodev", "none,id=" + a]
             codec = dict(d.get("codec") or {"driver": "hda-output"})
-            devs += ["-device", text(codec.pop("driver"), {**codec, "bus": p["id"] + ".0", "audiodev": a})]
+            devs += ["-device", text(codec.pop("driver"), {"id": "codec", **codec, "bus": p["id"] + ".0", "audiodev": a})]
     if "disk" in connect:
         # no NVMe disk in the machine: its SATA controller
         devs += ["-device", text("ide-hd", {"bus": "sata.0", **connect["disk"]})]

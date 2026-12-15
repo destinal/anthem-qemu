@@ -34,8 +34,10 @@
 #include "hw/acpi/ich9.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/loader.h"
+#include "hw/display/vga.h"
 #include "hw/i386/pc-clone.h"
 #include "hw/i386/pc.h"
+#include "hw/nvram/fw_cfg.h"
 #include "hw/misc/pci_recorded_stub.h"
 #include "hw/pci/pci_bus.h"
 #include "hw/pci/pci_identity.h"
@@ -865,6 +867,13 @@ static void clone_realize(DeviceState *dev, Error **errp)
     clone_pm(s, qdict_get_qdict(conf, "pm"));
     clone_board(s, conf);
     pci_recorded_stub_note = stub_note;
+    /*
+     * The ACPI tables are read at the end of PCI enumeration, when the firmware's display driver has not looked for
+     * QEMU's VGA yet. The first display mode after that says it has found it. Without a display the boot order says
+     * so, which OVMF also looks at at its very start.
+     */
+    vga_mode_set_hook = pci_identity_firmware_done;
+    fw_cfg_watch_file(X86_MACHINE(pcms)->fw_cfg, "bootorder", pci_identity_firmware_done);
     qemu_register_reset(clone_reset, s);
 }
 
