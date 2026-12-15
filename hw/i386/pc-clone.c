@@ -7,6 +7,7 @@
  *
  *   tables     the machine's own ACPI tables, presented in place of the generated ones
  *   memory     firmware memory the tables name by address: RAM at that address, reserved in the memory map
+ *   reserved   other ranges the memory map reserves
  *   pm         where the tables expect the ACPI registers, and the commands that switch ACPI on and off
  *   irq        the interrupt input of each PCI slot and pin, as the tables' _PRT has it
  *   registers  blocks of chipset registers nothing models: they keep what is written, read as given or as zero
@@ -842,6 +843,18 @@ static void clone_realize(DeviceState *dev, Error **errp)
     memory_region_init_io(&s->bg_io, OBJECT(s), &bg_io_ops, s, "clone-nothing-io", 0x10000);
     memory_region_add_subregion_overlap(get_system_io(), 0, &s->bg_io, -100);
 
+    if (qdict_haskey(conf, "reserved")) {
+        const QListEntry *e;
+
+        /* [base, size]: ranges without RAM that the machine's memory map reserves */
+        QLIST_FOREACH_ENTRY(qdict_get_qlist(conf, "reserved"), e) {
+            QList *r = qobject_to(QList, qlist_entry_obj(e));
+            const QListEntry *x = qlist_first(r);
+
+            e820_add_entry(qnum_get_uint(qobject_to(QNum, qlist_entry_obj(x))),
+                           qnum_get_uint(qobject_to(QNum, qlist_entry_obj(qlist_next(x)))), E820_RESERVED);
+        }
+    }
     if (!clone_tables(s, qdict_get_qlist(conf, "tables"), errp) ||
         !clone_memory(s, qdict_get_qlist(conf, "memory"), errp) ||
         !clone_config(s, qdict_get_qlist(conf, "config"), errp) ||

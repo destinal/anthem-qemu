@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""What Linux on the clone sees against the profile of the real machine.
+
+    clone-compare PROFILE BUNDLE RECORD       RECORD: what the test guest wrote (guest/init)
+
+A difference is the clone's fault unless it is named as meant.
+SPDX-License-Identifier: GPL-2.0-or-later
+"""
+import glob
+import os
+import re
+import sys
+
+
+def rd(*p):
+    try:
+        return open(os.path.join(*p), "rb").read()
+    except OSError:
+        return None
+
+
+def text(*p):
+    return (rd(*p) or b"").decode("latin-1")
+
+
+def main():
+    P, B, R = sys.argv[1:4]
+    bad = 0
+
+    def line(ok, what, detail=""):
+        nonlocal bad
+        bad += not ok
+        print("%s %s%s" % ("  ok  " if ok else "DIFFER", what, ": " + detail if detail else ""))
+
+    print("== ACPI tables, as the guest reads them")
+    real = {os.path.basename(f)[:-4]: rd(f) for f in glob.glob(os.path.join(P, "acpi", "*.dat"))}
+    static = {k: v for k, v in real.items() if not k.startswith("dyn-")}
+    # the firmware may hand the SSDTs out in another order: compare by content
+    guest = {f: rd(R, "acpi", f) for f in os.listdir(os.path.join(R, "acpi")) if f != "dynamic"}
+    pool = dict(guest)
+    for name, data in sorted(static.items()):
+        hit = [g for g, d in pool.items() if d == data]
+        near = [g for g, d in pool.items() if d and d[:4] == data[:4] and len(d) == len(data) and d[10:28] == data[10:28]]
+        if hit:
+            pool.pop(hit[0])
+            line(True, name, "identical")
+        elif near:
+            d = pool.pop(near[0])
+            n = [i for i in range(len(d)) if d[i] != data[i]]
+            meant = name in ("FACP", "APIC", "FACS") or len(n) <= 5
+            line(meant, name, "%d bytes of %d differ (%s)" % (len(n), len(d), "at " + " ".join("%x" % i for i in n[:8])))
+        else:
+            print("  --   %s: not shown" % name)
+    for g in pool:
+        print("  ++   %s: only in the clone" % g)
+    dyn = {v[16:24].strip(b"\0"): v for k, v in real.items() if k.startswith("dyn-")}
+    got = [rd(f) for f in glob.glob(os.path.join(R, "acpi", "dynamic", "*"))]
+    for name, v in sorted(dyn.items()):
+        print("  %s   dynamic %s" % ("ok" if v in got else "--", name.decode()))
+
+    print("== PCI functions")
+    rows = {}
+    for l in text(R, "pci.txt").split("\n"):
+        w = l.split()
+        if w:
+            rows[w[0][5:]] = l
+    for f in sorted(glob.glob(os.path.join(P, "pci", "*.config"))):
+        n = os.path.basename(f)[:-7].replace("0000:", "")
+        a, b = rd(f), rd(R, "pci", "0000:" + n + ".config")
+        if b is None:
+            line(False, n, "missing")
+            continue
+        d = [w for w, (o, k) in {"id": (0, 4), "revision/class": (8, 4), "header": (14, 1), "pin": (0x3D, 1),
+                                 "subsystem": (0x2C, 4)}.items()
+             if a[o:o + k] != b[o:o + k] and not (w == "subsystem" and a[14] & 127)]
+        m = re.search(r"irq=(\d+) driver=(\S*) acpi=(\S*)", rows.get(n, ""))
+        line(not d, n, "%04x:%04x driver %s, %s%s" % (int.from_bytes(a[0:2], "little"), int.from_bytes(a[2:4], "little"),
+                                                     m[2] or "none", m[3] or "no ACPI node", "; " + ", ".join(d) if d else ""))
+    for n in sorted(set(rows) - {os.path.basename(f)[:-7].replace("0000:", "") for f in glob.glob(os.path.join(P, "pci", "*.config"))}):
+        print("  ++   %s" % rows[n])
+
+    print("== ACPI devices")
+
+    def devs(t):
+        out = {}
+        for l in t.split("\n"):
+            m = re.match(r"(\S+) hid=(\S*) adr=(\S*) node=(\S*)(?: status=(\S*))?", l)
+            if m:
+                out[m[1]] = m.groups()
+        return out
+    a, b = devs(text(P, "acpi-devices.txt")), devs(text(R, "acpi-devices.txt"))
+    line(set(a) == set(b), "namespace", "%d devices on the machine, %d on the clone" % (len(a), len(b)))
+    for n in sorted(set(a) ^ set(b)):
+        print("         %s only on the %s" % (n, "machine" if n in a else "clone"))
+    # bound to something: PCI and USB names depend on drivers, so only whether there is a node
+    diff = [n for n in sorted(set(a) & set(b)) if bool(a[n][3]) != bool(b[n][3])]
+    line(not diff, "bound devices", " ".join("%s(%s)" % (n, "machine" if a[n][3] else "clone") for n in diff))
+
+    print("== memory and ports the tables give out")
+    for f, pat in (("iomem.txt", r"^\s*([0-9a-f]+-[0-9a-f]+) : (PNP\S+|INT\S+|PCI Bus 0000:00|HPET.*|PCI ECAM.*|IOAPIC.*)"),
+                   ("ioports.txt", r"^\s*([0-9a-f]+-[0-9a-f]+) : (PNP\S+|INT\S+|PCI Bus 0000:00|ACPI.*|iTCO.*|rtc.*|EC .*)")):
+        x, y = (set(re.findall(pat, text(D, f), re.M)) for D in (P, R))
+        line(x == y, f, "%d of %d the same" % (len(x & y), len(x)))
+        for r, w in sorted(x - y):
+            print("         only on the machine: %s %s" % (r, w))
+        for r, w in sorted(y - x):
+            print("         only on the clone:   %s %s" % (r, w))
+    print("%d differences" % bad)
+
+
+if __name__ == "__main__":
+    main()

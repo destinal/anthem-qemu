@@ -56,8 +56,9 @@ def le(b, off, n):
 
 class Pci:
     def __init__(self, folder, path):
-        base = os.path.basename(path)[:-len(".config")]
-        self.name = base[5:] if base.startswith("0000:") else base
+        # 0000-00-1f.0.config, or with the colons Linux has
+        base = re.sub(r"^([0-9a-f]{4})[:-]([0-9a-f]{2})[:-]", r"\1:\2:", os.path.basename(path)[:-len(".config")])
+        self.name = base[5:]
         self.bus = int(self.name[0:2], 16)
         self.dev, self.fn = int(self.name[3:5], 16), int(self.name[6], 16)
         self.path = path
@@ -155,7 +156,12 @@ def main():
     for d in ("tables", "memory", "pci", "dsl"):
         os.makedirs(os.path.join(B, d))
 
-    pci = [Pci(P, f) for f in sorted(glob.glob(os.path.join(P, "pci", "*.config")))]
+    about = os.path.join(P, "profile.json")
+    if os.path.exists(about) and json.load(open(about)).get("format") != 1:
+        die("this profile has another format than 1: a newer clone-prepare is needed")
+    pci = [Pci(P, f) for f in sorted(glob.glob(os.path.join(P, "pci", "0000[:-]*.config")))]
+    if not any(p.name == "00:00.0" for p in pci):
+        die("%s has no PCI config spaces" % P)
     for p in pci:
         shutil.copy(p.path, os.path.join(B, "pci", p.name + ".config"))
     host = next(p for p in pci if p.name == "00:00.0")
@@ -341,6 +347,8 @@ def main():
         board["superio"] = {"port": asl.names["SP1O"], "id": 0xD428}
     json.dump({"version": 1, "tables": order, **board,
                "memory": [{"base": ram_end, "size": tolud - ram_end, "load": load}],
+               # what the machine's map reserves above the PCI window; the firmware adds ECAM, APIC and ROM itself
+               "reserved": [[a, b - a] for a, b, t in e820 if t == "Reserved" and 0xF0000000 <= a < 0xFEC00000],
                "pm": pm, "irq": irq, "registers": registers, "config": config},
               open(os.path.join(B, "clone.json"), "w"), indent=1)
 
@@ -365,9 +373,23 @@ def cpu(P):
     model = "Skylake-Client-v4" if {"avx2", "clflushopt"} <= flags else \
             "Haswell-noTSX" if "avx2" in flags else "IvyBridge"
     bits = re.match(r"(\d+) bits physical", info.get("address sizes", ""))
+    clock = ""
+    leaves = os.path.join(P, "cpuid.txt")
+    if os.path.exists(leaves):
+        leaf = {tuple(w[:2]): [int(x, 16) for x in w[2:]] for w in
+                (l.replace(":", "").split() for l in open(leaves) if not l.startswith("#")) if len(w) == 6}
+        a, b, c, _ = leaf.get(("00000015", "0"), [0] * 4)
+        if a and b:
+            # macOS takes the TSC's frequency from here on Skylake and later, and panics on a zero
+            hz = c or (24000000 if info["model"] not in ("92", "95") else 19200000)
+            clock += ",level=22,x-tsc-ratio-den=%d,x-tsc-ratio-num=%d,x-tsc-crystal-hz=%d,tsc-frequency=%d" % (
+                a, b, c, hz * b // a)
+        a, b, c, _ = leaf.get(("00000016", "0"), [0] * 4)
+        if a:
+            clock += ",x-freq-base-mhz=%d,x-freq-max-mhz=%d,x-freq-bus-mhz=%d" % (a, b, c)
     # with the real width OVMF puts its 64-bit PCI window where the tables have it
-    return "%s%s,family=%s,model=%s,stepping=%s,model-id=%s" % (
-        model, ",phys-bits=" + bits[1] if bits else "", info["cpu family"], info["model"], info["stepping"], info["model name"].replace(",", ",,"))
+    return "%s%s,family=%s,model=%s,stepping=%s,model-id=%s%s" % (
+        model, ",phys-bits=" + bits[1] if bits else "", info["cpu family"], info["model"], info["stepping"], info["model name"].replace(",", ",,"), clock)
 
 
 def smbios(P):
@@ -379,24 +401,40 @@ def smbios(P):
             4: {"Manufacturer": "manufacturer", "Version": "version"}}
     extra = {1: ["serial=CLONE-SYSTEM", "uuid=00000000-0000-4000-8000-00000000c10e"], 2: ["serial=CLONE-BOARD"],
              3: ["serial=CLONE-CHASSIS"], 4: ["sock_pfx=LGA"]}
-    out, seen = [], set()
-    for block in open(os.path.join(P, "smbios.txt")).read().split("\n\n"):
-        m = re.match(r"Handle \S+ DMI type (\d+)", block.strip())
-        if not m or int(m[1]) not in want or int(m[1]) in seen:
-            continue
-        t = int(m[1])
-        seen.add(t)
-        f = ["type=%d" % t]
-        for k, q in want[t].items():
-            v = re.search(r"^\t%s: (.*)$" % re.escape(k), block, re.M)
-            if v and "[removed]" not in v[1]:
-                f.append("%s=%s" % (q, v[1].strip().replace(",", ",,")))
-        r = re.search(r"Platform Firmware Revision: (\d+\.\d+)|BIOS Revision: (\d+\.\d+)", block)
-        if t == 0 and r:
-            f.append("release=" + (r[1] or r[2]))
-        if t == 0:
-            f.append("uefi=on")
-        out.append(",".join(f + extra.get(t, [])))
+    found = {}                          # type -> {name: value} of its first structure
+    if os.path.exists(os.path.join(P, "smbios.bin")):
+        # type -> offset of the string's number -> QEMU's name
+        at = {0: {4: "vendor", 5: "version", 8: "date"}, 1: {4: "manufacturer", 5: "product", 6: "version", 0x1A: "family"},
+              2: {4: "manufacturer", 5: "product", 6: "version"}, 3: {4: "manufacturer", 6: "version"},
+              4: {7: "manufacturer", 0x10: "version"}}
+        raw, i = open(os.path.join(P, "smbios.bin"), "rb").read(), 0
+        while i + 4 <= len(raw) and raw[i + 1] >= 4:
+            t, n, end = raw[i], raw[i + 1], raw.index(b"\0\0", i + raw[i + 1])
+            strings = raw[i + n:end].split(b"\0")
+            if t in at and t not in found:
+                found[t] = {q: strings[raw[i + o] - 1].decode("latin-1") for o, q in at[t].items()
+                            if o < n and 0 < raw[i + o] <= len(strings)}
+                if t == 0 and n > 0x15 and raw[i + 0x14] != 0xFF:
+                    found[t]["release"] = "%d.%d" % (raw[i + 0x14], raw[i + 0x15])
+            i = end + 2
+    else:
+        for block in open(os.path.join(P, "smbios.txt")).read().split("\n\n"):
+            m = re.match(r"Handle \S+ DMI type (\d+)", block.strip())
+            if not m or int(m[1]) not in want or int(m[1]) in found:
+                continue
+            f = found[int(m[1])] = {}
+            for k, q in want[int(m[1])].items():
+                v = re.search(r"^\t%s: (.*)$" % re.escape(k), block, re.M)
+                if v and "[removed]" not in v[1]:
+                    f[q] = v[1]
+            r = re.search(r"(?:Platform Firmware|BIOS) Revision: (\d+\.\d+)", block)
+            if int(m[1]) == 0 and r:
+                f["release"] = r[1]
+    out = []
+    for t, f in sorted(found.items()):
+        out.append(",".join(["type=%d" % t] + ["%s=%s" % (q, v.strip().replace(",", ",,")) for q, v in f.items()
+                                               if v.strip() and v != "REMOVED"]
+                            + (["uefi=on"] if t == 0 else []) + extra.get(t, [])))
     return out
 
 
@@ -419,7 +457,10 @@ def devices(pci):
             e = p.cap(0x10)
             speed = {1: "2_5", 2: "5", 3: "8", 4: "16"}.get(le(p.c, e + 12, 4) & 15, "8") if e else "8"
             width = (le(p.c, e + 12, 4) >> 4) & 0x3F if e else 1
-            d = dict(driver="pcie-root-port", id="rp%02x" % p.secondary, chassis=str(p.secondary), slot=str(i),
+            slotcap = le(p.c, e + 20, 4) if e else 0
+            d = dict(driver="pcie-root-port", id="rp%02x" % p.secondary, chassis=str(p.secondary),
+                     slot=str(slotcap >> 19 or 100 + i), hotplug="on" if slotcap & 0x40 else "off",
+                     power_controller_present="on" if slotcap & 2 else "off",
                      **{"x-speed": speed, "x-width": str(width)}, **where, **ident)
             if not any(q.bus == p.secondary for q in pci):
                 role = "free-port"
@@ -443,6 +484,8 @@ def devices(pci):
             d, role = dict(driver="ich9-intel-hda", id="hda", **where, **ident), "sound"
         elif p.cls == 0x0C05:
             d = dict(driver="ICH9-SMB", **where, **ident)
+            if p.vendor == 0x8086 and p.c[0x54]:
+                d["x-identity-copy"] = "50+8"   # where the TCO watchdog is, which Linux takes from here
         else:
             d = dict(driver="pci-recorded-stub", config="@pci/%s.config" % p.name, **where)
             if p.bars:

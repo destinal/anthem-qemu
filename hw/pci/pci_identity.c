@@ -106,6 +106,26 @@ bool pci_identity_apply(PCIDevice *d, const char *file, bool late, Error **errp)
     }
     pci_identity_patch(d, PCI_VENDOR_ID, c + PCI_VENDOR_ID, 4, late);
     pci_identity_patch(d, PCI_REVISION_ID, c + PCI_REVISION_ID, 4, late);
+    /* the multifunction bit; the type is the same, see above */
+    pci_identity_patch(d, PCI_HEADER_TYPE, c + PCI_HEADER_TYPE, 1, late);
+    /* a model that raises INTx needs its pin, so a recorded 0 is not taken over */
+    if (c[PCI_INTERRUPT_PIN]) {
+        pci_identity_patch(d, PCI_INTERRUPT_PIN, c + PCI_INTERRUPT_PIN, 1, late);
+    }
+    if (d->identity_copy) {
+        /* OFFSET+LENGTH[:OFFSET+LENGTH...], in hexadecimal */
+        g_auto(GStrv) l = g_strsplit(d->identity_copy, ":", -1);
+
+        for (unsigned i = 0; l[i]; i++) {
+            unsigned off, n;
+
+            if (sscanf(l[i], "%x+%x", &off, &n) != 2 || !n || off + n > len || off + n > pci_config_size(d)) {
+                error_setg(errp, "x-identity-copy: '%s' is not OFFSET+LENGTH in %s", l[i], file);
+                return false;
+            }
+            pci_identity_patch(d, off, c + off, n, late);
+        }
+    }
     if ((c[PCI_HEADER_TYPE] & 0x7f) == PCI_HEADER_TYPE_NORMAL) {
         pci_identity_patch(d, PCI_SUBSYSTEM_VENDOR_ID, c + PCI_SUBSYSTEM_VENDOR_ID, 4, late);
     } else {

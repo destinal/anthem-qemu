@@ -106,6 +106,7 @@ static const Property pci_props[] = {
     DEFINE_PROP_BIT("x-pcie-ext-tag", PCIDevice, cap_present,
                     QEMU_PCIE_EXT_TAG_BITNR, true),
     DEFINE_PROP_STRING("x-identity", PCIDevice, identity),
+    DEFINE_PROP_STRING("x-identity-copy", PCIDevice, identity_copy),
     DEFINE_PROP_BOOL("x-identity-late", PCIDevice, identity_late, false),
     { .name = "busnr", .info = &prop_pci_busnr },
 };

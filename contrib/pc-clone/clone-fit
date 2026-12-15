@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Checks the firmware variables of a profile without a virtual machine: runs its ACPI tables in acpiexec and compares
+what they say with what the real kernel found.
+
+    clone-fit PROFILE BUNDLE
+
+The firmware's variables (GNVS and others) are in memory that Linux does not let anybody read, so clone-prepare fills
+them from PROFILE/firmware-values.json and otherwise with zero. Each line here is a value to find: look the name up in
+BUNDLE/dsl, see which variable decides, and put it into firmware-values.json.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+"""
+import glob
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from amlrun import AmlRun  # noqa: E402
+
+
+def norm(p):
+    return ".".join(x.rstrip("_") or x for x in p.split("."))
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    P, B = sys.argv[1:]
+    tables = sorted(glob.glob(os.path.join(B, "dsl", "*.aml")), key=lambda f: (not f.endswith("DSDT.aml"), f))
+    aml = AmlRun(os.environ.get("ACPIEXEC", "acpiexec"), tables, json.load(open(os.path.join(B, "values.json"))))
+    log = aml.run(["namespace"])
+    stack, devices, with_sta, zones = [], set(), set(), []
+    for l in log.split("\n"):
+        m = re.match(r"^\s*(\d+)\s+(\w{4})\s+(\w+)", l)
+        if not m:
+            continue
+        stack = stack[:int(m[1])] + [m[2]]
+        path = "\\" + ".".join(stack)
+        if m[3] == "Device":
+            devices.add(path)
+        elif m[3] in ("Thermal", "ThermalZone"):
+            zones.append(path)
+        elif m[2] == "_STA":
+            with_sta.add("\\" + ".".join(stack[:-1]))
+    real = {}
+    for l in open(os.path.join(P, "acpi-devices.txt")):
+        m = re.match(r"(\\\S+) hid=(\S*) adr=(\S*) node=(\S*)", l)
+        if m and (not m[2].startswith("LNX") or m[2] == "LNXVIDEO"):
+            real[norm(m[1])] = m.groups()
+    for l in log.split("\n"):
+        if "Could not resolve symbol" in l:
+            print("a table needs a name that is not there:", re.search(r"\[(.+?)\]", l)[1])
+    mine = {norm(p): p for p in devices}
+    for p in sorted(set(real) - set(mine)):
+        print("only on the machine:", p, real[p][1])
+    for p in sorted(set(mine) - set(real)):
+        print("not on the machine: ", p) if p not in ("\\_SB", "\\_TZ") else None
+    sta = aml.evaluate([p + "._STA" for p in sorted(devices & with_sta)])
+    for n, p in sorted(mine.items()):
+        s = sta.get(p + "._STA") if p in with_sta else 15
+        if n in real and real[n][3] and not (s or 0) & 1:
+            print("in use on the machine, absent here (_STA %s): %s %s" % (s, n, real[n][1]))
+    hids = [p for n, p in mine.items() if n in real and real[n][1]]
+    got = aml.evaluate([p + "._HID" for p in hids])
+    for p in hids:
+        h = got[p + "._HID"]
+        if isinstance(h, int):
+            b = int.from_bytes(h.to_bytes(8, "little")[:4], "big")
+            h = "".join(chr(64 + (b >> s & 31)) for s in (26, 21, 16)) + "%04X" % (b & 0xFFFF)
+        if h and h != real[norm(p)][1] and not real[norm(p)][1].startswith("LNX"):
+            print("another _HID: %s is %s on the machine, %s here" % (p, real[norm(p)][1], h))
+    trips = [int(x) for x in re.findall(r"critical (-?\d+)", open(os.path.join(P, "thermal.txt")).read())] \
+        if os.path.exists(os.path.join(P, "thermal.txt")) else []
+    for z in zones:
+        v = aml.evaluate([z + "._CRT", z + "._TMP"])
+        crt, tmp = ((v[z + e] - 2732) / 10 if isinstance(v[z + e], int) else None for e in ("._CRT", "._TMP"))
+        print("%s: now %s C, critical %s C%s" % (z, tmp, crt, " (machine: %s)" % ", ".join(
+            "%g" % (t / 1000) for t in trips) if trips else ""))
+        if crt is not None and tmp is not None and tmp >= crt:
+            print("   A SYSTEM WOULD SWITCH OFF AT ONCE: the critical temperature comes from a variable that is zero")
+    print("%d devices compared" % len(set(mine) & set(real)))
+
+
+if __name__ == "__main__":
+    main()

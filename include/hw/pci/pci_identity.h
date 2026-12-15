@@ -9,7 +9,8 @@
 #include "hw/pci/pci_device.h"
 
 /*
- * Takes vendor, device, revision, class and subsystem from @file, a dump of a config space (sysfs "config").
+ * Takes vendor, device, revision, class, multifunction bit, interrupt pin and subsystem, and what the property
+ * x-identity-copy names, from @file, a dump of a config space (sysfs "config").
  * Capabilities, BARs and registers stay the model's own. With @late, only once the firmware has read the ACPI
  * tables: OVMF looks for QEMU's own IDs of the host bridge and the VGA device.
  */

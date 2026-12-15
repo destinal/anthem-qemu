@@ -190,6 +190,7 @@ struct PCIDevice {
 
     /* config space dump whose identity the device answers with, and whether only after the firmware (pci_identity.h) */
     char *identity;
+    char *identity_copy;
     bool identity_late;
 };
 
