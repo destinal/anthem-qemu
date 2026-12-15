@@ -379,3 +379,20 @@ canokey_handle_data_out(uint8_t ep_out, uint32_t out_len) "ep %d len %d"
 canokey_handle_data_in(uint8_t ep_in, uint32_t in_len) "ep %d len %d"
 canokey_realize(void)
 canokey_unrealize(void)
+
+# dev-rtl8153.c
+usb_rtl8153_reset(void) ""
+usb_rtl8153_link(int up) "link %d"
+usb_rtl8153_set_config(int cfg, int old) "configuration %d (was %d)"
+usb_rtl8153_set_interface(int iface, int alt_old, int alt_new) "interface %d altsetting %d -> %d"
+usb_rtl8153_reg_read(int pla, int addr, int len, uint32_t val) "pla %d addr 0x%04x len %d val 0x%08x"
+usb_rtl8153_reg_write(int pla, int addr, int byen, int len, uint32_t val) "pla %d addr 0x%04x byen 0x%02x len %d val 0x%08x"
+usb_rtl8153_bad_control(int req, int value, int index, int len) "unhandled control request 0x%04x value 0x%04x index 0x%04x len %d"
+usb_rtl8153_bad_data(int pid, int ep, size_t size) "unhandled data pid 0x%x ep %d len %zu"
+usb_rtl8153_ecm_filter(int filter) "packet filter 0x%x"
+usb_rtl8153_ecm_notify(int notification, int up) "notification 0x%02x link %d"
+usb_rtl8153_intr(unsigned status) "interrupt status 0x%04x"
+usb_rtl8153_rx_xfer(unsigned frames, size_t len, size_t room) "bulk in: %u frames, %zu of %zu bytes"
+usb_rtl8153_rx_drop(size_t len, size_t limit) "receive dropped: frame %zu, limit %zu"
+usb_rtl8153_tx(size_t len, uint32_t opts1, uint32_t opts2) "send %zu bytes opts1 0x%08x opts2 0x%08x"
+usb_rtl8153_tx_bad(size_t len, uint32_t opts1, uint32_t opts2) "send failed %zu opts1 0x%08x opts2 0x%08x"
