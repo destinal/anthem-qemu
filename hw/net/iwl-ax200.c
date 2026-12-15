@@ -33,12 +33,16 @@
 #include "net/checksum.h"
 #include "qom/object.h"
 #include "iwl-ax200.h"
+#include "iwl-gen3.h"
 #include "anx_wifi_ap.h"
 
 #define TYPE_IWL_AX200 "iwl-ax200"
 #define TYPE_IWL_AX201 "iwl-ax201"
 #define TYPE_IWL_AX101 "iwl-ax101"
 #define TYPE_IWL_AX203 "iwl-ax203"
+#define TYPE_IWL_AX210 "iwl-ax210"
+#define TYPE_IWL_AX211 "iwl-ax211"
+#define TYPE_IWL_AX211_MA "iwl-ax211-ma"
 OBJECT_DECLARE_TYPE(IwlState, IwlClass, IWL_AX200)
 
 /*
@@ -61,6 +65,8 @@ typedef struct IwlVariant {
     uint8_t antennas;
     uint32_t lmac_err_table;
     uint32_t umac_err_table;
+    bool gen3;                  /* the AX210 generation's host interface (iwl-gen3.c.inc) */
+    uint32_t sku_id;            /* gen3: ALIVE's SKU id (word 0), which names a section of the PNVM file */
 } IwlVariant;
 
 static const IwlVariant iwl_variants[] = {
@@ -77,6 +83,19 @@ static const IwlVariant iwl_variants[] = {
     /* the AX203: HR2 limited to 80 MHz, which the subsystem id says (bit 9); on QuZ here (Comet Lake 06f0) */
     { TYPE_IWL_AX203, "Intel Wi-Fi 6 AX203, CNVi (modelled at the driver interface)",
       0x06f0, 0x0274, IWL_QUZ_A0_HW_REV, IWL_RF_ID_HR2_B0, true, 0x3, 0x004affe0, 0x00880128 },
+    /* the AX210 generation (gen3 = true, the transport in iwl-gen3.c.inc): the M.2 AX210 (Ty MAC, GF radio,
+     * iwlwifi-ty-a0-gf-a0), and the CNVi AX211 of 12th to 14th generation Core (So MAC, GF radio,
+     * iwlwifi-so-a0-gf-a0). Other So parts by device-id; with rf-id=0x10a100 the radio is an HR one, the
+     * 12th-generation AX201/AX203 (iwlwifi-so-a0-hr-b0). Error tables of the -89 files, which Linux 7.3 loads; the
+     * SKU id names a section that the linux-firmware PNVM files have. */
+    { TYPE_IWL_AX210, "Intel Wi-Fi 6E AX210 160MHz (modelled at the driver interface)",
+      0x2725, 0x0024, IWL_TY_HW_REV, IWL_RF_ID_GF_A0, false, 0x3, 0x004f2358, 0x00471488, true, 0x000610d0 },
+    { TYPE_IWL_AX211, "Intel Wi-Fi 6E AX211 160MHz, CNVi (modelled at the driver interface)",
+      0x51f0, 0x0090, IWL_SO_HW_REV, IWL_RF_ID_GF_A0, true, 0x3, 0x004f3208, 0x004745a0, true, 0x000610d1 },
+    /* the same module on Meteor Lake (Ma MAC, B step: iwlwifi-ma-b0-gf-a0-89, whose station commands are the MLD
+     * API) */
+    { TYPE_IWL_AX211_MA, "Intel Wi-Fi 6E AX211 160MHz on Meteor Lake, CNVi (modelled at the driver interface)",
+      0x7e40, 0x0090, IWL_MA_B0_HW_REV, IWL_RF_ID_GF_A0, true, 0x3, 0x002f7208, 0x0024b5c0, true, 0x000610d1 },
 };
 
 struct IwlClass {
@@ -104,6 +123,8 @@ typedef struct RxQ {
 } RxQ;
 
 #define IWL_WRPTR_MOD 256       /* TX write pointers wrap here */
+#define IWL_WRPTR_MOD_GEN3 65536
+#define WRPTR_MOD(s) ((s)->gen3 ? IWL_WRPTR_MOD_GEN3 : IWL_WRPTR_MOD)
 
 typedef struct TxQ {
     bool valid;
@@ -222,6 +243,13 @@ struct IwlState {
     uint8_t antennas;
     bool integrated;
 
+    /* the AX210 generation (iwl-gen3.c.inc) */
+    bool gen3;
+    uint32_t sku_id;
+    char *fw_file, *pnvm_file;      /* what the driver under test loads, to compare with what it hands over */
+    bool otp_blank;                 /* CSR_HW_RF_ID has no radio type */
+    IwlGen3State g3;
+
     uint32_t lmac_err_table;
     uint32_t umac_err_table;
     bool debug;
@@ -240,6 +268,11 @@ struct IwlState {
     bool scan_chan_probe[SCAN_MAX_CHANNELS];                       /* an open 5 GHz network, "anathema-5g" on channel 36 */
     bool tx_hold;                   /* test aid: data queues are not served (a busy medium) */                       /* NVM says LAR: the driver must ask MCC_UPDATE for the channel map */                   /* a second BSS of "anathema" (channel 1, -60 dBm, 02:61:6e:61:74:04) */           /* ms from the association response to message 1 of the 4-way handshake */
 };
+
+static bool bring_up_ok(IwlState *s);
+static uint64_t g3_rxb_free(IwlState *s, RxQ *q, uint32_t slot, uint32_t *vid);
+static void g3_rxb_done(IwlState *s, RxQ *q, uint32_t slot, uint32_t vid, uint32_t closed);
+static void g3_rxb_stale(IwlState *s, uint64_t buf, uint32_t off);
 
 #define DBG(s, fmt, ...) do { \
     if ((s)->debug) { \
@@ -316,6 +349,23 @@ static void rearm_vectors(IwlState *s, uint32_t v)
 static uint32_t prph_read(IwlState *s, uint32_t addr);
 static void rx_dma_cfg(IwlState *s, uint32_t val);
 
+/* the key of a peripheral register in s->prph: 20 bits of address on the 22000 family, 24 on the AX210 generation, whose
+ * UMAC registers are also UMAC_PRPH_GEN3 further up */
+static uint32_t prph_key(IwlState *s, uint32_t addr)
+{
+    return s->gen3 ? addr & 0x00ffffff : PRPH(addr);
+}
+
+static uint32_t umac_prph(IwlState *s, uint32_t addr)
+{
+    return s->gen3 ? addr + UMAC_PRPH_GEN3 : addr;
+}
+
+static uint32_t rx_dma_reg(IwlState *s)
+{
+    return s->gen3 ? RFH_RXF_DMA_CFG_AX210 + UMAC_PRPH_GEN3 : RFH_RXF_DMA_CFG;
+}
+
 static void raise_cause(IwlState *s, bool hw, int bit)
 {
     hwaddr causes = hw ? CSR_MSIX_HW_INT_CAUSES_AD : CSR_MSIX_FH_INT_CAUSES_AD;
@@ -342,7 +392,8 @@ static void raise_cause(IwlState *s, bool hw, int bit)
         }
         return;
     }
-    if (!(prph_read(s, UREG_CHICK) & UREG_CHICK_MSIX_ENABLE) && !(hw && bit == MSIX_HW_CAUSE_RF_KILL)) {
+    if (!(prph_read(s, umac_prph(s, UREG_CHICK)) & UREG_CHICK_MSIX_ENABLE) &&
+        !(hw && bit == MSIX_HW_CAUSE_RF_KILL)) {
         qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: MSI-X is on, but UREG_CHICK does not say so since the last reset: no "
                       "interrupt\n");
         return;
@@ -373,10 +424,14 @@ static void rxq_flush(IwlState *s, int qid)
         uint32_t vid, off = 0;
         uint8_t le[8];
 
-        pci_dma_read(pd, q->free_ba + slot * 8, &bd, 8);
-        bd = le64_to_cpu(bd);
-        buf = bd & ~0xfffULL;
-        vid = bd & 0xfff;
+        if (s->gen3) {
+            buf = g3_rxb_free(s, q, slot, &vid);
+        } else {
+            pci_dma_read(pd, q->free_ba + slot * 8, &bd, 8);
+            bd = le64_to_cpu(bd);
+            buf = bd & ~0xfffULL;
+            vid = bd & 0xfff;
+        }
 
         while (!g_queue_is_empty(&q->pending)) {
             GByteArray *pkt = g_queue_peek_head(&q->pending);
@@ -394,17 +449,26 @@ static void rxq_flush(IwlState *s, int qid)
             pci_dma_write(pd, buf + off, pkt->data, pkt->len);
             off += need;
             g_byte_array_free(g_queue_pop_head(&q->pending), true);
+            if (s->gen3) {
+                break;                          /* this generation puts one packet in a buffer */
+            }
         }
-        if (off + 4 <= s->rb_bytes) {
+        if (s->gen3) {
+            g3_rxb_stale(s, buf, off);          /* and nothing that says it was the last */
+        } else if (off + 4 <= s->rb_bytes) {
             stl_le_p(le, FH_RSCSR_FRAME_INVALID);
             pci_dma_write(pd, buf + off, le, 4);
         }
-        stl_le_p(le, vid);
-        pci_dma_write(pd, q->used_ba + slot * 4, le, 4);
         q->idx = (q->idx + 1) & (s->rb_wraps ? q->size - 1 : 0xfff);
-        stw_le_p(le, q->idx);           /* closed_rb_num */
-        stw_le_p(le + 2, q->idx);       /* closed_fr_num */
-        pci_dma_write(pd, q->stts_ba, le, 4);
+        if (s->gen3) {
+            g3_rxb_done(s, q, slot, vid, q->idx);
+        } else {
+            stl_le_p(le, vid);
+            pci_dma_write(pd, q->used_ba + slot * 4, le, 4);
+            stw_le_p(le, q->idx);           /* closed_rb_num */
+            stw_le_p(le + 2, q->idx);       /* closed_fr_num */
+            pci_dma_write(pd, q->stts_ba, le, 4);
+        }
         DBG(s, "rxq %d: rb vid %u, %u bytes, closed %u", qid, vid, off, q->idx);
         raise_cause(s, false, qid);
     }
@@ -474,6 +538,8 @@ static void fw_reset(IwlState *s)
     }
 }
 
+#include "iwl-gen3.c.inc"
+
 static void ctxt_info_kick(IwlState *s, uint64_t ba)
 {
     PCIDevice *pd = PCI_DEVICE(s);
@@ -531,7 +597,7 @@ static bool bring_up_ok(IwlState *s)
                       "device was not cleaned: the firmware does not start\n");
         return false;
     }
-    if (s->integrated && !s->gated) {
+    if (s->integrated && !s->gen3 && !s->gated) {
         qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: integrated part started without the power-gating cycle "
                       "(HPM_HIPM_GEN_CFG) and the second reset: some do not come up then\n");
     }
@@ -579,6 +645,12 @@ static void fw_booted(void *opaque)
     alive.lmac[0].error_event_table_ptr = cpu_to_le32(s->lmac_err_table);
     alive.umac.umac_major = cpu_to_le32(77);
     alive.umac.error_info_addr = cpu_to_le32(s->umac_err_table);
+    if (s->gen3) {
+        g3_alive(s, &alive);
+    }
+    if (s->gen3) {
+        raise_cause(s, true, MSIX_HW_CAUSE_IML);    /* the image loader has finished (integrated parts poll for it) */
+    }
     /* the RFH is "configured" now: the driver restocks the RX queue on this interrupt */
     raise_cause(s, true, MSIX_HW_CAUSE_ALIVE);
     notify(s, LEGACY_GROUP, UCODE_ALIVE_NTFY, &alive, sizeof(alive));
@@ -616,6 +688,11 @@ static void rx_mpdu(IwlState *s, const uint8_t *frame, size_t len, int channel, 
     IwlRxMpduDesc *d = (IwlRxMpduDesc *)p;
     bool g24 = channel <= 14;
     unsigned hdrlen = 24, front, pad;
+
+    if (s->gen3) {
+        g3_rx_mpdu(s, frame, len, channel, g24 ? PHY_BAND_24 : PHY_BAND_5, rssi, extra_status);
+        return;
+    }
 
     if ((frame[0] & 0x0c) == 0x08) {            /* data: QoS data has 2 more bytes of header */
         hdrlen = anx_ap_header_len(frame);
@@ -1107,7 +1184,13 @@ static void cmd_scan_req(IwlState *s, const IwlHcmd *c)
     for (i = 0; i < n && SCAN_REQ_CHANNELS_OFF + i * 8 + 8 <= c->len; i++) {
         uint8_t ch = c->data[SCAN_REQ_CHANNELS_OFF + i * 8 + 4], band = c->data[SCAN_REQ_CHANNELS_OFF + i * 8 + 5];
 
-        if (!(channel_flags(s, ch) & NVM_CHANNEL_VALID) || band != (ch > 14 ? PHY_BAND_5 : PHY_BAND_24)) {
+        unsigned want = ch > 14 ? PHY_BAND_5 : PHY_BAND_24;
+
+        /* from version 17 on (the AX210 generation's -89 firmware) the band is in the flags, bits 30 and 31 */
+        if (s->gen3 && band != want) {
+            band = ldl_le_p(c->data + SCAN_REQ_CHANNELS_OFF + i * 8) >> 30;
+        }
+        if (!(channel_flags(s, ch) & NVM_CHANNEL_VALID) || band != want) {
             BAD(s, "scan refused: channel %u in band %u is not one this card may use here", ch, band);
             respond_status(s, c, 1);
             return;
@@ -1440,7 +1523,14 @@ static bool cnvi_soc_expect(uint16_t dev, uint32_t *latency, uint32_t *delay, bo
     case 0x34f0: case 0x3df0: case 0x4df0:
         *latency = 1820; *delay = 3; *low = false;      /* 1820 us */
         return true;
+    case 0x7e40: case 0x2729:                           /* Ma (AX210 generation) */
+        *latency = 0; *delay = 0; *low = false;
+        return true;
+    case 0x7af0: case 0x7f70:                           /* So (AX210 generation) */
+        *latency = 500; *delay = 1; *low = false;       /* 200 us */
+        return true;
     case 0x43f0: case 0xa0f0:
+    case 0x51f0: case 0x51f1: case 0x54f0: case 0x7a70:
         *latency = 12000; *delay = 2; *low = true;      /* 2500 us */
         return true;
     }
@@ -1481,6 +1571,9 @@ static void handle_cmd(IwlState *s, const IwlHcmd *c)
     DBG(s, "cmd %02x.%02x v%u seq 0x%04x len %u", c->group, c->cmd, c->version, c->seq, c->len);
     if (!fw_length_ok(s, c)) {
         return;                                 /* the firmware is gone */
+    }
+    if (s->gen3 && g3_handle_cmd(s, c)) {
+        return;
     }
     switch (id) {
     /* the contexts: what each needs to be there, and what it is checked for, is in iwl-ax200-fw.c.inc */
@@ -1580,11 +1673,13 @@ static unsigned tfd_gather(IwlState *s, TxQ *q, uint32_t slot, GByteArray *buf)
  * transmission.  Bits 0-11 are the length of the 802.11 frame (the TX command's len: header and payload, without
  * the command, the padding, or the CCMP header) in dwords, rounded up.  Bits 12-15 are how many 64-byte chunks of the
  * TFD itself are in use, minus one.  This model finds the frame through the TFD and does not need the table, so
- * check it: a driver that gets it wrong works here and not on a card.
+ * check it: a driver that gets it wrong works here and not on a card.  The AX210 generation has the length in bytes
+ * in bits 0-13 and the chunks in bits 14-15.
  */
 static bool byte_count_ok(IwlState *s, int qid, TxQ *q, uint32_t slot, unsigned flen, unsigned ntbs)
 {
-    uint16_t want = DIV_ROUND_UP(flen, 4) | ((DIV_ROUND_UP(2 + ntbs * 10, 64) - 1) << 12);
+    unsigned chunks = DIV_ROUND_UP(2 + ntbs * 10, 64) - 1;
+    uint16_t want = s->gen3 ? flen | (chunks << 14) : DIV_ROUND_UP(flen, 4) | (chunks << 12);
     uint16_t got;
 
     pci_dma_read(PCI_DEVICE(s), q->bc_ba + slot * sizeof(got), &got, sizeof(got));
@@ -1636,29 +1731,35 @@ static void txq_process_cmd(IwlState *s, TxQ *q, uint32_t slot)
 static void txq_process_frame(IwlState *s, int qid, TxQ *q, uint32_t slot)
 {
     g_autoptr(GByteArray) buf = g_byte_array_new();
-    const size_t cmd_end = 4 + sizeof(IwlTxCmdGen2);
+    size_t cmd_end = 4 + sizeof(IwlTxCmdGen2);
     IwlTxCmdGen2 tx;
     IwlTxResp r = {};
     IwlKey *key = NULL;
     g_autofree uint8_t *frame = NULL;
     unsigned hdrlen, pad, flen, sta, ntbs;
-    uint16_t seq, offload;
+    uint16_t seq, len;
+    uint32_t offload, flags, rate_n_flags;
     unsigned rate = 0;
     const AnxAP *ap;
     FwPhy *phy;
     bool sent;
 
     ntbs = tfd_gather(s, q, slot, buf);
-    if (buf->len < cmd_end) {
+    if (s->gen3 ? !g3_tx_cmd(buf, &len, &flags, &offload, &rate_n_flags, &cmd_end) : buf->len < cmd_end) {
         qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: txq %d: TFD %u with %u bytes\n", qid, slot, buf->len);
         return;
     }
     seq = lduw_le_p(buf->data + 2);
-    memcpy(&tx, buf->data + 4, sizeof(tx));
-    offload = le16_to_cpu(tx.offload_assist);
+    if (!s->gen3) {
+        memcpy(&tx, buf->data + 4, sizeof(tx));
+        len = le16_to_cpu(tx.len);
+        flags = le32_to_cpu(tx.flags);
+        offload = le16_to_cpu(tx.offload_assist);
+        rate_n_flags = le32_to_cpu(tx.rate_n_flags);
+    }
     hdrlen = ((offload >> TX_CMD_OFFLD_MH_SIZE_POS) & TX_CMD_OFFLD_MH_SIZE_MASK) * 2;
     pad = (offload & TX_CMD_OFFLD_PAD) ? 2 : 0;
-    flen = le16_to_cpu(tx.len);
+    flen = len;
     if (hdrlen < 10 || flen < hdrlen || cmd_end + pad + flen > buf->len) {
         qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: txq %d: bad TX command (header %u, frame %u, TBs %u)\n",
                       qid, hdrlen, flen, buf->len);
@@ -1672,8 +1773,8 @@ static void txq_process_frame(IwlState *s, int qid, TxQ *q, uint32_t slot)
         sent = false;
     } else if (s->fwc.sta[sta].drain || s->rf_kill) {
         sent = false;
-    } else if (le32_to_cpu(tx.flags) & IWL_TX_FLAGS_CMD_RATE) {
-        rate = fw_tx_rate(s, le32_to_cpu(tx.rate_n_flags), phy->channel);
+    } else if (flags & IWL_TX_FLAGS_CMD_RATE) {
+        rate = fw_tx_rate(s, rate_n_flags, phy->channel);
     } else if (!s->fwc.sta[sta].tlc) {
         BAD_ONCE(s, T_TLC, "frame without a rate, and the firmware was never told the station's rates "
                  "(TLC_MNG_CONFIG_CMD): not sent");
@@ -1687,7 +1788,7 @@ static void txq_process_frame(IwlState *s, int qid, TxQ *q, uint32_t slot)
         stw_le_p(frame + 22, (q->next_seq << 4) | (lduw_le_p(frame + 22) & 0xf));
         q->next_seq = (q->next_seq + 1) & 0xfff;
     }
-    if ((frame[0] & 0x0c) == 0x08 && !(le32_to_cpu(tx.flags) & IWL_TX_FLAGS_ENCRYPT_DIS)) {
+    if ((frame[0] & 0x0c) == 0x08 && !(flags & IWL_TX_FLAGS_ENCRYPT_DIS)) {
         /* the firmware encrypts: it puts in the CCMP header with the key's next packet number; the payload stays
          * in clear here, the access point side takes it that way (and checks the key was the agreed one) */
         key = key_find(s, false, q->sta_mask, 0);
@@ -1713,7 +1814,7 @@ static void txq_process_frame(IwlState *s, int qid, TxQ *q, uint32_t slot)
         }
     }
     DBG(s, "txq %d: frame fc 0x%04x, %u bytes to %02x:%02x:%02x:%02x:%02x:%02x, flags 0x%x", qid,
-        lduw_le_p(frame), flen, frame[4], frame[5], frame[6], frame[7], frame[8], frame[9], le32_to_cpu(tx.flags));
+        lduw_le_p(frame), flen, frame[4], frame[5], frame[6], frame[7], frame[8], frame[9], flags);
 
     ap = anx_ap_by_bssid(frame + 4);
     if (sent && ap && (ap->channel != phy->channel || (rate && !anx_ap_hears_rate(ap, rate)))) {
@@ -1727,7 +1828,7 @@ static void txq_process_frame(IwlState *s, int qid, TxQ *q, uint32_t slot)
     r.frame_count = 1;
     r.initial_rate = cpu_to_le32(legacy_rate(s->bss ? s->bss->channel : 1));
     r.seq_ctl = cpu_to_le16(lduw_le_p(frame + 22));
-    r.byte_cnt = tx.len;
+    r.byte_cnt = cpu_to_le16(len);
     r.ra_tid = (sta << 4) | (q->tid & 0xf);
     r.frame_ctrl = cpu_to_le16(lduw_le_p(frame));
     r.tx_queue = cpu_to_le16(qid);
@@ -1761,7 +1862,7 @@ static void txq_kick(IwlState *s, int qid)
         if (!q->valid) {
             return;                             /* the firmware asserted over it */
         }
-        q->rd = (q->rd + 1) & 0xff;             /* as the write pointer */
+        q->rd = (q->rd + 1) & (WRPTR_MOD(s) - 1);             /* as the write pointer */
     }
 }
 
@@ -1788,14 +1889,15 @@ static void iwl_bh(void *opaque)
 /* the receive DMA: the running firmware turns it on, the driver off before it stops the card */
 static void rx_dma_cfg(IwlState *s, uint32_t val)
 {
-    g_hash_table_insert(s->prph, GUINT_TO_POINTER(PRPH(RFH_RXF_DMA_CFG)), GUINT_TO_POINTER(val));
-    g_hash_table_insert(s->prph, GUINT_TO_POINTER(PRPH(RFH_GEN_STATUS)),
+    g_hash_table_insert(s->prph, GUINT_TO_POINTER(prph_key(s, rx_dma_reg(s))), GUINT_TO_POINTER(val));
+    g_hash_table_insert(s->prph, GUINT_TO_POINTER(prph_key(s, s->gen3 ? RFH_GEN_STATUS_AX210 + UMAC_PRPH_GEN3 :
+                                                            RFH_GEN_STATUS)),
                         GUINT_TO_POINTER(val ? 0 : RFH_GEN_STATUS_RXF_DMA_IDLE));
 }
 
 static bool rx_dma_on(IwlState *s)
 {
-    return s->fw == FW_ALIVE && prph_read(s, RFH_RXF_DMA_CFG);
+    return s->fw == FW_ALIVE && prph_read(s, rx_dma_reg(s));
 }
 
 static bool mac_access_ok(IwlState *s, const char *what, uint32_t addr)
@@ -1815,14 +1917,19 @@ static bool mac_access_ok(IwlState *s, const char *what, uint32_t addr)
 
 static uint32_t prph_read(IwlState *s, uint32_t addr)
 {
-    return GPOINTER_TO_UINT(g_hash_table_lookup(s->prph, GUINT_TO_POINTER(PRPH(addr))));
+    uint32_t val;
+
+    if (s->gen3 && g3_prph_read(s, addr, &val)) {
+        return val;
+    }
+    return GPOINTER_TO_UINT(g_hash_table_lookup(s->prph, GUINT_TO_POINTER(prph_key(s, addr))));
 }
 
 static void prph_write(IwlState *s, uint32_t addr, uint32_t val)
 {
     uint32_t old = prph_read(s, addr);
 
-    addr = PRPH(addr);
+    addr = prph_key(s, addr);
     if (addr == PRPH(HPM_UMAC_LTR) || addr == PRPH(HPM_MAC_LTR_CSR)) {
         DBG(s, "boot-time LTR (integrated way): prph 0x%06x = 0x%08x", addr, val);
         if (!s->integrated) {
@@ -1837,10 +1944,12 @@ static void prph_write(IwlState *s, uint32_t addr, uint32_t val)
         s->gated = true;                        /* (the reset that has to follow is checked at the start) */
     }
     g_hash_table_insert(s->prph, GUINT_TO_POINTER(addr), GUINT_TO_POINTER(val));
-    if (addr == PRPH(RFH_RXF_DMA_CFG)) {        /* it stops at once */
+    if (addr == prph_key(s, rx_dma_reg(s))) {   /* it stops at once */
         rx_dma_cfg(s, val);
     }
-    if (addr == PRPH(UREG_CPU_INIT_RUN) && val == 1) {
+    if (s->gen3) {
+        g3_prph_write(s, addr, val);
+    } else if (addr == PRPH(UREG_CPU_INIT_RUN) && val == 1) {
         cpu_init_run(s);
     }
 }
@@ -1980,6 +2089,9 @@ static void iwl_write(void *opaque, hwaddr a, uint64_t val, unsigned size)
         return;
     case CSR_CTXT_INFO_BA + 4:
         set_reg32(s, a, v);
+        if (s->gen3) {
+            return;
+        }
         ctxt_info_kick(s, ((uint64_t)v << 32) | reg32(s, CSR_CTXT_INFO_BA));
         return;
     case CSR_MSIX_FH_INT_CAUSES_AD:
@@ -2016,15 +2128,17 @@ static void iwl_write(void *opaque, hwaddr a, uint64_t val, unsigned size)
 
         if (q < NUM_TXQ) {
             /*
-             * The pointer counts modulo 256 whatever the queue's size (iwlwifi's max_tfd_queue_size for this family),
+             * The pointer counts modulo 256 whatever the queue's size (iwlwifi's max_tfd_queue_size for this family;
+             * 65536 for the AX210 generation),
              * so one that wraps at a smaller ring's size looks like a jump far ahead: more TFDs than the ring has.
              */
-            unsigned wr = v & 0xffff, pending = (wr - s->txq[q].rd) & (IWL_WRPTR_MOD - 1);
+            unsigned mod = WRPTR_MOD(s);
+            unsigned wr = v & 0xffff, pending = (wr - s->txq[q].rd) & (mod - 1);
 
-            if (s->txq[q].valid && (wr >= IWL_WRPTR_MOD || pending > s->txq[q].size)) {
+            if (s->txq[q].valid && (wr >= mod || pending > s->txq[q].size)) {
                 qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: txq %d: write pointer %u with the read pointer at %u: the "
                               "ring has %u TFDs and the pointers wrap at %u; ignored\n", q, wr,
-                              s->txq[q].rd & (IWL_WRPTR_MOD - 1), s->txq[q].size, IWL_WRPTR_MOD);
+                              s->txq[q].rd & (mod - 1), s->txq[q].size, mod);
                 return;
             }
             s->txq[q].wr = wr;
@@ -2049,9 +2163,10 @@ static void chip_reset(IwlState *s)
     set_reg32(s, CSR_GIO_CHICKEN_BITS, 0);
     set_reg32(s, CSR_DBG_HPET_MEM_REG, 0);
     set_reg32(s, CSR_GIO_REG, 0);
-    set_reg32(s, CSR_HW_IF_CONFIG_REG, reg32(s, CSR_HW_IF_CONFIG_REG) & ~CSR_HW_IF_CONFIG_REG_HAP_WAKE);
+    set_reg32(s, CSR_HW_IF_CONFIG_REG, reg32(s, CSR_HW_IF_CONFIG_REG) & ~(CSR_HW_IF_CONFIG_REG_HAP_WAKE |
+              (s->gen3 ? CSR_AUTO_FUNC_BOOT_ENA : 0)));
     set_reg32(s, CSR_GP_CNTRL, s->rf_kill ? 0 : CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW);
-    g_hash_table_remove(s->prph, GUINT_TO_POINTER(PRPH(UREG_CHICK)));
+    g_hash_table_remove(s->prph, GUINT_TO_POINTER(prph_key(s, umac_prph(s, UREG_CHICK))));
 }
 
 static const MemoryRegionOps iwl_ops = {
@@ -2090,7 +2205,7 @@ static void iwl_reset_regs(IwlState *s)
 
     memset(s->regs, 0, sizeof(s->regs));
     set_reg32(s, CSR_HW_REV, s->hw_rev);
-    set_reg32(s, CSR_HW_RF_ID, s->rf_id);
+    set_reg32(s, CSR_HW_RF_ID, s->otp_blank ? 0 : s->rf_id);
     set_reg32(s, CSR_GP_CNTRL, s->rf_kill ? 0 : CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW);
     /* everything masked until the driver opens it */
     set_reg32(s, CSR_MSIX_FH_INT_MASK_AD, 0xffffffff);
@@ -2140,6 +2255,10 @@ static void iwl_realize(PCIDevice *pd, Error **errp)
     anx_ap_options(&s->ap_opts);
     s->integrated = cnvi_soc_expect(s->device_id, &(uint32_t){ 0 }, &(uint32_t){ 0 }, &(bool){ false }) ||
                     (v->integrated && s->device_id != 0x2723);
+    s->gen3 = v->gen3;
+    if (s->gen3) {
+        g3_identity(s, v);
+    }
     if (s->device_id > 0xffff || s->subsystem_id > 0xffff) {
         error_setg(errp, "iwl-ax200: device-id and subsystem-id are 16-bit");
         return;
@@ -2209,6 +2328,12 @@ static const Property iwl_props[] = {
     DEFINE_PROP_UINT32("hw-rev", IwlState, hw_rev, 0),
     DEFINE_PROP_UINT32("rf-id", IwlState, rf_id, 0),
     DEFINE_PROP_UINT8("antennas", IwlState, antennas, 0),
+    /* gen3: word 0 of the SKU id in ALIVE, which picks the PNVM section (0: the card has none, the driver loads no
+     * PNVM); 0xffffffff = the variant's */
+    DEFINE_PROP_UINT32("sku-id", IwlState, sku_id, UINT32_MAX),
+    DEFINE_PROP_STRING("fw-file", IwlState, fw_file),
+    DEFINE_PROP_STRING("pnvm-file", IwlState, pnvm_file),
+    DEFINE_PROP_BOOL("otp-blank", IwlState, otp_blank, false),
     /* the error-table addresses of the firmware the variant's driver loads (its debug-address TLVs 55 and 54;
      * cc-a0-77: 0x004dff20/0x00880128, Qu/QuZ-hr-b0-77: 0x004affe0/0x00880128); 0 = the variant's */
     DEFINE_PROP_UINT32("lmac-err-table", IwlState, lmac_err_table, 0),
@@ -2449,6 +2574,7 @@ static void iwl_instance_init(Object *obj)
     object_property_add_bool(obj, "fh-err", iwl_get_false, iwl_set_fh_err);
     object_property_add(obj, "ap-switch", "uint32", NULL, iwl_set_ap_switch, NULL, NULL);
     object_property_add_str(obj, "mcc-chub", NULL, iwl_set_mcc_chub);
+    object_property_add_bool(obj, "rx-split", g3_get_split, g3_set_split);
 }
 
 static const TypeInfo iwl_types[] = {
@@ -2467,6 +2593,9 @@ static const TypeInfo iwl_types[] = {
     { .name = TYPE_IWL_AX201, .parent = TYPE_IWL_AX200, .class_init = iwl_class_init, .class_data = &iwl_variants[1] },
     { .name = TYPE_IWL_AX101, .parent = TYPE_IWL_AX200, .class_init = iwl_class_init, .class_data = &iwl_variants[2] },
     { .name = TYPE_IWL_AX203, .parent = TYPE_IWL_AX200, .class_init = iwl_class_init, .class_data = &iwl_variants[3] },
+    { .name = TYPE_IWL_AX210, .parent = TYPE_IWL_AX200, .class_init = iwl_class_init, .class_data = &iwl_variants[4] },
+    { .name = TYPE_IWL_AX211, .parent = TYPE_IWL_AX200, .class_init = iwl_class_init, .class_data = &iwl_variants[5] },
+    { .name = TYPE_IWL_AX211_MA, .parent = TYPE_IWL_AX200, .class_init = iwl_class_init, .class_data = &iwl_variants[6] },
 };
 
 DEFINE_TYPES(iwl_types)
