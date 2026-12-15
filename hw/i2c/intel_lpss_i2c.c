@@ -64,6 +64,15 @@ static void lpss_update_reset(IntelLpssI2CState *s)
     memory_region_set_enabled(&s->core, running);
 }
 
+/* The core alone: what is on its bus has its own power and does not notice. */
+static void lpss_reset_core(IntelLpssI2CState *s)
+{
+    ResettableClass *rc = RESETTABLE_GET_CLASS(&s->dw);
+
+    rc->phases.enter(OBJECT(&s->dw), RESET_TYPE_COLD);
+    rc->phases.hold(OBJECT(&s->dw), RESET_TYPE_COLD);
+}
+
 static void lpss_priv_write(void *opaque, hwaddr addr, uint64_t v,
                             unsigned size)
 {
@@ -72,7 +81,7 @@ static void lpss_priv_write(void *opaque, hwaddr addr, uint64_t v,
     s->priv[addr / 4] = v;
     if (addr == PRIV_RESETS) {
         if ((v & RESETS_FUNC) != RESETS_FUNC) {
-            device_cold_reset(DEVICE(&s->dw));
+            lpss_reset_core(s);
         }
         lpss_update_reset(s);
     }
@@ -108,7 +117,7 @@ static void lpss_reset(DeviceState *dev)
     IntelLpssI2CState *s = INTEL_LPSS_I2C(dev);
 
     memset(s->priv, 0, sizeof(s->priv));
-    device_cold_reset(DEVICE(&s->dw));
+    lpss_reset_core(s);
     lpss_update_reset(s);
 }
 
@@ -136,6 +145,8 @@ static void lpss_realize(PCIDevice *pci, Error **errp)
     if (pci_pm_init(pci, 0x80, errp) < 0) {
         return;
     }
+    pci_set_word(pci->wmask + pci->pm_cap + PCI_PM_CTRL,
+                 PCI_PM_CTRL_STATE_MASK);
 
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->dw), errp)) {
         return;

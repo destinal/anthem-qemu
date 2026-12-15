@@ -44,6 +44,8 @@ REG32(DW_IC_SS_SCL_HCNT,        0x14) /* Standard speed i2c clock scl high count
 REG32(DW_IC_SS_SCL_LCNT,        0x18) /* Standard speed i2c clock scl low count */
 REG32(DW_IC_FS_SCL_HCNT,        0x1c) /* Fast or fast plus i2c clock scl high count */
 REG32(DW_IC_FS_SCL_LCNT,        0x20) /* Fast or fast plus i2c clock scl low count */
+REG32(DW_IC_HS_SCL_HCNT,        0x24) /* High speed i2c clock scl high count */
+REG32(DW_IC_HS_SCL_LCNT,        0x28) /* High speed i2c clock scl low count */
 REG32(DW_IC_INTR_STAT,          0x2c)
 REG32(DW_IC_INTR_MASK,          0x30) /* I2C Interrupt Mask */
 REG32(DW_IC_RAW_INTR_STAT,      0x34) /* I2C raw interrupt status */
@@ -545,6 +547,12 @@ static const RegisterAccessInfo designware_i2c_regs_info[] = {
         .unimp = 0xffff0000,
     },{ .name  = "DW_IC_FS_SCL_LCNT", .addr = A_DW_IC_FS_SCL_LCNT,
         .reset =       0x82,
+        .unimp = 0xffff0000,
+    },{ .name  = "DW_IC_HS_SCL_HCNT", .addr = A_DW_IC_HS_SCL_HCNT,
+        .reset =        0x6,
+        .unimp = 0xffff0000,
+    },{ .name  = "DW_IC_HS_SCL_LCNT", .addr = A_DW_IC_HS_SCL_LCNT,
+        .reset =       0x10,
         .unimp = 0xffff0000,
     },{ .name  = "DW_IC_INTR_STAT", .addr = A_DW_IC_INTR_STAT,
         .ro    = 0xffffffff,
