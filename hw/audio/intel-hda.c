@@ -1329,6 +1329,7 @@ static void intel_hda_realize(PCIDevice *pci, Error **errp)
             d->pch = true;
             d->n_in = 7;
             d->n_out = 9;
+            pci_config_set_revision(conf, 0);
         }
     }
     if (d->revision != UINT32_MAX) {
