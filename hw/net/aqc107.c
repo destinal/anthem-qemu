@@ -33,6 +33,22 @@
  * MACsec, wake-on-LAN (requests are acknowledged), the PHY behind MDIO, SMBus/SFP, FW 1.x and FW 4.x APIs,
  * host-loaded firmware (RBL 0xf1a7), UDP segmentation offload (QEMU's net_tx_pkt only does UFO).
  *
+ * Atlantic 2 (AQ2: AQC113, AQC113C, AQC113CA, AQC113CS, AQC114CS, AQC115C, AQC116C) is the same device with an AQ2
+ * device-id ("-device aqc113", or "aqc107,device-id=0x94c0"): the data path and interrupt block are shared, what
+ * differs was taken from Linux's hw_atl2 and OpenBSD aq(4)'s AQ2 paths:
+ *  - the "A2" firmware interface instead of FW 2.x/3.x: reboot request and boot status in 0x3040, the host request
+ *    register 0xf00 (never set: the firmware is in flash), a 4 KiB input buffer at 0x12000 the host writes (MTU,
+ *    MAC address, link control/options, request policy) and hands over by writing 1 to 0xe00 (taken at once, 0xe04
+ *    stays 0), and a 4 KiB output buffer at 0x13000 the firmware writes between two equal transaction counter halves
+ *    (version 1.3.31, interface B0, link status, link partner and device link capabilities, health monitors, the
+ *    "B0" statistics, filter capabilities). A reboot request resets the MAC blocks and restarts the firmware;
+ *  - receive filtering through tags and the action resolver table (0x14000, 128 entries, sections enabled in 0x6ff0)
+ *    once 0x5104 bit 11 is set: unicast filter tags (0x5114 bits 27:22), broadcast tag (0x50f0), all-multicast,
+ *    untagged and VLAN priority tags; the first enabled entry whose masked tag matches drops the frame, sends it to
+ *    a queue, or to a traffic class whose queue comes from the AQ2 RSS redirection table (0x6200). The ethertype,
+ *    VLAN filter, L3/L4 and flexible filter tags are not modelled (always 0), so entries that need them never match;
+ *  - TX interrupt moderation per ring at 0x7c28 + 0x40 n; a 128 KiB BAR0.
+ *
  * Copyright (c) 2026 the Anathema contributors
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -63,7 +79,9 @@
 #define TYPE_AQC107 "aqc107"
 OBJECT_DECLARE_SIMPLE_TYPE(AQC107State, AQC107)
 
-#define AQ_MMIO_SIZE        (64 * KiB)
+#define AQ1_MMIO_SIZE       (64 * KiB)
+#define AQ2_MMIO_SIZE       (128 * KiB)
+#define AQ_REGS_SIZE        AQ2_MMIO_SIZE
 #define AQ_MSIX_BAR_SIZE    (4 * KiB)
 #define AQ_BAR4_SIZE        (4 * MiB)
 #define AQ_MSIX_VECS        32
@@ -144,6 +162,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(AQC107State, AQC107)
 #define R_RX_DMA_GOOD_PKT   0x6800
 #define R_RX_DMA_GOOD_OCT   0x6808
 #define R_RX_DMA_DROP       0x6818
+#define R_RPF_L2BC_TAG      0x50f0      /* AQ2: tag of broadcast frames, bits 5:0 */
+#define R_RPF_NEW_CTRL      0x5104      /* AQ2: bit 11, tags and the action resolver decide */
+#define R_RPF_VLAN_MODE     0x5280      /* bit 2 accept untagged */
+#define R_A2_RSS_REDIR(tc, i) (0x6200 + ((tc) > 3) * 0x100 + (i) * 4)    /* 5 bits per TC, 4 TCs a word */
+#define R_A2_ART_SECTIONS   0x6ff0      /* one bit per 8 action resolver entries */
 
 /* TX */
 #define R_TX_SYSCTL         0x7000
@@ -159,6 +182,73 @@ OBJECT_DECLARE_SIMPLE_TYPE(AQC107State, AQC107)
 #define R_TX_DMA_GOOD_PKT   0x8800
 #define R_TX_DMA_GOOD_OCT   0x8808
 #define R_TX_MOD(r)         (0x8980 + (r) * 4)
+#define R_A2_TX_MOD(r)      (0x7c28 + (r) * 0x40)
+
+/* AQ2 firmware interface */
+#define R_A2_FPGA_VER       0x00f4
+#define R_A2_HOST_FINISHED  0x0e00      /* host: bit 0, the input buffer is ready */
+#define R_A2_MCP_FINISHED   0x0e04      /* firmware: bit 0, still taking it */
+#define R_A2_HOST_REQ_INT   0x0f00      /* bit 0: the firmware asks to be loaded by the host */
+#define R_A2_HOST_REQ_SET   0x0f04
+#define R_A2_HOST_REQ_CLR   0x0f08
+#define R_A2_MIF_BOOT       0x3040
+#define A2_BOOT_REBOOT      (1u << 0)
+#define A2_BOOT_STARTED     (1u << 24)
+#define A2_BOOT_INIT_OK     (1u << 31)
+/* bit 30: meaning unknown; neither open driver reads it, Apple's AQC113 class waits for it (with 31 and 24) */
+#define A2_BOOT_BIT30       (1u << 30)
+#define A2_IN               0x12000
+#define A2_OUT              0x13000
+#define A2_BUF_SIZE         0x1000
+#define A2_ART_ENTRIES      128
+#define R_A2_ART_TAG(i)     (0x14000 + (i) * 0x10)
+#define R_A2_ART_MASK(i)    (0x14004 + (i) * 0x10)
+#define R_A2_ART_ACTION(i)  (0x14008 + (i) * 0x10)
+#define A2_ART_BASE         8           /* entries the firmware keeps for itself (reported in the filter caps) */
+
+/* input buffer (host -> firmware) */
+#define A2_IN_MTU           0x000
+#define A2_IN_MAC           0x008
+#define A2_IN_LINK_CONTROL  0x010       /* bits 3:0 mode: 1 active, 2 sleep proxy, 3 low power, 4 shutdown */
+#define A2_IN_LINK_OPTIONS  0x018
+#define A2_MODE_ACTIVE      1
+
+/* output buffer (firmware -> host) */
+#define A2_OUT_TID          0x000       /* transaction counters A (15:0) and B (31:16), equal when stable */
+#define A2_OUT_VER_BUNDLE   0x004       /* major 7:0, minor 15:8, build 31:16 */
+#define A2_OUT_VER_MAC      0x008
+#define A2_OUT_VER_PHY      0x00c
+#define A2_OUT_VER_IFACE    0x010       /* 0 = A0, 1 = B0 */
+#define A2_OUT_LINK_STATUS  0x014       /* rate 7:4, pause tx 8, pause rx 9, EEE 10, full duplex 11 */
+#define A2_OUT_MAC_HEALTH   0x610
+#define A2_OUT_PHY_HEALTH   0x620
+#define A2_OUT_DEV_LINK_CAPS 0x648
+#define A2_OUT_LKP_LINK_CAPS 0x660
+#define A2_OUT_STATS        0x700       /* B0 layout: 14 x u64, then the main loop counter */
+#define A2_OUT_STATS_SIZE   116
+#define A2_OUT_FILTER_CAPS  0x774
+
+/* link options, device and partner capabilities: the same bit positions */
+#define A2_LINK_UP          (1u << 0)
+#define A2_LINK_RENEGOTIATE (1u << 1)
+#define A2_RATE_10M         (1u << 8)
+#define A2_RATE_100M        (1u << 9)
+#define A2_RATE_1G          (1u << 10)
+#define A2_RATE_2G5         (1u << 11)
+#define A2_RATE_N2G5        (1u << 12)
+#define A2_RATE_5G          (1u << 13)
+#define A2_RATE_N5G         (1u << 14)
+#define A2_RATE_10G         (1u << 15)
+#define A2_PAUSE_RX         (1u << 24)
+#define A2_PAUSE_TX         (1u << 25)
+
+/* receive tags (input of the action resolver) and actions */
+#define A2_TAG_UC_MASK      0x0000003fu
+#define A2_TAG_ALLMC        0x00000040u
+#define A2_TAG_UNTAG        0x00004000u
+#define A2_TAG_PCP_SHIFT    29
+#define A2_ACT_ENABLE       (1u << 0)
+#define A2_ACT_RSS          (1u << 7)
 
 #define RING_EN             0x80000000u
 #define RING_LEN_MASK       0x00001ff8u
@@ -219,7 +309,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(AQC107State, AQC107)
 #define MBOX_SIZE           372
 #define SETTINGS_SIZE       (39 * 4)
 
-/* FW 2.x rate bits (0x368 / 0x370) */
+/* FW 2.x rate bits (0x368 / 0x370); 10M only for AQ2 links */
+#define FW2X_RATE_10M       0x002
 #define FW2X_RATE_100M      0x020
 #define FW2X_RATE_1G        0x100
 #define FW2X_RATE_2G5       0x200
@@ -256,7 +347,7 @@ struct AQC107State {
     MemoryRegion msix;
     MemoryRegion bar4;
 
-    uint32_t regs[AQ_MMIO_SIZE / 4];
+    uint32_t regs[AQ_REGS_SIZE / 4];
     uint8_t fwram[FW_RAM_SIZE];
     uint32_t sem_taken;     /* bitmap of the 16 global CPU semaphores */
     uint32_t rss_key[10];
@@ -285,13 +376,23 @@ struct AQC107State {
     AQModTimer tx_mod[AQ_RINGS];
     bool rx_blocked;
 
-    /* statistics the firmware reports in the mailbox */
-    uint32_t rx_pkts[STAT_N], rx_octs[STAT_N], tx_pkts[STAT_N], tx_octs[STAT_N];
+    /* AQ2 */
+    bool aq2;               /* Atlantic 2: A2 firmware interface, action resolver */
+    uint32_t chip_rates;    /* FW2X_RATE_* the chip can link at */
+    uint32_t a2_link_ctl;   /* link control and options as the firmware took them at the last handover */
+    uint32_t a2_link_opt;
+    uint32_t a2_tid;
+    uint32_t a2_loops;
+
+    /* statistics the firmware reports in the mailbox / output buffer */
+    uint64_t rx_pkts[STAT_N], rx_octs[STAT_N], tx_pkts[STAT_N], tx_octs[STAT_N];
     uint64_t rx_dma_pkts, rx_dma_octs, tx_dma_pkts, tx_dma_octs;
     uint32_t rx_drops;
     uint32_t mbox_tid;
 
     /* properties */
+    uint16_t device_id;
+    uint16_t subsys_id;
     uint32_t fw_version;
     uint32_t mif_id;
     uint32_t speed;
@@ -402,6 +503,124 @@ static void fw_boot(AQC107State *s)
     s->sem_taken = 0;
 }
 
+/* ---- AQ2 firmware ---- */
+
+static inline uint32_t a2_in(AQC107State *s, uint32_t off)
+{
+    return rd(s, A2_IN + off);
+}
+
+static inline void a2_out(AQC107State *s, uint32_t off, uint32_t val)
+{
+    wr(s, A2_OUT + off, val);
+}
+
+/*
+ * The firmware brackets its output buffer updates with the two transaction counter halves; under the BQL the host
+ * never sees them differ, but a reader that compares counters before and after a block read sees the change.
+ */
+static void a2_out_commit(AQC107State *s)
+{
+    s->a2_tid = (s->a2_tid + 1) & 0xffff;
+    a2_out(s, A2_OUT_TID, s->a2_tid | (s->a2_tid << 16));
+}
+
+static uint32_t a2_rates_to_fw2x(uint32_t o)
+{
+    return ((o & A2_RATE_10G) ? FW2X_RATE_10G : 0) |
+           ((o & (A2_RATE_5G | A2_RATE_N5G)) ? FW2X_RATE_5G : 0) |
+           ((o & (A2_RATE_2G5 | A2_RATE_N2G5)) ? FW2X_RATE_2G5 : 0) |
+           ((o & A2_RATE_1G) ? FW2X_RATE_1G : 0) |
+           ((o & A2_RATE_100M) ? FW2X_RATE_100M : 0) |
+           ((o & A2_RATE_10M) ? FW2X_RATE_10M : 0);
+}
+
+static uint32_t fw2x_to_a2_rates(uint32_t r)
+{
+    return ((r & FW2X_RATE_10G) ? A2_RATE_10G : 0) |
+           ((r & FW2X_RATE_5G) ? A2_RATE_5G | A2_RATE_N5G : 0) |
+           ((r & FW2X_RATE_2G5) ? A2_RATE_2G5 | A2_RATE_N2G5 : 0) |
+           ((r & FW2X_RATE_1G) ? A2_RATE_1G : 0) |
+           ((r & FW2X_RATE_100M) ? A2_RATE_100M : 0) |
+           ((r & FW2X_RATE_10M) ? A2_RATE_10M : 0);
+}
+
+/* link_status.link_rate: 10M 1, 100M 2, 1G 3, 2.5G 4, 5G 5, 10G 6 */
+static uint32_t a2_rate_code(uint32_t rate)
+{
+    switch (rate) {
+    case FW2X_RATE_10G:
+        return 6;
+    case FW2X_RATE_5G:
+        return 5;
+    case FW2X_RATE_2G5:
+        return 4;
+    case FW2X_RATE_1G:
+        return 3;
+    case FW2X_RATE_100M:
+        return 2;
+    case FW2X_RATE_10M:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* What the A2 firmware leaves in its buffers once it has booted. */
+static void a2_fw_boot(AQC107State *s)
+{
+    const uint8_t *m = s->conf.macaddr.a;
+    uint32_t v = s->fw_version;
+    /* bundle version: major 7:0, minor 15:8, build 31:16 (the reverse of the AQ1 0x18 layout) */
+    uint32_t bundle = (v >> 24) | (((v >> 16) & 0xff) << 8) | ((v & 0xffff) << 16);
+
+    memset(&s->regs[A2_IN >> 2], 0, 2 * A2_BUF_SIZE);
+    /* the permanent MAC address sits in the input buffer, where both drivers read it */
+    wr(s, A2_IN + A2_IN_MAC, m[0] | (m[1] << 8) | (m[2] << 16) | ((uint32_t)m[3] << 24));
+    wr(s, A2_IN + A2_IN_MAC + 4, m[4] | (m[5] << 8));
+    s->a2_link_ctl = 0;
+    s->a2_link_opt = 0;
+    a2_out(s, A2_OUT_VER_BUNDLE, bundle);
+    a2_out(s, A2_OUT_VER_MAC, bundle);
+    a2_out(s, A2_OUT_VER_PHY, bundle);
+    a2_out(s, A2_OUT_VER_IFACE, 1);                 /* B0: the statistics use the B0 layout */
+    a2_out(s, A2_OUT_MAC_HEALTH, 1 | (40u << 8));   /* ready, 40 C */
+    a2_out(s, A2_OUT_PHY_HEALTH, 1 | (40u << 8));
+    a2_out(s, A2_OUT_DEV_LINK_CAPS, fw2x_to_a2_rates(s->chip_rates) | A2_PAUSE_RX | A2_PAUSE_TX);
+    /*
+     * filter capabilities: L2 filters from 0 (38), ethertype 16, VLAN 16, L3 v4/v6 8, L4 8, no flexible filters,
+     * action resolver entries from A2_ART_BASE to the end (in units of 8)
+     */
+    a2_out(s, A2_OUT_FILTER_CAPS, (38u << 8) | (16u << 24));
+    a2_out(s, A2_OUT_FILTER_CAPS + 4, (16u << 8) | (0x80u << 16) | (0x80u << 24));
+    a2_out(s, A2_OUT_FILTER_CAPS + 8, 0x80u | ((A2_ART_BASE / 8) << 16) |
+           ((uint32_t)(A2_ART_ENTRIES - A2_ART_BASE) / 8 << 24));
+    s->a2_tid = 0;
+    a2_out_commit(s);
+    wr(s, R_A2_MIF_BOOT, A2_BOOT_STARTED | A2_BOOT_BIT30 | A2_BOOT_INIT_OK);
+    wr(s, R_A2_HOST_REQ_INT, 0);
+    wr(s, R_A2_MCP_FINISHED, 0);
+    s->sem_taken = 0;
+}
+
+/* The B0 statistics block, read live: good, unicast, multicast and broadcast frames and octets. */
+static uint32_t a2_stat_word(AQC107State *s, uint32_t off)
+{
+    uint64_t c[14] = {
+        s->rx_octs[STAT_UC] + s->rx_octs[STAT_MC] + s->rx_octs[STAT_BC], 0,
+        s->rx_pkts[STAT_UC] + s->rx_pkts[STAT_MC] + s->rx_pkts[STAT_BC], 0,
+        s->rx_pkts[STAT_UC], s->rx_pkts[STAT_MC], s->rx_pkts[STAT_BC],
+        s->tx_octs[STAT_UC] + s->tx_octs[STAT_MC] + s->tx_octs[STAT_BC], 0,
+        s->tx_pkts[STAT_UC] + s->tx_pkts[STAT_MC] + s->tx_pkts[STAT_BC], 0,
+        s->tx_pkts[STAT_UC], s->tx_pkts[STAT_MC], s->tx_pkts[STAT_BC],
+    };
+
+    if (off >= 112) {
+        return ++s->a2_loops;                       /* main loop cycles */
+    }
+    return (off & 4) ? c[off / 8] >> 32 : (uint32_t)c[off / 8];
+}
+
 /* ---- interrupts ---- */
 
 static void aq_update_irq(AQC107State *s)
@@ -482,7 +701,7 @@ static void aq_ring_event(AQC107State *s, int r, bool tx)
     uint32_t glob = rd(s, tx ? R_TDM_INT : R_RDM_INT);
     bool wb_irq = glob & (tx ? (1u << 1) : (1u << 2));
     bool mod_en = glob & (tx ? (1u << 4) : (1u << 3));
-    uint32_t mod = rd(s, tx ? R_TX_MOD(r) : R_RX_MOD(r));
+    uint32_t mod = rd(s, tx ? (s->aq2 ? R_A2_TX_MOD(r) : R_TX_MOD(r)) : R_RX_MOD(r));
     int vec = tx ? aq_tx_vec(s, r) : aq_rx_vec(s, r);
     AQModTimer *t = tx ? &s->tx_mod[r] : &s->rx_mod[r];
     uint32_t tmin = (mod >> 8) & 0xff, tmax = (mod >> 16) & 0x1ff;
@@ -524,17 +743,34 @@ static void aq_mod_fire(AQC107State *s, int r, bool tx)
 static uint32_t aq_partner_rates(AQC107State *s)
 {
     switch (s->speed) {
+    case 10:
+        return FW2X_RATE_10M;
     case 100:
-        return FW2X_RATE_100M;
+        return FW2X_RATE_10M | FW2X_RATE_100M;
     case 1000:
-        return FW2X_RATE_100M | FW2X_RATE_1G;
+        return FW2X_RATE_10M | FW2X_RATE_100M | FW2X_RATE_1G;
     case 2500:
-        return FW2X_RATE_100M | FW2X_RATE_1G | FW2X_RATE_2G5;
+        return FW2X_RATE_10M | FW2X_RATE_100M | FW2X_RATE_1G | FW2X_RATE_2G5;
     case 5000:
-        return FW2X_RATE_100M | FW2X_RATE_1G | FW2X_RATE_2G5 | FW2X_RATE_5G;
+        return FW2X_RATE_10M | FW2X_RATE_100M | FW2X_RATE_1G | FW2X_RATE_2G5 | FW2X_RATE_5G;
     default:
-        return FW2X_RATE_MASK;
+        return FW2X_RATE_10M | FW2X_RATE_MASK;
     }
+}
+
+/* A2 link status and link partner capabilities, from the model's link state */
+static void a2_update_link_status(AQC107State *s)
+{
+    uint32_t st = 0, lkp = 0;
+
+    if (s->link_up) {
+        st = (a2_rate_code(s->link_rate) << 4) | (1u << 11) |
+             ((s->a2_link_opt & A2_PAUSE_TX) ? 1u << 8 : 0) | ((s->a2_link_opt & A2_PAUSE_RX) ? 1u << 9 : 0);
+        lkp = fw2x_to_a2_rates(aq_partner_rates(s)) | A2_PAUSE_RX | A2_PAUSE_TX;
+    }
+    a2_out(s, A2_OUT_LINK_STATUS, st);
+    a2_out(s, A2_OUT_LKP_LINK_CAPS, lkp);
+    a2_out_commit(s);
 }
 
 static void aq_link_irq(AQC107State *s)
@@ -555,7 +791,11 @@ static void aq_set_link(AQC107State *s, uint32_t rate)
     }
     s->link_up = up;
     s->link_rate = rate;
-    wr(s, R_FW2X_STATE, (rd(s, R_FW2X_STATE) & ~FW2X_RATE_MASK) | rate);
+    if (s->aq2) {
+        a2_update_link_status(s);
+    } else {
+        wr(s, R_FW2X_STATE, (rd(s, R_FW2X_STATE) & ~FW2X_RATE_MASK) | rate);
+    }
     trace_aqc107_link(up, rate);
     aq_link_irq(s);
     if (up) {
@@ -573,14 +813,32 @@ static void aq_link_timer(void *opaque)
     }
 }
 
+/*
+ * The rates the host asks the firmware for: FW 2.x control 0x368 (unless link drop), or the A2 link options last
+ * handed over (link up requested, mode active).
+ */
+static uint32_t aq_fw_wanted_rates(AQC107State *s)
+{
+    if (s->aq2) {
+        if ((s->a2_link_ctl & 0xf) != A2_MODE_ACTIVE || !(s->a2_link_opt & A2_LINK_UP)) {
+            return 0;
+        }
+        return a2_rates_to_fw2x(s->a2_link_opt);
+    }
+    if (rd(s, R_FW2X_CONTROL2) & FW2X_CTRL2_LINK_DROP) {
+        return 0;
+    }
+    return rd(s, R_FW2X_CONTROL);
+}
+
 /* The firmware looks at what the host asks for and (re)negotiates. */
 static void aq_fw_link_update(AQC107State *s)
 {
-    uint32_t want = rd(s, R_FW2X_CONTROL) & aq_partner_rates(s);
+    uint32_t want = aq_fw_wanted_rates(s) & aq_partner_rates(s) & s->chip_rates;
     uint32_t rate = 0;
     bool carrier = !qemu_get_queue(s->nic)->link_down;
 
-    if (want && carrier && !(rd(s, R_FW2X_CONTROL2) & FW2X_CTRL2_LINK_DROP)) {
+    if (want && carrier) {
         rate = 1u << (31 - clz32(want));
     }
     if (!rate) {
@@ -631,6 +889,9 @@ static void aq_reset_rx(AQC107State *s)
     wr(s, 0x6180, 0x80000000);                  /* RDM DCA enable */
     memset(s->rss_key, 0, sizeof(s->rss_key));
     memset(s->rss_redir, 0, sizeof(s->rss_redir));
+    if (s->aq2) {
+        aq_reset_range(s, R_A2_ART_TAG(0), R_A2_ART_TAG(A2_ART_ENTRIES));
+    }
     for (int r = 0; r < AQ_RINGS; r++) {
         timer_del(s->rx_mod[r].timer);
         s->rx_mod[r].first = -1;
@@ -675,8 +936,52 @@ static void aq_soft_reset(AQC107State *s)
     }
     timer_del(s->link_timer);
     s->link_target = 0;
-    fw_boot(s);
+    if (s->aq2) {
+        a2_fw_boot(s);
+    } else {
+        fw_boot(s);
+    }
     aq_set_link(s, 0);
+}
+
+/*
+ * A2 reboot request (0x3040 bit 0): the firmware restarts and resets the MAC on its way up. Linux's AQ2 code resets
+ * the chip this way only (never through 0x0) on every interface up and then expects ring heads at 0, so the blocks
+ * are reset whatever their reset-disable bits say.
+ */
+static void a2_fw_reboot(AQC107State *s, uint32_t val)
+{
+    trace_aqc107_a2_reboot(val);
+    aq_reset_itr(s);
+    aq_reset_rx(s);
+    aq_reset_tx(s);
+    aq_reset_range(s, 0x4000, 0x5000);
+    wr(s, R_MPI_RESETCTRL, RESET_DIS);
+    timer_del(s->link_timer);
+    s->link_target = 0;
+    a2_fw_boot(s);
+    aq_set_link(s, 0);
+}
+
+/*
+ * The host wrote 1 to 0xe00: the firmware takes the input buffer (the link control and options are what it acts
+ * on; MTU, MAC address and request policy are kept but not enforced) and is done at once (0xe04 stays 0).
+ */
+static void a2_fw_host_finished(AQC107State *s)
+{
+    uint32_t opt = a2_in(s, A2_IN_LINK_OPTIONS);
+    bool reneg = (opt & A2_LINK_RENEGOTIATE) && !(s->a2_link_opt & A2_LINK_RENEGOTIATE);
+
+    s->a2_link_ctl = a2_in(s, A2_IN_LINK_CONTROL);
+    s->a2_link_opt = opt;
+    trace_aqc107_a2_fw_ack(s->a2_link_ctl, opt, a2_in(s, A2_IN_MTU));
+    if (reneg && s->link_up) {
+        aq_set_link(s, 0);      /* renegotiation drops the link; it comes back after link-delay-ms */
+    }
+    aq_fw_link_update(s);
+    if (s->link_up) {
+        a2_update_link_status(s);   /* pause bits follow the options */
+    }
 }
 
 static void aqc107_reset(AQC107State *s)
@@ -694,7 +999,11 @@ static void aqc107_reset(AQC107State *s)
     s->link_target = 0;
     s->link_up = false;
     s->link_rate = 0;
-    fw_boot(s);
+    if (s->aq2) {
+        a2_fw_boot(s);
+    } else {
+        fw_boot(s);
+    }
     memset(s->rx_pkts, 0, sizeof(s->rx_pkts));
     memset(s->rx_octs, 0, sizeof(s->rx_octs));
     memset(s->tx_pkts, 0, sizeof(s->tx_pkts));
@@ -897,6 +1206,21 @@ static void aq_tx_kick(AQC107State *s, int r)
 
 /* ---- RX ---- */
 
+/* all-multicast: the accept-all mask bit, or an enabled multicast filter (the 12-bit hash is not modelled) */
+static bool aq_rx_allmulti(AQC107State *s)
+{
+    if (rd(s, R_RPF_MCF_MASK) & (1u << 14)) {
+        return true;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (rd(s, R_RPF_MCF(i)) & 0x80000000u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* AQ1 address filters: promiscuous, broadcast, all-multicast, the unicast table */
 static bool aq_rx_accept(AQC107State *s, const uint8_t *dst)
 {
     uint32_t l2bc = rd(s, R_RPF_L2BC);
@@ -909,15 +1233,8 @@ static bool aq_rx_accept(AQC107State *s, const uint8_t *dst)
     if (is_broadcast_ether_addr(dst)) {
         return l2bc & 1;
     }
-    if (is_multicast_ether_addr(dst)) {
-        if (rd(s, R_RPF_MCF_MASK) & (1u << 14)) {
-            return true;
-        }
-        for (int i = 0; i < 8; i++) {
-            if (rd(s, R_RPF_MCF(i)) & 0x80000000u) {
-                return true;                    /* the 12-bit hash filters are not modelled: accept */
-            }
-        }
+    if (is_multicast_ether_addr(dst) && aq_rx_allmulti(s)) {
+        return true;
     }
     for (int i = 0; i < 38; i++) {
         uint32_t m = rd(s, R_RPF_L2UC_MSW(i));
@@ -929,19 +1246,78 @@ static bool aq_rx_accept(AQC107State *s, const uint8_t *dst)
     return false;
 }
 
-static int aq_rx_pick_ring(AQC107State *s, uint32_t *hash, uint32_t *rss_type)
+/*
+ * AQ2: the tag the RPF filters give a frame, the action resolver's input. Unicast filter tag (also for multicast
+ * addresses in the unicast table) or the broadcast tag in bits 5:0, all-multicast bit 6, untagged bit 14, VLAN
+ * priority 31:29. Ethertype, VLAN filter, L3/L4 and flexible filter tags are not modelled and stay 0.
+ */
+static uint32_t aq2_rx_tag(AQC107State *s, const uint8_t *l2)
 {
-    uint32_t ctl1 = rd(s, R_RSS_CTL1);
+    uint32_t lsw = (l2[2] << 24) | (l2[3] << 16) | (l2[4] << 8) | l2[5];
+    uint32_t msw = (l2[0] << 8) | l2[1];
+    uint32_t tpid = rd(s, R_RPF_VLAN_TPID);
+    uint16_t et = lduw_be_p(l2 + 12);
+    uint32_t tag = 0;
+
+    if (is_broadcast_ether_addr(l2)) {
+        if (rd(s, R_RPF_L2BC) & 1) {
+            tag |= rd(s, R_RPF_L2BC_TAG) & A2_TAG_UC_MASK;
+        }
+    } else {
+        for (int i = 0; i < 38; i++) {
+            uint32_t m = rd(s, R_RPF_L2UC_MSW(i));
+
+            if ((m & 0x80000000u) && (m & 0xffff) == msw && rd(s, R_RPF_L2UC_LSW(i)) == lsw) {
+                tag |= (m >> 22) & A2_TAG_UC_MASK;
+                break;
+            }
+        }
+        if (is_multicast_ether_addr(l2) && aq_rx_allmulti(s)) {
+            tag |= A2_TAG_ALLMC;
+        }
+    }
+    if (et == (tpid & 0xffff) || et == (tpid >> 16)) {
+        tag |= (uint32_t)(l2[14] >> 5) << A2_TAG_PCP_SHIFT;
+    } else if (rd(s, R_RPF_VLAN_MODE) & (1u << 2)) {
+        tag |= A2_TAG_UNTAG;
+    }
+    return tag;
+}
+
+/* AQ2: the first enabled action resolver entry whose masked tag matches; its action, or 0 if none matches. */
+static uint32_t aq2_art_lookup(AQC107State *s, uint32_t tag)
+{
+    uint32_t sections = rd(s, R_A2_ART_SECTIONS) & 0xffff;
+
+    for (int i = 0; i < A2_ART_ENTRIES; i++) {
+        uint32_t act;
+
+        if (!(sections & (1u << (i / 8)))) {
+            i |= 7;
+            continue;
+        }
+        act = rd(s, R_A2_ART_ACTION(i)) & 0x7ff;
+        if ((act & A2_ACT_ENABLE) && !((tag ^ rd(s, R_A2_ART_TAG(i))) & rd(s, R_A2_ART_MASK(i)))) {
+            trace_aqc107_a2_art(tag, i, act);
+            return act;
+        }
+    }
+    trace_aqc107_a2_art(tag, -1, 0);
+    return 0;
+}
+
+/* RSS hash and type when RSS is on (0x54c0 bit 31); false otherwise */
+static bool aq_rss_hash(AQC107State *s, uint32_t *hash, uint32_t *rss_type)
+{
     bool ip4, ip6;
     EthL4HdrProto l4;
     NetRxPktRssType t;
     uint8_t key[40];
-    unsigned bits, entry;
 
     *hash = 0;
     *rss_type = 0;
-    if (!(ctl1 & 0x80000000u)) {
-        return 0;
+    if (!(rd(s, R_RSS_CTL1) & 0x80000000u)) {
+        return false;
     }
     net_rx_pkt_get_protocols(s->rx_pkt, &ip4, &ip6, &l4);
     if (ip4) {
@@ -951,13 +1327,49 @@ static int aq_rx_pick_ring(AQC107State *s, uint32_t *hash, uint32_t *rss_type)
         t = l4 == ETH_L4_HDR_PROTO_TCP ? NetPktRssIpV6Tcp : NetPktRssIpV6;
         *rss_type = l4 == ETH_L4_HDR_PROTO_TCP ? 5 : 2;
     } else {
-        return 0;
+        return false;
     }
     /* the driver writes the key reversed, one big-endian word per address */
     for (int a = 0; a < 10; a++) {
         stl_be_p(&key[(9 - a) * 4], s->rss_key[a]);
     }
     *hash = net_rx_pkt_calc_rss_hash(s->rx_pkt, t, key);
+    return true;
+}
+
+/* The ring a frame goes to, or -1 when the filters drop it. */
+static int aq_rx_pick_ring(AQC107State *s, const uint8_t *l2, uint32_t *hash, uint32_t *rss_type)
+{
+    uint32_t ctl1 = rd(s, R_RSS_CTL1);
+    bool rss = aq_rss_hash(s, hash, rss_type);
+    unsigned bits, entry;
+
+    if (s->aq2 && (rd(s, R_RPF_NEW_CTRL) & (1u << 11))) {
+        uint32_t act = aq2_art_lookup(s, aq2_rx_tag(s, l2));
+        uint32_t idx = (act >> 2) & 0x1f;
+
+        if (act) {
+            switch ((act >> 8) & 7) {
+            case 0:
+                return -1;                      /* drop */
+            case 1:
+                if (act & A2_ACT_RSS) {         /* traffic class: its queue from the AQ2 redirection table */
+                    unsigned i = rss ? (*hash & 63) : 0;
+
+                    return (rd(s, R_A2_RSS_REDIR(idx, i)) >> (5 * (idx & 3))) & 0x1f;
+                }
+                return idx;                     /* queue */
+            default:
+                break;                          /* unknown action: the AQ1 filters decide */
+            }
+        }
+    }
+    if (!aq_rx_accept(s, l2)) {
+        return -1;
+    }
+    if (!rss) {
+        return 0;
+    }
     bits = ctl1 & 0xf;
     if (bits > 3) {
         bits = 3;
@@ -1019,16 +1431,16 @@ static ssize_t aqc107_receive_iov(NetClientState *nc, const struct iovec *iov, i
         iovcnt = 1;
     }
     iov_to_buf(iov, iovcnt, 0, l2, sizeof(l2));
-    if (!aq_rx_accept(s, l2)) {
-        trace_aqc107_rx_filtered(l2[0], l2[1], l2[2], l2[3], l2[4], l2[5]);
-        return orig;
-    }
     t = aq_stat_type(l2);
 
     net_rx_pkt_unset_vhdr(s->rx_pkt);
     net_rx_pkt_set_packet_type(s->rx_pkt, get_eth_packet_type(PKT_GET_ETH_HDR(l2)));
     net_rx_pkt_set_protocols(s->rx_pkt, iov, iovcnt, 0);
-    r = aq_rx_pick_ring(s, &hash, &rss_type);
+    r = aq_rx_pick_ring(s, l2, &hash, &rss_type);
+    if (r < 0) {
+        trace_aqc107_rx_filtered(l2[0], l2[1], l2[2], l2[3], l2[4], l2[5]);
+        return orig;
+    }
     ctl = rd(s, R_RX_CTL(r));
     rsize = ctl & RING_LEN_MASK;
     if (!(ctl & RING_EN) || !rsize) {
@@ -1266,6 +1678,10 @@ static uint64_t aqc107_read(void *opaque, hwaddr addr, unsigned size)
         v = s->tx_dma_octs >> 32;
         break;
     default:
+        if (s->aq2 && a >= A2_OUT + A2_OUT_STATS && a < A2_OUT + A2_OUT_STATS + A2_OUT_STATS_SIZE) {
+            v = a2_stat_word(s, a - (A2_OUT + A2_OUT_STATS));
+            break;
+        }
         v = rd(s, a);
         break;
     }
@@ -1289,6 +1705,39 @@ static void aqc107_write(void *opaque, hwaddr addr, uint64_t val64, unsigned siz
         uint32_t mask = ((1u << (size * 8)) - 1) << sh;
 
         val = (rd(s, a) & ~mask) | ((val << sh) & mask);
+    }
+
+    if (s->aq2) {
+        switch (a) {
+        case R_A2_HOST_FINISHED:
+            if (val & 1) {
+                a2_fw_host_finished(s);
+            }
+            return;
+        case R_A2_MCP_FINISHED:
+        case R_A2_HOST_REQ_INT:
+        case R_A2_FPGA_VER:
+            trace_aqc107_ro_write(a, val);
+            return;
+        case R_A2_HOST_REQ_SET:
+            wr(s, R_A2_HOST_REQ_INT, rd(s, R_A2_HOST_REQ_INT) | val);
+            return;
+        case R_A2_HOST_REQ_CLR:
+            wr(s, R_A2_HOST_REQ_INT, rd(s, R_A2_HOST_REQ_INT) & ~val);
+            return;
+        case R_A2_MIF_BOOT:
+            /* only the reboot request is acted on; the boot status bits belong to the firmware */
+            if (val & A2_BOOT_REBOOT) {
+                a2_fw_reboot(s, val);
+            }
+            return;
+        default:
+            if (a >= A2_OUT && a < A2_OUT + A2_BUF_SIZE) {
+                trace_aqc107_ro_write(a, val);
+                return;
+            }
+            break;
+        }
     }
 
     switch (a) {
@@ -1537,7 +1986,40 @@ static void aqc107_realize(PCIDevice *pdev, Error **errp)
     pdev->config[PCI_CACHE_LINE_SIZE] = 0x10;
     pdev->config[PCI_INTERRUPT_PIN] = 1;
 
-    memory_region_init_io(&s->mmio, OBJECT(s), &aqc107_mmio_ops, s, "aqc107-mmio", AQ_MMIO_SIZE);
+    /*
+     * Atlantic 2 ids end in 0xc0 (AQC113 0x04c0, AQC113C 0x14c0, AQC113CA 0x34c0, AQC113CS 0x94c0, AQC114CS 0x93c0,
+     * AQC115C 0x12c0, AQC116C 0x11c0, the development id 0x00c0). The subsystem id defaults to 1d6a:0001 on the
+     * AQ1 and to the device id on the AQ2: Apple's AQC107 personality matches "pci1d6a,1", so an AQ2 that kept it
+     * would match Apple's AQC107 class as well as its AQC113 one.
+     */
+    s->aq2 = (s->device_id & 0xff) == 0xc0;
+    pci_set_word(pdev->config + PCI_DEVICE_ID, s->device_id);
+    pci_set_word(pdev->config + PCI_SUBSYSTEM_ID, s->subsys_id ? s->subsys_id : s->aq2 ? s->device_id : 0x0001);
+    if (s->aq2) {
+        pdev->config[PCI_REVISION_ID] = 0x03;
+    }
+    if (!s->fw_version) {
+        s->fw_version = s->aq2 ? 0x0103001f : 0x03010079;   /* A2 FW 1.3.31, FW 3.1.121 */
+    }
+    switch (s->device_id) {
+    case 0x93c0:                                            /* AQC114CS */
+    case 0x08b1: case 0x88b1: case 0xd108: case 0x11b1: case 0x91b1:
+        s->chip_rates = FW2X_RATE_10M | FW2X_RATE_100M | FW2X_RATE_1G | FW2X_RATE_2G5 | FW2X_RATE_5G;
+        break;
+    case 0x12c0:                                            /* AQC115C */
+    case 0x09b1: case 0x89b1: case 0xd109: case 0x12b1: case 0x92b1:
+        s->chip_rates = FW2X_RATE_10M | FW2X_RATE_100M | FW2X_RATE_1G | FW2X_RATE_2G5;
+        break;
+    case 0x11c0:                                            /* AQC116C */
+        s->chip_rates = FW2X_RATE_10M | FW2X_RATE_100M | FW2X_RATE_1G;
+        break;
+    default:
+        s->chip_rates = FW2X_RATE_10M | FW2X_RATE_MASK;
+        break;
+    }
+
+    memory_region_init_io(&s->mmio, OBJECT(s), &aqc107_mmio_ops, s, "aqc107-mmio",
+                          s->aq2 ? AQ2_MMIO_SIZE : AQ1_MMIO_SIZE);
     pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64, &s->mmio);
     memory_region_init(&s->msix, OBJECT(s), "aqc107-msix", AQ_MSIX_BAR_SIZE);
     pci_register_bar(pdev, 2, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64, &s->msix);
@@ -1648,12 +2130,12 @@ static const VMStateDescription vmstate_aq_txctx = {
 
 static const VMStateDescription vmstate_aqc107 = {
     .name = "aqc107",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, AQC107State),
         VMSTATE_MSIX(parent_obj, AQC107State),
-        VMSTATE_UINT32_ARRAY(regs, AQC107State, AQ_MMIO_SIZE / 4),
+        VMSTATE_UINT32_ARRAY(regs, AQC107State, AQ_REGS_SIZE / 4),
         VMSTATE_UINT8_ARRAY(fwram, AQC107State, FW_RAM_SIZE),
         VMSTATE_UINT32(sem_taken, AQC107State),
         VMSTATE_UINT32_ARRAY(rss_key, AQC107State, 10),
@@ -1672,10 +2154,14 @@ static const VMStateDescription vmstate_aqc107 = {
         VMSTATE_STRUCT_ARRAY(rx_mod, AQC107State, AQ_RINGS, 1, vmstate_aq_mod, AQModTimer),
         VMSTATE_STRUCT_ARRAY(tx_mod, AQC107State, AQ_RINGS, 1, vmstate_aq_mod, AQModTimer),
         VMSTATE_BOOL(rx_blocked, AQC107State),
-        VMSTATE_UINT32_ARRAY(rx_pkts, AQC107State, STAT_N),
-        VMSTATE_UINT32_ARRAY(rx_octs, AQC107State, STAT_N),
-        VMSTATE_UINT32_ARRAY(tx_pkts, AQC107State, STAT_N),
-        VMSTATE_UINT32_ARRAY(tx_octs, AQC107State, STAT_N),
+        VMSTATE_UINT64_ARRAY(rx_pkts, AQC107State, STAT_N),
+        VMSTATE_UINT64_ARRAY(rx_octs, AQC107State, STAT_N),
+        VMSTATE_UINT64_ARRAY(tx_pkts, AQC107State, STAT_N),
+        VMSTATE_UINT64_ARRAY(tx_octs, AQC107State, STAT_N),
+        VMSTATE_UINT32(a2_link_ctl, AQC107State),
+        VMSTATE_UINT32(a2_link_opt, AQC107State),
+        VMSTATE_UINT32(a2_tid, AQC107State),
+        VMSTATE_UINT32(a2_loops, AQC107State),
         VMSTATE_UINT64(rx_dma_pkts, AQC107State),
         VMSTATE_UINT64(rx_dma_octs, AQC107State),
         VMSTATE_UINT64(tx_dma_pkts, AQC107State),
@@ -1688,11 +2174,15 @@ static const VMStateDescription vmstate_aqc107 = {
 
 static const Property aqc107_properties[] = {
     DEFINE_NIC_PROPERTIES(AQC107State, conf),
-    /* FW 3.1.121 */
-    DEFINE_PROP_UINT32("fw-version", AQC107State, fw_version, 0x03010079),
+    /* 0x07b1 AQC107; an id ending in 0xc0 makes it an Atlantic 2 (AQC113 family) */
+    DEFINE_PROP_UINT16("device-id", AQC107State, device_id, 0x07b1),
+    /* 0: 0x0001 on the AQ1, the device id on the AQ2 */
+    DEFINE_PROP_UINT16("subsystem-id", AQC107State, subsys_id, 0),
+    /* major << 24 | minor << 16 | build; 0: FW 3.1.121 on the AQ1, A2 FW 1.3.31 on the AQ2 */
+    DEFINE_PROP_UINT32("fw-version", AQC107State, fw_version, 0),
     /* MIF ID low nibble: 0xa = B1 (production AQC107), 0x2 = B0 */
     DEFINE_PROP_UINT32("mif-id", AQC107State, mif_id, 0x0000000a),
-    /* link partner speed in Mb/s: 10000, 5000, 2500, 1000 or 100 */
+    /* link partner speed in Mb/s: 10000, 5000, 2500, 1000, 100 or 10 (10 on the AQ2 only) */
     DEFINE_PROP_UINT32("speed", AQC107State, speed, 10000),
     DEFINE_PROP_UINT32("link-delay-ms", AQC107State, link_delay_ms, 100),
     /* boot through the ROM loader (boot exit code 0xabba) instead of the flash loader */
@@ -1715,7 +2205,7 @@ static void aqc107_class_init(ObjectClass *klass, const void *data)
     k->subsystem_vendor_id = 0x1d6a;
     k->subsystem_id = 0x0001;
     rc->phases.hold = aqc107_reset_hold;
-    dc->desc = "Aquantia AQC107 10GBASE-T (Atlantic B1, FW 3.x interface)";
+    dc->desc = "Aquantia AQC107 10GBASE-T (Atlantic B1, FW 3.x interface; AQ2 with device-id=0x..c0)";
     dc->vmsd = &vmstate_aqc107;
     device_class_set_props(dc, aqc107_properties);
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
@@ -1740,9 +2230,30 @@ static const TypeInfo aqc107_info = {
     },
 };
 
+/* "aqc113": the same device with an AQC113 id by default (device-id still selects the other AQ2 parts) */
+#define TYPE_AQC113 "aqc113"
+
+static void aqc113_instance_init(Object *obj)
+{
+    AQC107(obj)->device_id = 0x04c0;
+}
+
+static void aqc113_class_init(ObjectClass *klass, const void *data)
+{
+    DEVICE_CLASS(klass)->desc = "Aquantia AQC113 10GBASE-T (Atlantic 2, A2 firmware interface)";
+}
+
+static const TypeInfo aqc113_info = {
+    .name = TYPE_AQC113,
+    .parent = TYPE_AQC107,
+    .class_init = aqc113_class_init,
+    .instance_init = aqc113_instance_init,
+};
+
 static void aqc107_register_types(void)
 {
     type_register_static(&aqc107_info);
+    type_register_static(&aqc113_info);
 }
 
 type_init(aqc107_register_types)

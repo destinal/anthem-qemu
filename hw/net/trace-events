@@ -625,6 +625,9 @@ aqc107_rx_desc(int ring, uint32_t idx, uint64_t buf, uint32_t w0, uint32_t w2, u
 aqc107_rx_drop(int ring, const char *why) "rx ring %d frame dropped: %s"
 aqc107_rx_blocked(int ring, uint32_t head, uint32_t tail) "rx ring %d full (head 0x%x tail 0x%x): waiting"
 aqc107_rx_filtered(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint8_t e, uint8_t f) "rx frame to %02x:%02x:%02x:%02x:%02x:%02x filtered"
+aqc107_a2_reboot(uint32_t val) "a2 firmware reboot request 0x%08x"
+aqc107_a2_fw_ack(uint32_t ctl, uint32_t opt, uint32_t mtu) "a2 input buffer taken: link control 0x%08x options 0x%08x mtu %u"
+aqc107_a2_art(uint32_t tag, int idx, uint32_t act) "a2 rx tag 0x%08x action resolver entry %d action 0x%03x"
 
 # bcm57766.c
 bcm57766_reg_read(uint32_t addr, uint32_t val) "0x%04x -> 0x%08x"
