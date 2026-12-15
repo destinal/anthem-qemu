@@ -1,5 +1,6 @@
 /*
- * QEMU Realtek RTL8168F / RTL8111F PCI Express gigabit Ethernet controller
+ * QEMU Realtek RTL8168F/G/H (RTL8111F/G/H) PCI Express gigabit Ethernet
+ * controller
  *
  * Copyright (c) 2026 The Anthem authors
  *
@@ -9,9 +10,15 @@
  * Linux r8169 and OpenBSD re(4) drivers do with the chip.  QEMU's rtl8139
  * is a different (pre-C+ register map) chip and is not used here.
  *
- * What is modelled (see MODEL-rtl8111.md for the long version):
- *  - one chip revision, the RTL8168F/8111F: TxConfig reports XID 0x480
- *    (Linux RTL_GIGA_MAC_VER_35, OpenBSD RL_HWREV_8168F);
+ * What is modelled (see MODEL-rtl8111.md and MODEL-rtl8168h.md):
+ *  - three chip revisions, chosen with the "hwrev" property (TxConfig bits
+ *    30..20): 0x480 RTL8168F/8111F (the default; Linux RTL_GIGA_MAC_VER_35,
+ *    OpenBSD RL_HWREV_8168F), 0x4c0 RTL8168G/8111G (VER_40, RL_HWREV_8168G)
+ *    and 0x541 RTL8168H/8111H (VER_46, RL_HWREV_8168H);
+ *  - on the G and H, the MAC OCP window (0xb0) and the PHY OCP window (0xb8)
+ *    that Linux uses, with PHYAR mapped onto the same PHY OCP space for
+ *    drivers that still use it (OpenBSD re(4)), and the RXDV gate (MISC
+ *    bit 19) that closes the receive path until the driver opens it;
  *  - BAR0 I/O and BAR2 64-bit MMIO onto the same 256-byte register file,
  *    PCIe endpoint, power management and single-vector MSI capabilities;
  *  - the C+ normal- and high-priority TX rings and the RX ring with 16-byte
@@ -26,9 +33,13 @@
  *  - unicast/broadcast/multicast-hash/promiscuous RX filters;
  *  - the tally counter dump (DTCCR);
  *  - TX IPv4/TCP/UDP (IPv4 and IPv6) checksum insertion, RX checksum
- *    verification, VLAN tag insertion and stripping.
- * Not modelled: large send (TSO), EEPROM bit-banging (the 8168F's drivers
- * read the MAC from IDR/ERI), wake-on-LAN, MSI-X, DASH/OOB, ASPM.
+ *    verification, VLAN tag insertion and stripping;
+ *  - large send (TSO) with descriptor format v2 (GTSENV4/GTSENV6), which
+ *    Linux turns on by default for the 8168H.
+ * Not modelled: the old large send format (LGSEND, 8169), EEPROM
+ * bit-banging (these revisions' drivers read the MAC from IDR/ERI),
+ * wake-on-LAN, MSI-X, DASH/OOB, ASPM, the PHY's and MAC's microcontrollers
+ * (firmware patches are stored and ignored).
  */
 
 #include "qemu/osdep.h"
@@ -63,10 +74,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(RTL8168State, RTL8168)
 #define RTL8168_IO_SIZE     0x100
 
 #define RTL8168_PCI_DEVICE_ID   0x8168
-#define RTL8168_PCI_REVISION    0x07
 
-/* TxConfig bits 31..20 for the RTL8168F/8111F (XID 0x480). */
-#define RTL8168_HWREV           0x48000000u
+/*
+ * Chip revisions (the "hwrev" property): TxConfig bits 30..20, Linux's XID.
+ * Bits 25..24 of TxConfig are the driver's inter-frame gap, not revision.
+ */
+#define RTL8168_HWREV_8168F     0x480
+#define RTL8168_HWREV_8168G     0x4c0
+#define RTL8168_HWREV_8168H     0x541
 #define RTL8168_HWREV_MASK      0xfcf00000u
 
 /* Register offsets. */
@@ -101,6 +116,8 @@ enum {
     R_ERIDR     = 0x70,
     R_ERIAR     = 0x74,
     R_EPHYAR    = 0x80,
+    R_MACOCP    = 0xb0,     /* 8168G and later: MAC OCP window */
+    R_PHYOCP    = 0xb8,     /* 8168G and later: PHY OCP window */
     R_MCU       = 0xd3,
     R_RMS       = 0xda,
     R_EFUSEAR   = 0xdc,
@@ -161,6 +178,9 @@ enum {
 /* MCU (0xd3): FIFOs always empty, link list always ready. */
 #define MCU_IDLE_BITS   0x32
 
+/* MISC (0xf0) byte 2, bit 19 of the register: RXDV gate (8168G and later) */
+#define MISC2_RXDV_GATE 0x08
+
 /* Indirect access registers: bit 31 is the command/completion flag. */
 #define IAR_FLAG        0x80000000u
 
@@ -173,6 +193,8 @@ enum {
 /* TX opts1, descriptor format v2 (8168C and later) */
 #define TXD1_GTSENV4    (1u << 26)
 #define TXD1_GTSENV6    (1u << 25)
+#define TXD1_GTTCPHO_SHIFT 18   /* large send: L4 header offset, 7 bits */
+#define TXD1_GTTCPHO_MASK 0x7f
 #define TXD_LGSEND      (1u << 27)
 #define TXD_LEN_MASK    0xffff
 
@@ -180,6 +202,8 @@ enum {
 #define TXD2_VLAN       (1u << 17)
 #define TXD2_TCPHO_SHIFT 18
 #define TXD2_TCPHO_MASK 0x3ff
+#define TXD2_MSS_SHIFT  18      /* large send: MSS, 11 bits */
+#define TXD2_MSS_MASK   0x7ff
 #define TXD2_IPV6CS     (1u << 28)
 #define TXD2_IPV4CS     (1u << 29)
 #define TXD2_TCPCS      (1u << 30)
@@ -213,8 +237,27 @@ enum {
 /* Time the PHY takes to auto-negotiate after a reset or restart. */
 #define RTL8168_AN_DELAY_NS     (500 * SCALE_MS)
 
-/* Internal PHY */
+/*
+ * Internal PHY.  Its registers live in a 16-bit OCP address space: the
+ * standard register N at 0xa400 + 2N, and "page P register R" (R >= 16)
+ * at P * 16 + (R - 16) * 2; page 0 means the standard block.  The 8168F's
+ * PHYAR reaches page 0 only (other pages read 0, as in the RTL8111 model);
+ * the 8168G/H reach all of it, through PHY OCP or through PHYAR.
+ */
 #define PHY_PAGE_SEL    0x1f
+#define PHY_STD_BASE    0xa400
+#define PHY_OCP_WORDS   0x8000
+#define PHY_STD(n)      ((PHY_STD_BASE >> 1) + (n))
+#define PHY_OCP_STATE   0xa420  /* page 0xa42 reg 0x10: bits 2..0 PHY state */
+#define PHY_OCP_MMDDATA 0xa41c  /* reg 14, MMD data over clause 22 */
+#define PHY_OCP_PARAM_ADDR 0xa436 /* page 0xa43 reg 0x13 */
+#define PHY_OCP_PARAM_DATA 0xa438 /* page 0xa43 reg 0x14 */
+#define PHY_OCP_EEE_ABLE 0xa5c4 /* MMD 3.20 */
+#define PHY_OCP_EEE_ADV 0xa5d0  /* MMD 7.60 */
+#define PHY_OCP_EEE_LPA 0xa5d2  /* MMD 7.61 */
+#define PHY_OCP_MCU_STATUS 0xb800 /* page 0xb80 reg 0x10 */
+#define PHY_OCP_MCU_CTRL 0xb820 /* page 0xb82 reg 0x10 */
+#define PHY_EEE_100_1000 0x0006 /* 100BASE-TX and 1000BASE-T EEE */
 #define PHY_ID1         0x001c  /* Realtek OUI 0x000732 */
 #define PHY_ID2         0xc800  /* model 0, rev 0: "Generic FE-GE Realtek PHY" */
 #define PHY_SR_8211     0x11    /* RTL8211B/C-style PHY specific status */
@@ -245,6 +288,9 @@ enum {
 };
 
 #define ERI_WORDS   (0x1000 / 4)
+#define MAC_OCP_WORDS 0x8000
+#define PHY_PARAM_WORDS 0x10000
+#define RTL8168_TSO_SEG_MAX (256 + TXD2_MSS_MASK + 64)
 
 struct RTL8168State {
     PCIDevice parent_obj;
@@ -253,6 +299,7 @@ struct RTL8168State {
     NICConf conf;
     MemoryRegion mmio;
     MemoryRegion io;
+    uint32_t hwrev;         /* TxConfig bits 30..20 */
 
     uint8_t regs[RTL8168_REGS_SIZE];
     uint16_t isr;
@@ -270,16 +317,20 @@ struct RTL8168State {
     bool tx_drop;
 
     uint8_t *rxbuf;
+    uint8_t *tsobuf;
 
-    /* Internal PHY, page 0 only; other pages read 0 and ignore writes */
-    uint16_t phy[32];
+    /* Internal PHY: its OCP space (see PHY_STD), and the PHYAR page select */
+    uint16_t phy[PHY_OCP_WORDS];
     uint16_t phy_page;
+    uint16_t phy_param_addr;
+    uint16_t phy_param[PHY_PARAM_WORDS];
     bool phy_an_done;
     bool link_reported;
     QEMUTimer *an_timer;
 
     uint32_t eri[ERI_WORDS];
     uint16_t ephy[32];
+    uint16_t mac_ocp[MAC_OCP_WORDS];
 
     QEMUTimer *tctr_timer;
     int64_t tctr_base_ns;
@@ -308,6 +359,12 @@ static inline void rtl_w32(RTL8168State *s, int r, uint32_t v)
 static inline uint64_t rtl_r64(RTL8168State *s, int r)
 {
     return ldq_le_p(&s->regs[r]);
+}
+
+/* The 8168G and later revisions: MAC OCP, PHY OCP, RXDV gate. */
+static bool rtl8168_is_ocp(RTL8168State *s)
+{
+    return s->hwrev >= RTL8168_HWREV_8168G;
 }
 
 static bool rtl8168_bus_master(RTL8168State *s)
@@ -351,11 +408,11 @@ static void rtl8168_raise(RTL8168State *s, uint16_t bits)
 
 static int rtl8168_phy_speed(RTL8168State *s, bool *fd)
 {
-    uint16_t bmcr = s->phy[MII_BMCR];
+    uint16_t bmcr = s->phy[PHY_STD(MII_BMCR)];
 
     if (bmcr & BMCR_ANENABLE) {
-        uint16_t gb = s->phy[MII_CTRL1000];
-        uint16_t an = s->phy[MII_ANAR];
+        uint16_t gb = s->phy[PHY_STD(MII_CTRL1000)];
+        uint16_t an = s->phy[PHY_STD(MII_ANAR)];
 
         if (gb & MII_CTRL1000_FULL) {
             *fd = true;
@@ -397,7 +454,7 @@ static bool rtl8168_link_up(RTL8168State *s, int *speed, bool *fd)
     bool f;
 
     if (qemu_get_queue(s->nic)->link_down || !s->phy_an_done ||
-        (s->phy[MII_BMCR] & (BMCR_PDOWN | BMCR_ISOLATE))) {
+        (s->phy[PHY_STD(MII_BMCR)] & (BMCR_PDOWN | BMCR_ISOLATE))) {
         return false;
     }
     sp = rtl8168_phy_speed(s, &f);
@@ -415,8 +472,8 @@ static bool rtl8168_link_up(RTL8168State *s, int *speed, bool *fd)
 
 static bool rtl8168_pause(RTL8168State *s, bool fd)
 {
-    return fd && (s->phy[MII_BMCR] & BMCR_ANENABLE) &&
-           (s->phy[MII_ANAR] & MII_ANAR_PAUSE);
+    return fd && (s->phy[PHY_STD(MII_BMCR)] & BMCR_ANENABLE) &&
+           (s->phy[PHY_STD(MII_ANAR)] & MII_ANAR_PAUSE);
 }
 
 static void rtl8168_update_link(RTL8168State *s)
@@ -450,95 +507,83 @@ static void rtl8168_an_done(void *opaque)
 
 static void rtl8168_phy_reset(RTL8168State *s)
 {
-    memset(s->phy, 0, sizeof(s->phy));
-    s->phy[MII_BMCR] = BMCR_ANENABLE | BMCR_FULLDPLX | BMCR_SPEED1000;
-    s->phy[MII_PHYID1] = PHY_ID1;
-    s->phy[MII_PHYID2] = PHY_ID2;
-    s->phy[MII_ANAR] = MII_ANAR_TXFD | MII_ANAR_TX | MII_ANAR_10FD |
+    /*
+     * A BMCR reset clears the standard registers.  On the 8168G/H the rest
+     * of the PHY's OCP space (firmware patches, power-saving settings) is
+     * kept; the 8168F model clears all of page 0 as it always has.
+     */
+    memset(&s->phy[PHY_STD(0)], 0,
+           (rtl8168_is_ocp(s) ? 16 : 32) * sizeof(s->phy[0]));
+    s->phy[PHY_STD(MII_BMCR)] = BMCR_ANENABLE | BMCR_FULLDPLX | BMCR_SPEED1000;
+    s->phy[PHY_STD(MII_PHYID1)] = PHY_ID1;
+    s->phy[PHY_STD(MII_PHYID2)] = PHY_ID2;
+    s->phy[PHY_STD(MII_ANAR)] = MII_ANAR_TXFD | MII_ANAR_TX | MII_ANAR_10FD |
                        MII_ANAR_10 | MII_ANAR_CSMACD;
-    s->phy[MII_ANNP] = 0x2001;
-    s->phy[MII_CTRL1000] = MII_CTRL1000_FULL | MII_CTRL1000_HALF;
-    s->phy[MII_EXTSTAT] = MII_EXTSTAT_1000T_FD | MII_EXTSTAT_1000T_HD;
+    s->phy[PHY_STD(MII_ANNP)] = 0x2001;
+    s->phy[PHY_STD(MII_CTRL1000)] = MII_CTRL1000_FULL | MII_CTRL1000_HALF;
+    s->phy[PHY_STD(MII_EXTSTAT)] = MII_EXTSTAT_1000T_FD | MII_EXTSTAT_1000T_HD;
     s->phy_page = 0;
     rtl8168_phy_restart_an(s);
 }
 
-static uint16_t rtl8168_phy_read(RTL8168State *s, int reg)
+/* Registers of the standard block (0xa400 + 2 * reg) that the PHY computes. */
+static bool rtl8168_phy_std_read(RTL8168State *s, int reg, uint16_t *val)
 {
     int speed = 0;
     bool fd = false;
     bool up = rtl8168_link_up(s, &speed, &fd);
-    uint16_t val;
 
-    if (reg == PHY_PAGE_SEL) {
-        val = s->phy_page;
-    } else if (s->phy_page != 0) {
-        val = 0;
-    } else {
-        switch (reg) {
-        case MII_BMSR:
-            val = BMSR_CAPS;
-            if (s->phy_an_done && (s->phy[MII_BMCR] & BMCR_ANENABLE)) {
-                val |= BMSR_ANEGCOMPLETE;
-            }
-            if (up) {
-                val |= BMSR_LSTATUS;
-            }
-            break;
-        case MII_ANLPAR:
-            val = up ? PHY_LPA_UP : 0;
-            break;
-        case MII_ANER:
-            val = up ? 0x0005 : 0x0004;
-            break;
-        case MII_STAT1000:
-            val = up ? PHY_STAT1000_UP : 0;
-            break;
-        case PHY_SR_8211:
-            val = 0;
-            if (up) {
-                val = 0x0c00 | (fd ? 0x2000 : 0) |
-                      (speed == 1000 ? 0x8000 : speed == 100 ? 0x4000 : 0);
-            }
-            break;
-        case PHY_SR_GEN:
-            val = 0;
-            if (up) {
-                val = 0x0004 | (fd ? 0x0008 : 0) |
-                      (speed == 1000 ? 0x0820 : speed == 100 ? 0x0010 : 0);
-            }
-            break;
-        default:
-            val = s->phy[reg];
-            break;
+    switch (reg) {
+    case MII_BMSR:
+        *val = BMSR_CAPS;
+        if (s->phy_an_done && (s->phy[PHY_STD(MII_BMCR)] & BMCR_ANENABLE)) {
+            *val |= BMSR_ANEGCOMPLETE;
         }
+        if (up) {
+            *val |= BMSR_LSTATUS;
+        }
+        return true;
+    case MII_ANLPAR:
+        *val = up ? PHY_LPA_UP : 0;
+        return true;
+    case MII_ANER:
+        *val = up ? 0x0005 : 0x0004;
+        return true;
+    case MII_STAT1000:
+        *val = up ? PHY_STAT1000_UP : 0;
+        return true;
+    case PHY_SR_8211:
+        *val = 0;
+        if (up) {
+            *val = 0x0c00 | (fd ? 0x2000 : 0) |
+                   (speed == 1000 ? 0x8000 : speed == 100 ? 0x4000 : 0);
+        }
+        return true;
+    case PHY_SR_GEN:
+        *val = 0;
+        if (up) {
+            *val = 0x0004 | (fd ? 0x0008 : 0) |
+                   (speed == 1000 ? 0x0820 : speed == 100 ? 0x0010 : 0);
+        }
+        return true;
+    default:
+        return false;
     }
-    trace_rtl8168_phy_read(s->phy_page, reg, val);
-    return val;
 }
 
-static void rtl8168_phy_write(RTL8168State *s, int reg, uint16_t val)
+/* A write to the standard block; false when the register keeps the value. */
+static bool rtl8168_phy_std_write(RTL8168State *s, int reg, uint16_t val)
 {
     uint16_t old;
-
-    trace_rtl8168_phy_write(s->phy_page, reg, val);
-
-    if (reg == PHY_PAGE_SEL) {
-        s->phy_page = val;
-        return;
-    }
-    if (s->phy_page != 0) {
-        return;
-    }
 
     switch (reg) {
     case MII_BMCR:
         if (val & BMCR_RESET) {
             rtl8168_phy_reset(s);
-            return;
+            return true;
         }
-        old = s->phy[MII_BMCR];
-        s->phy[MII_BMCR] = val & ~BMCR_ANRESTART;
+        old = s->phy[PHY_STD(MII_BMCR)];
+        s->phy[PHY_STD(MII_BMCR)] = val & ~BMCR_ANRESTART;
         if (val & (BMCR_PDOWN | BMCR_ISOLATE)) {
             rtl8168_update_link(s);
         } else if ((val & BMCR_ANRESTART) ||
@@ -547,7 +592,7 @@ static void rtl8168_phy_write(RTL8168State *s, int reg, uint16_t val)
                                    BMCR_FULLDPLX))) {
             rtl8168_phy_restart_an(s);
         }
-        break;
+        return true;
     case MII_BMSR:
     case MII_PHYID1:
     case MII_PHYID2:
@@ -557,10 +602,119 @@ static void rtl8168_phy_write(RTL8168State *s, int reg, uint16_t val)
     case MII_EXTSTAT:
     case PHY_SR_8211:
     case PHY_SR_GEN:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* 8168G and later: a read of the PHY's OCP space (addr is even). */
+static uint16_t rtl8168_phy_ocp_read(RTL8168State *s, uint16_t addr)
+{
+    uint16_t val;
+
+    if (addr >= PHY_STD_BASE && addr < PHY_STD_BASE + 64 &&
+        rtl8168_phy_std_read(s, (addr - PHY_STD_BASE) >> 1, &val)) {
+        goto out;
+    }
+    switch (addr) {
+    case PHY_OCP_STATE:
+        /* 3 = LAN on, 5 = powered down; nothing ever waits in between */
+        val = (s->phy[addr >> 1] & ~7) |
+              ((s->phy[PHY_STD(MII_BMCR)] & BMCR_PDOWN) ? 5 : 3);
+        break;
+    case PHY_OCP_MMDDATA:
+        val = 0;    /* MMD reads over clause 22 return 0 on the internal PHY */
+        break;
+    case PHY_OCP_PARAM_DATA:
+        val = s->phy_param[s->phy_param_addr];
+        break;
+    case PHY_OCP_EEE_ABLE:
+        val = PHY_EEE_100_1000;
+        break;
+    case PHY_OCP_EEE_LPA:
+        /* The link partner offers EEE at 100 and 1000 Mbit/s. */
+        val = s->link_reported ? PHY_EEE_100_1000 : 0;
+        break;
+    case PHY_OCP_MCU_STATUS:
+        /* PHY patch handshake: "patch ready" (bit 6) follows the request. */
+        val = (s->phy[addr >> 1] & ~0x0040) |
+              ((s->phy[PHY_OCP_MCU_CTRL >> 1] & 0x0010) ? 0x0040 : 0);
         break;
     default:
-        s->phy[reg] = val;
+        val = s->phy[addr >> 1];
         break;
+    }
+out:
+    trace_rtl8168_phy_ocp_read(addr, val);
+    return val;
+}
+
+static void rtl8168_phy_ocp_write(RTL8168State *s, uint16_t addr, uint16_t val)
+{
+    trace_rtl8168_phy_ocp_write(addr, val);
+
+    if (addr >= PHY_STD_BASE && addr < PHY_STD_BASE + 64 &&
+        rtl8168_phy_std_write(s, (addr - PHY_STD_BASE) >> 1, val)) {
+        return;
+    }
+    switch (addr) {
+    case PHY_OCP_PARAM_ADDR:
+        s->phy_param_addr = val;
+        break;
+    case PHY_OCP_PARAM_DATA:
+        s->phy_param[s->phy_param_addr++] = val;
+        break;
+    case PHY_OCP_EEE_ABLE:
+    case PHY_OCP_EEE_LPA:
+        break;
+    default:
+        s->phy[addr >> 1] = val;
+        break;
+    }
+}
+
+/*
+ * PHYAR's view of the PHY: registers 0-15 are the standard block whatever
+ * the page; 16-31 are in the page selected through register 0x1f, page 0
+ * being the standard block (the same mapping r8169 does in software for
+ * PHY OCP).  The 8168F reaches page 0 only.
+ */
+static int rtl8168_phyar_addr(RTL8168State *s, int reg)
+{
+    if (reg < 16 || s->phy_page == 0) {
+        return PHY_STD_BASE + reg * 2;
+    }
+    return ((s->phy_page << 4) + (reg - 16) * 2) & 0xfffe;
+}
+
+static uint16_t rtl8168_phy_read(RTL8168State *s, int reg)
+{
+    uint16_t val;
+
+    if (reg == PHY_PAGE_SEL) {
+        val = s->phy_page;
+    } else if (rtl8168_is_ocp(s)) {
+        val = rtl8168_phy_ocp_read(s, rtl8168_phyar_addr(s, reg));
+    } else if (s->phy_page != 0) {
+        val = 0;
+    } else if (!rtl8168_phy_std_read(s, reg, &val)) {
+        val = s->phy[PHY_STD(reg)];
+    }
+    trace_rtl8168_phy_read(s->phy_page, reg, val);
+    return val;
+}
+
+static void rtl8168_phy_write(RTL8168State *s, int reg, uint16_t val)
+{
+    trace_rtl8168_phy_write(s->phy_page, reg, val);
+
+    if (reg == PHY_PAGE_SEL) {
+        s->phy_page = val;
+    } else if (rtl8168_is_ocp(s)) {
+        rtl8168_phy_ocp_write(s, rtl8168_phyar_addr(s, reg), val);
+    } else if (s->phy_page == 0 && !rtl8168_phy_std_write(s, reg, val)) {
+        s->phy[PHY_STD(reg)] = val;
     }
 }
 
@@ -686,6 +840,42 @@ static void rtl8168_efusear(RTL8168State *s)
         ar = (ar & ~0xffu) | 0xff | IAR_FLAG;
     }
     rtl_w32(s, R_EFUSEAR, ar);
+}
+
+/*
+ * 8168G and later: the MAC OCP window.  Bit 31 set = write, else a read
+ * whose data is in bits 15..0 at once (r8169 reads straight back, with no
+ * flag to poll); register = bits 30..16 << 1.
+ */
+static void rtl8168_macocp(RTL8168State *s)
+{
+    uint32_t v = rtl_r32(s, R_MACOCP);
+    uint16_t addr = (v >> 15) & 0xfffe;
+
+    if (v & IAR_FLAG) {
+        trace_rtl8168_mac_ocp_write(addr, v & 0xffff);
+        s->mac_ocp[addr >> 1] = v;
+        v &= ~IAR_FLAG;
+    } else {
+        v = (v & 0x7fff0000) | s->mac_ocp[addr >> 1];
+        trace_rtl8168_mac_ocp_read(addr, v & 0xffff);
+    }
+    rtl_w32(s, R_MACOCP, v);
+}
+
+/* 8168G and later: the PHY OCP window, with the bit 31 flag of PHYAR. */
+static void rtl8168_phyocp(RTL8168State *s)
+{
+    uint32_t v = rtl_r32(s, R_PHYOCP);
+    uint16_t addr = (v >> 15) & 0xfffe;
+
+    if (v & IAR_FLAG) {
+        rtl8168_phy_ocp_write(s, addr, v & 0xffff);
+        v &= ~IAR_FLAG;
+    } else {
+        v = IAR_FLAG | (v & 0x7fff0000) | rtl8168_phy_ocp_read(s, addr);
+    }
+    rtl_w32(s, R_PHYOCP, v);
 }
 
 /* ------------------------------------------------------------------ */
@@ -938,27 +1128,10 @@ static void rtl8168_rx_csum(uint8_t *p, size_t len, uint32_t *opts1,
 /* ------------------------------------------------------------------ */
 /* Transmit */
 
-static void rtl8168_tx_frame(RTL8168State *s)
+/* VLAN insertion, padding and the send, for one frame on the wire. */
+static void rtl8168_tx_send(RTL8168State *s, uint8_t *p, size_t len,
+                            uint32_t o1, uint32_t o2)
 {
-    uint8_t *p = s->txbuf;
-    size_t len = s->tx_len;
-    uint32_t o1 = s->tx_opts1, o2 = s->tx_opts2;
-
-    if (o1 & (TXD1_GTSENV4 | TXD1_GTSENV6 | TXD_LGSEND)) {
-        qemu_log_mask(LOG_UNIMP, "rtl8168: large send is not modelled, "
-                      "frame of %zu bytes dropped\n", len);
-        s->cnt[CNT_TX_ER]++;
-        return;
-    }
-    if (len < ETH_HLEN) {
-        s->cnt[CNT_TX_ER]++;
-        return;
-    }
-
-    if (o2 & (TXD2_IPV4CS | TXD2_TCPCS | TXD2_UDPCS)) {
-        rtl8168_tx_csum(p, len, o2);
-    }
-
     /* The tag is held byte-swapped in the descriptor. */
     if (o2 & TXD2_VLAN) {
         memmove(p + 16, p + 12, len - 12);
@@ -975,6 +1148,127 @@ static void rtl8168_tx_frame(RTL8168State *s)
     trace_rtl8168_tx_frame(len, o1, o2);
     qemu_send_packet(qemu_get_queue(s->nic), p, len);
     s->cnt[CNT_TX_OK]++;
+}
+
+#define TCP_FLAG_FIN    0x01
+#define TCP_FLAG_PSH    0x08
+#define TCP_FLAG_CWR    0x80
+
+/*
+ * Large send, descriptor format v2 (GTSENV4/GTSENV6): cut the TCP payload
+ * into MSS-sized segments, each with the headers copied and fixed up (IP
+ * length, IPv4 ID and header checksum, TCP sequence number, flags and
+ * checksum), as the chip does.
+ */
+static void rtl8168_tx_tso(RTL8168State *s, uint8_t *p, size_t len,
+                           uint32_t o1, uint32_t o2)
+{
+    bool v6 = o1 & TXD1_GTSENV6;
+    uint32_t l4 = (o1 >> TXD1_GTTCPHO_SHIFT) & TXD1_GTTCPHO_MASK;
+    uint32_t mss = (o2 >> TXD2_MSS_SHIFT) & TXD2_MSS_MASK;
+    uint32_t ihl = 0, thl, hdr, off, seq, nseg = 0;
+    uint16_t type, id = 0;
+    uint8_t flags;
+    int l3;
+
+    type = rtl8168_l3(p, len, &l3);
+    if (!type || (type == ETH_P_IPV6) != v6 || !mss) {
+        goto bad;
+    }
+    if (!v6) {
+        ihl = (p[l3] & 0xf) * 4;
+        if (ihl < 20 || p[l3 + 9] != IP_PROTO_TCP) {
+            goto bad;
+        }
+        id = lduw_be_p(p + l3 + 4);
+    }
+    if (!l4) {
+        l4 = l3 + (v6 ? 40 : ihl);
+    }
+    if (l4 < l3 + (v6 ? 40 : ihl) || l4 + 20 > len) {
+        goto bad;
+    }
+    thl = (p[l4 + 12] >> 4) * 4;
+    hdr = l4 + thl;
+    if (thl < 20 || hdr > len || hdr + mss + 8 > RTL8168_TSO_SEG_MAX) {
+        goto bad;
+    }
+    seq = ldl_be_p(p + l4 + 4);
+    flags = p[l4 + 13];
+
+    off = hdr;
+    do {
+        uint32_t chunk = MIN(mss, len - off);
+        uint32_t seglen = hdr + chunk;
+        bool first = off == hdr, last = off + chunk >= len;
+        uint8_t *q = s->tsobuf;
+        uint8_t f = flags;
+        uint16_t csum;
+
+        memcpy(q, p, hdr);
+        memcpy(q + hdr, p + off, chunk);
+        if (!v6) {
+            stw_be_p(q + l3 + 2, seglen - l3);
+            stw_be_p(q + l3 + 4, id + nseg);
+            stw_be_p(q + l3 + 10, 0);
+            stw_be_p(q + l3 + 10, net_raw_checksum(q + l3, ihl));
+        } else {
+            stw_be_p(q + l3 + 4, seglen - l3 - 40);
+        }
+        stl_be_p(q + l4 + 4, seq + (off - hdr));
+        if (!last) {
+            f &= ~(TCP_FLAG_FIN | TCP_FLAG_PSH);
+        }
+        if (!first) {
+            f &= ~TCP_FLAG_CWR;
+        }
+        q[l4 + 13] = f;
+        stw_be_p(q + l4 + 16, 0);
+        csum = net_checksum_finish(
+            rtl8168_l4_sum(q, l3, v6, IP_PROTO_TCP, seglen - l4) +
+            net_checksum_add(seglen - l4, q + l4));
+        stw_be_p(q + l4 + 16, csum);
+
+        rtl8168_tx_send(s, q, seglen, o1, o2);
+        nseg++;
+        off += chunk;
+    } while (off < len);
+
+    trace_rtl8168_tx_tso(len, mss, nseg);
+    return;
+
+bad:
+    qemu_log_mask(LOG_GUEST_ERROR, "rtl8168: large send frame of %zu bytes "
+                  "(opts1 0x%08x opts2 0x%08x) is not TCP with a usable MSS, "
+                  "dropped\n", len, o1, o2);
+    s->cnt[CNT_TX_ER]++;
+}
+
+static void rtl8168_tx_frame(RTL8168State *s)
+{
+    uint8_t *p = s->txbuf;
+    size_t len = s->tx_len;
+    uint32_t o1 = s->tx_opts1, o2 = s->tx_opts2;
+
+    if (o1 & TXD_LGSEND) {
+        qemu_log_mask(LOG_UNIMP, "rtl8168: the old large send format is not "
+                      "modelled, frame of %zu bytes dropped\n", len);
+        s->cnt[CNT_TX_ER]++;
+        return;
+    }
+    if (len < ETH_HLEN) {
+        s->cnt[CNT_TX_ER]++;
+        return;
+    }
+    if (o1 & (TXD1_GTSENV4 | TXD1_GTSENV6)) {
+        rtl8168_tx_tso(s, p, len, o1, o2);
+        return;
+    }
+
+    if (o2 & (TXD2_IPV4CS | TXD2_TCPCS | TXD2_UDPCS)) {
+        rtl8168_tx_csum(p, len, o2);
+    }
+    rtl8168_tx_send(s, p, len, o1, o2);
 }
 
 static bool rtl8168_tx_ring(RTL8168State *s, int base_reg, uint32_t *idx)
@@ -1061,6 +1355,16 @@ static bool rtl8168_rx_enabled(RTL8168State *s)
     return (s->regs[R_CMD] & CMD_RE) && rtl8168_bus_master(s);
 }
 
+/*
+ * 8168G and later: with the RXDV gate closed (MISC bit 19) nothing reaches
+ * the receive FIFO; frames from the wire are lost, as on the chip.  Both
+ * drivers open it when they bring the interface up.
+ */
+static bool rtl8168_rx_gated(RTL8168State *s)
+{
+    return rtl8168_is_ocp(s) && (s->regs[R_MISC + 2] & MISC2_RXDV_GATE);
+}
+
 static bool rtl8168_rx_desc_owned(RTL8168State *s, uint32_t idx,
                                   uint32_t *o1)
 {
@@ -1129,6 +1433,10 @@ static ssize_t rtl8168_receive(NetClientState *nc, const uint8_t *buf,
     uint16_t cpcr = rtl_r16(s, R_CPCR);
 
     if (!rtl8168_rx_enabled(s) || size < ETH_HLEN) {
+        return size;
+    }
+    if (rtl8168_rx_gated(s)) {
+        trace_rtl8168_rx_gated(size);
         return size;
     }
     if (size > RTL8168_RXBUF_SIZE - 8) {
@@ -1292,7 +1600,7 @@ static uint8_t rtl8168_read_byte(RTL8168State *s, hwaddr a)
         return 0;
     case R_TCR ... R_TCR + 3: {
         uint32_t v = (rtl_r32(s, R_TCR) & ~RTL8168_HWREV_MASK) |
-                     RTL8168_HWREV | TCR_QUEUE_EMPTY;
+                     (s->hwrev << 20) | TCR_QUEUE_EMPTY;
         return v >> (8 * (a - R_TCR));
     }
     case R_TCTR ... R_TCTR + 3:
@@ -1397,6 +1705,12 @@ static void rtl8168_write(void *opaque, hwaddr addr, uint64_t val,
     if (TOUCHES(R_EFUSEAR + 3, 1)) {
         rtl8168_efusear(s);
     }
+    if (rtl8168_is_ocp(s) && TOUCHES(R_MACOCP + 3, 1)) {
+        rtl8168_macocp(s);
+    }
+    if (rtl8168_is_ocp(s) && TOUCHES(R_PHYOCP + 3, 1)) {
+        rtl8168_phyocp(s);
+    }
     if (TOUCHES(R_CMD, 1)) {
         rtl8168_cmd(s);
     }
@@ -1410,7 +1724,8 @@ static void rtl8168_write(void *opaque, hwaddr addr, uint64_t val,
         rtl8168_update_irq(s);
         rtl8168_flush_rx(s);
     }
-    if (TOUCHES(R_RCR, 4) || TOUCHES(R_RDSAR, 8)) {
+    if (TOUCHES(R_RCR, 4) || TOUCHES(R_RDSAR, 8) ||
+        (TOUCHES(R_MISC + 2, 1) && !rtl8168_rx_gated(s))) {
         rtl8168_flush_rx(s);
     }
 #undef TOUCHES
@@ -1445,6 +1760,10 @@ static void rtl8168_reset_hold(Object *obj, ResetType type)
     s->regs[R_CONFIG1] = 0x0d;      /* PM enable, I/O and memory mapped */
     s->regs[R_CONFIG2] = 0x10;      /* auxiliary power present */
     s->regs[R_PMCH] = 0xc0;
+    if (rtl8168_is_ocp(s)) {
+        /* The RXDV gate comes up closed; the driver opens it. */
+        s->regs[R_MISC + 2] = MISC2_RXDV_GATE;
+    }
 
     s->isr = 0;
     s->irq_level = false;
@@ -1464,6 +1783,7 @@ static void rtl8168_reset_hold(Object *obj, ResetType type)
     s->eri[0xf0 / 4] = (uint32_t)lduw_le_p(mac) << 16;
     s->eri[0xf4 / 4] = ldl_le_p(mac + 2);
     memset(s->ephy, 0, sizeof(s->ephy));
+    memset(s->mac_ocp, 0, sizeof(s->mac_ocp));
 
     memset(s->cnt, 0, sizeof(s->cnt));
 
@@ -1471,6 +1791,9 @@ static void rtl8168_reset_hold(Object *obj, ResetType type)
     s->tctr_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     s->link_reported = false;
+    memset(s->phy, 0, sizeof(s->phy));
+    memset(s->phy_param, 0, sizeof(s->phy_param));
+    s->phy_param_addr = 0;
     rtl8168_phy_reset(s);
     pci_set_irq(PCI_DEVICE(s), 0);
 }
@@ -1501,6 +1824,23 @@ static void rtl8168_realize(PCIDevice *d, Error **errp)
     RTL8168State *s = RTL8168(d);
     DeviceState *dev = DEVICE(d);
     uint8_t *mac;
+
+    switch (s->hwrev) {
+    case RTL8168_HWREV_8168F:
+        pci_config_set_revision(d->config, 0x07);
+        break;
+    case RTL8168_HWREV_8168G:
+        pci_config_set_revision(d->config, 0x0c);
+        break;
+    case RTL8168_HWREV_8168H:
+        pci_config_set_revision(d->config, 0x15);
+        break;
+    default:
+        error_setg(errp, "rtl8168: hwrev 0x%x is not modelled (0x%x 8168F, "
+                   "0x%x 8168G, 0x%x 8168H)", s->hwrev, RTL8168_HWREV_8168F,
+                   RTL8168_HWREV_8168G, RTL8168_HWREV_8168H);
+        return;
+    }
 
     d->config_write = rtl8168_write_config;
     d->config[PCI_INTERRUPT_PIN] = 1;
@@ -1537,6 +1877,7 @@ static void rtl8168_realize(PCIDevice *d, Error **errp)
 
     s->txbuf = g_malloc(RTL8168_TXBUF_SIZE);
     s->rxbuf = g_malloc(RTL8168_RXBUF_SIZE);
+    s->tsobuf = g_malloc(RTL8168_TSO_SEG_MAX);
 
     s->an_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rtl8168_an_done, s);
     s->tctr_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rtl8168_tctr_fire, s);
@@ -1555,6 +1896,7 @@ static void rtl8168_exit(PCIDevice *d)
     timer_free(s->tctr_timer);
     g_free(s->txbuf);
     g_free(s->rxbuf);
+    g_free(s->tsobuf);
     qemu_del_nic(s->nic);
     msi_uninit(d);
     if (pci_is_express(d)) {
@@ -1573,8 +1915,8 @@ static void rtl8168_instance_init(Object *obj)
 
 static const VMStateDescription vmstate_rtl8168 = {
     .name = "rtl8168",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, RTL8168State),
         VMSTATE_UINT8_ARRAY(regs, RTL8168State, RTL8168_REGS_SIZE),
@@ -1583,13 +1925,16 @@ static const VMStateDescription vmstate_rtl8168 = {
         VMSTATE_UINT32(tx_idx, RTL8168State),
         VMSTATE_UINT32(txhp_idx, RTL8168State),
         VMSTATE_UINT32(rx_idx, RTL8168State),
-        VMSTATE_UINT16_ARRAY(phy, RTL8168State, 32),
+        VMSTATE_UINT16_ARRAY(phy, RTL8168State, PHY_OCP_WORDS),
         VMSTATE_UINT16(phy_page, RTL8168State),
+        VMSTATE_UINT16(phy_param_addr, RTL8168State),
+        VMSTATE_UINT16_ARRAY(phy_param, RTL8168State, PHY_PARAM_WORDS),
         VMSTATE_BOOL(phy_an_done, RTL8168State),
         VMSTATE_BOOL(link_reported, RTL8168State),
         VMSTATE_TIMER_PTR(an_timer, RTL8168State),
         VMSTATE_UINT32_ARRAY(eri, RTL8168State, ERI_WORDS),
         VMSTATE_UINT16_ARRAY(ephy, RTL8168State, 32),
+        VMSTATE_UINT16_ARRAY(mac_ocp, RTL8168State, MAC_OCP_WORDS),
         VMSTATE_TIMER_PTR(tctr_timer, RTL8168State),
         VMSTATE_INT64(tctr_base_ns, RTL8168State),
         VMSTATE_UINT64_ARRAY(cnt, RTL8168State, CNT_NUM),
@@ -1599,6 +1944,7 @@ static const VMStateDescription vmstate_rtl8168 = {
 
 static const Property rtl8168_properties[] = {
     DEFINE_NIC_PROPERTIES(RTL8168State, conf),
+    DEFINE_PROP_UINT32("hwrev", RTL8168State, hwrev, RTL8168_HWREV_8168F),
 };
 
 static void rtl8168_class_init(ObjectClass *klass, const void *data)
@@ -1611,12 +1957,13 @@ static void rtl8168_class_init(ObjectClass *klass, const void *data)
     k->exit = rtl8168_exit;
     k->vendor_id = PCI_VENDOR_ID_REALTEK;
     k->device_id = RTL8168_PCI_DEVICE_ID;
-    k->revision = RTL8168_PCI_REVISION;
+    k->revision = 0x07;     /* the 8168F's; realize sets the G's and H's */
     k->subsystem_vendor_id = PCI_VENDOR_ID_REALTEK;
     k->subsystem_id = 0x0123;
     k->class_id = PCI_CLASS_NETWORK_ETHERNET;
     rc->phases.hold = rtl8168_reset_hold;
-    dc->desc = "Realtek RTL8168F/8111F PCIe Gigabit Ethernet";
+    dc->desc = "Realtek RTL8168F/G/H (8111F/G/H) PCIe Gigabit Ethernet "
+               "(hwrev=0x480 F, 0x4c0 G, 0x541 H)";
     dc->vmsd = &vmstate_rtl8168;
     device_class_set_props(dc, rtl8168_properties);
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);

@@ -250,6 +250,12 @@ rtl8168_rx_no_desc(uint32_t idx) "idx %u not owned by the chip"
 rtl8168_cmd(uint8_t cmd) "cmd 0x%02x"
 rtl8168_soft_reset(void) ""
 rtl8168_reset(void) ""
+rtl8168_phy_ocp_read(uint16_t addr, uint16_t val) "addr 0x%04x val 0x%04x"
+rtl8168_phy_ocp_write(uint16_t addr, uint16_t val) "addr 0x%04x val 0x%04x"
+rtl8168_mac_ocp_read(uint16_t addr, uint16_t val) "addr 0x%04x val 0x%04x"
+rtl8168_mac_ocp_write(uint16_t addr, uint16_t val) "addr 0x%04x val 0x%04x"
+rtl8168_tx_tso(uint64_t len, uint32_t mss, uint32_t segs) "len %"PRIu64" mss %u segments %u"
+rtl8168_rx_gated(uint64_t len) "RXDV gate closed, frame of %"PRIu64" bytes lost"
 
 # e1000e.c
 e1000e_cb_pci_realize(void) "E1000E PCI realize entry"
