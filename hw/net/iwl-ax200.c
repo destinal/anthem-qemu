@@ -1,5 +1,7 @@
 /*
- * Intel Wi-Fi 6 AX200 (8086:2723), modelled at the level its driver talks to it.
+ * Intel Wi-Fi 6 AX200 (8086:2723), modelled at the level its driver talks to it, and its integrated (CNVi)
+ * siblings on the same host interface: the AX201, AX101 and AX203 (Qu/QuZ MAC in the chipset, HR radio), as the
+ * types iwl-ax201, iwl-ax101 and iwl-ax203 (see the variant table below).
  *
  * Not a radio and not Intel's firmware: the firmware runs on the card's own CPUs and cannot run here, so this
  * device answers the way the firmware does at the host interface the driver sees (PCIe registers, the context
@@ -31,7 +33,53 @@
 #include "anx_wifi_ap.h"
 
 #define TYPE_IWL_AX200 "iwl-ax200"
-OBJECT_DECLARE_SIMPLE_TYPE(IwlState, IWL_AX200)
+#define TYPE_IWL_AX201 "iwl-ax201"
+#define TYPE_IWL_AX101 "iwl-ax101"
+#define TYPE_IWL_AX203 "iwl-ax203"
+OBJECT_DECLARE_TYPE(IwlState, IwlClass, IWL_AX200)
+
+/*
+ * What tells the cards of this family apart at the host interface: the PCI ids, the MAC type and step in CSR_HW_REV
+ * and the radio in CSR_HW_RF_ID (from which the driver picks its firmware file), whether the MAC is integrated
+ * (CNVi: the driver then sets the boot-time LTR through peripheral registers and tells the firmware about the
+ * platform's crystal in SOC_CONFIGURATION_CMD), the antennas the NVM reports, and the error-table addresses of the
+ * firmware the driver loads (its debug-address TLVs 55 and 54, which the driver checks ALIVE against).
+ * Every value can be overridden per instance (device-id, subsystem-id, hw-rev, rf-id, antennas, lmac-err-table,
+ * umac-err-table), e.g. -device iwl-ax201,device-id=0x34f0,hw-rev=0x331 for an Ice Lake AX201 on Qu B0 firmware.
+ */
+typedef struct IwlVariant {
+    const char *type;
+    const char *desc;
+    uint16_t device_id;
+    uint16_t subsystem_id;
+    uint32_t hw_rev;
+    uint32_t rf_id;
+    bool integrated;
+    uint8_t antennas;
+    uint32_t lmac_err_table;
+    uint32_t umac_err_table;
+} IwlVariant;
+
+static const IwlVariant iwl_variants[] = {
+    /* the retail AX200NGW, discrete; iwlwifi-cc-a0-77 */
+    { TYPE_IWL_AX200, "Intel Wi-Fi 6 AX200 (modelled at the driver interface)",
+      0x2723, 0x0084, IWL_AX200_HW_REV, IWL_AX200_RF_ID, false, 0x3, 0x004dff20, 0x00880128 },
+    /* Comet Lake PCH (8086:02f0) with the AX201 module (subsystem 0x0074: RF id nibble 7 = HR); QuZ, so
+     * iwlwifi-QuZ-a0-hr-b0-77. Qu-b0/Qu-c0 parts (Ice Lake 34f0, Jasper Lake 4df0) take hw-rev=0x331/0x332 */
+    { TYPE_IWL_AX201, "Intel Wi-Fi 6 AX201 160MHz, CNVi (modelled at the driver interface)",
+      0x02f0, 0x0074, IWL_QUZ_A0_HW_REV, IWL_RF_ID_HR2_B0, true, 0x3, 0x004affe0, 0x00880128 },
+    /* Jasper Lake PCH (8086:4df0) with the 1x1 AX101 (HR1, subsystem 0x0244); Qu C0, iwlwifi-Qu-c0-hr-b0-77 */
+    { TYPE_IWL_AX101, "Intel Wi-Fi 6 AX101, CNVi (modelled at the driver interface)",
+      0x4df0, 0x0244, IWL_QU_C0_HW_REV, IWL_RF_ID_HR1_B0, true, 0x1, 0x004affe0, 0x00880128 },
+    /* the AX203: HR2 limited to 80 MHz, which the subsystem id says (bit 9); on QuZ here (Comet Lake 06f0) */
+    { TYPE_IWL_AX203, "Intel Wi-Fi 6 AX203, CNVi (modelled at the driver interface)",
+      0x06f0, 0x0274, IWL_QUZ_A0_HW_REV, IWL_RF_ID_HR2_B0, true, 0x3, 0x004affe0, 0x00880128 },
+};
+
+struct IwlClass {
+    PCIDeviceClass parent_class;
+    const IwlVariant *variant;
+};
 
 #define BAR0_SIZE           (16 * KiB)
 #define MSIX_VECTORS        16
@@ -113,6 +161,14 @@ struct IwlState {
     /* the network behind the access points */
     NICState *nic;
     NICConf conf;
+
+    /* identity (0: the variant's value) */
+    uint32_t device_id;
+    uint32_t subsystem_id;
+    uint32_t hw_rev;
+    uint32_t rf_id;
+    uint8_t antennas;
+    bool integrated;
 
     uint32_t lmac_err_table;
     uint32_t umac_err_table;
@@ -882,8 +938,8 @@ static void cmd_nvm_get_info(IwlState *s, const IwlHcmd *c)
     r.mac_sku_flags = cpu_to_le32(NVM_MAC_SKU_FLAGS_BAND_2_4_ENABLED | NVM_MAC_SKU_FLAGS_BAND_5_2_ENABLED |
                                   NVM_MAC_SKU_FLAGS_802_11N_ENABLED | NVM_MAC_SKU_FLAGS_802_11AC_ENABLED |
                                   NVM_MAC_SKU_FLAGS_802_11AX_ENABLED);
-    r.tx_chains = cpu_to_le32(0x3);
-    r.rx_chains = cpu_to_le32(0x3);
+    r.tx_chains = cpu_to_le32(s->antennas);
+    r.rx_chains = cpu_to_le32(s->antennas);
     /* without lar=on, no LAR: the channel list below is the regulatory answer, no MCC exchange. With it (as on
      * most real cards), the driver asks MCC_UPDATE for the channel map */
     r.lar_enabled = cpu_to_le32(s->lar ? 1 : 0);
@@ -1120,6 +1176,53 @@ static void cmd_mcc_update(IwlState *s, const IwlHcmd *c)
     respond(s, c, &r, sizeof(r));
 }
 
+/*
+ * What the platform's crystal and LTR need, per CNVi PCI id (the driver's per-id configuration, pcie/drv.c and
+ * cfg/22000.c): the crystal start-up latency in us, the LTR apply delay code, and whether the low-latency crystal
+ * flag goes with it. Unknown ids: no expectation.
+ */
+static bool cnvi_soc_expect(uint16_t dev, uint32_t *latency, uint32_t *delay, bool *low)
+{
+    switch (dev) {
+    case 0x02f0: case 0x06f0:
+        *latency = 500; *delay = 1; *low = false;       /* 200 us */
+        return true;
+    case 0x34f0: case 0x3df0: case 0x4df0:
+        *latency = 1820; *delay = 3; *low = false;      /* 1820 us */
+        return true;
+    case 0x43f0: case 0xa0f0:
+        *latency = 12000; *delay = 2; *low = true;      /* 2500 us */
+        return true;
+    }
+    return false;
+}
+
+/* SOC_CONFIGURATION_CMD (v1/v2): the firmware learns whether it is on a discrete card or a CNVi, and the CNVi's
+ * crystal latency and LTR delay. Real firmware relies on it; the model only checks it against the part */
+static void cmd_soc_config(IwlState *s, const IwlHcmd *c)
+{
+    uint32_t flags = c->len >= 4 ? ldl_le_p(c->data) : 0, latency = c->len >= 8 ? ldl_le_p(c->data + 4) : 0;
+    uint32_t want_lat, want_delay;
+    bool want_low;
+
+    DBG(s, "soc config: flags 0x%x (%s, LTR delay %u%s), crystal latency %u us", flags,
+        (flags & SOC_CONFIG_CMD_FLAGS_DISCRETE) ? "discrete" : "integrated",
+        (flags & SOC_FLAGS_LTR_APPLY_DELAY_MASK) >> 2,
+        (flags & SOC_CONFIG_CMD_FLAGS_LOW_LATENCY) ? ", low-latency crystal" : "", latency);
+    if (!!(flags & SOC_CONFIG_CMD_FLAGS_DISCRETE) == s->integrated) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: SOC_CONFIGURATION_CMD says %s, the part is %s\n",
+                      s->integrated ? "discrete" : "integrated", s->integrated ? "integrated (CNVi)" : "discrete");
+    } else if (s->integrated && cnvi_soc_expect(s->device_id, &want_lat, &want_delay, &want_low) &&
+               (latency != want_lat || ((flags & SOC_FLAGS_LTR_APPLY_DELAY_MASK) >> 2) != want_delay ||
+                !!(flags & SOC_CONFIG_CMD_FLAGS_LOW_LATENCY) != want_low)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: SOC_CONFIGURATION_CMD for 8086:%04x: latency %u, LTR delay %u, "
+                      "low-latency %d; this platform wants %u, %u, %d\n", s->device_id, latency,
+                      (flags & SOC_FLAGS_LTR_APPLY_DELAY_MASK) >> 2, !!(flags & SOC_CONFIG_CMD_FLAGS_LOW_LATENCY),
+                      want_lat, want_delay, want_low);
+    }
+    respond_status(s, c, 0);
+}
+
 static void handle_cmd(IwlState *s, const IwlHcmd *c)
 {
     uint16_t id = (c->group << 8) | c->cmd;
@@ -1162,6 +1265,9 @@ static void handle_cmd(IwlState *s, const IwlHcmd *c)
         break;
     case WIDE(MAC_CONF_GROUP, SESSION_PROTECTION_CMD):
         cmd_session_protection(s, c);
+        break;
+    case WIDE(SYSTEM_GROUP, SOC_CONFIGURATION_CMD):
+        cmd_soc_config(s, c);
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "iwl-ax200: command %02x.%02x (v%u, %u bytes) answered with status 0\n",
@@ -1361,6 +1467,14 @@ static uint32_t prph_read(IwlState *s, uint32_t addr)
 static void prph_write(IwlState *s, uint32_t addr, uint32_t val)
 {
     addr &= 0x00ffffff;
+    /* the 22000 driver sends peripheral addresses masked to 20 bits */
+    if ((addr & 0xfffff) == (HPM_UMAC_LTR & 0xfffff) || (addr & 0xfffff) == (HPM_MAC_LTR_CSR & 0xfffff)) {
+        DBG(s, "boot-time LTR (integrated way): prph 0x%06x = 0x%08x", addr, val);
+        if (!s->integrated) {
+            qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: LTR through prph 0x%06x on a discrete part "
+                          "(that is the CNVi way)\n", addr);
+        }
+    }
     g_hash_table_insert(s->prph, GUINT_TO_POINTER(addr), GUINT_TO_POINTER(val));
 }
 
@@ -1458,6 +1572,13 @@ static void iwl_write(void *opaque, hwaddr a, uint64_t val, unsigned size)
     case CSR_HW_REV:
     case CSR_HW_RF_ID:
         return;                                 /* read-only */
+    case CSR_LTR_LONG_VAL_AD:
+        DBG(s, "boot-time LTR (discrete way): CSR_LTR_LONG_VAL_AD = 0x%08x", v);
+        if (s->integrated) {
+            qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: CSR_LTR_LONG_VAL_AD written on an integrated part "
+                          "(CNVi takes the LTR through HPM_UMAC_LTR)\n");
+        }
+        break;
     case CSR_UCODE_DRV_GP1_SET:
         set_reg32(s, CSR_UCODE_DRV_GP1, reg32(s, CSR_UCODE_DRV_GP1) | v);
         return;
@@ -1540,8 +1661,8 @@ static void iwl_reset_regs(IwlState *s)
     int i;
 
     memset(s->regs, 0, sizeof(s->regs));
-    set_reg32(s, CSR_HW_REV, IWL_AX200_HW_REV);
-    set_reg32(s, CSR_HW_RF_ID, IWL_AX200_RF_ID);
+    set_reg32(s, CSR_HW_REV, s->hw_rev);
+    set_reg32(s, CSR_HW_RF_ID, s->rf_id);
     set_reg32(s, CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW);
     /* everything masked until the driver opens it */
     set_reg32(s, CSR_MSIX_FH_INT_MASK_AD, 0xffffffff);
@@ -1568,10 +1689,25 @@ static void iwl_reset(DeviceState *dev)
 static void iwl_realize(PCIDevice *pd, Error **errp)
 {
     IwlState *s = IWL_AX200(pd);
+    const IwlVariant *v = IWL_AX200_GET_CLASS(s)->variant;
     int i;
 
+    s->device_id = s->device_id ? s->device_id : v->device_id;
+    s->subsystem_id = s->subsystem_id ? s->subsystem_id : v->subsystem_id;
+    s->hw_rev = s->hw_rev ? s->hw_rev : v->hw_rev;
+    s->rf_id = s->rf_id ? s->rf_id : v->rf_id;
+    s->antennas = s->antennas ? s->antennas : v->antennas;
+    s->lmac_err_table = s->lmac_err_table ? s->lmac_err_table : v->lmac_err_table;
+    s->umac_err_table = s->umac_err_table ? s->umac_err_table : v->umac_err_table;
+    s->integrated = v->integrated;
+    if (s->device_id > 0xffff || s->subsystem_id > 0xffff) {
+        error_setg(errp, "iwl-ax200: device-id and subsystem-id are 16-bit");
+        return;
+    }
+    pci_set_word(pd->config + PCI_DEVICE_ID, s->device_id);
+    pci_set_word(pd->config + PCI_SUBSYSTEM_ID, s->subsystem_id);
     pd->config[PCI_INTERRUPT_PIN] = 1;
-    memory_region_init_io(&s->bar0, OBJECT(s), &iwl_ops, s, "iwl-ax200-bar0", BAR0_SIZE);
+    memory_region_init_io(&s->bar0, OBJECT(s), &iwl_ops, s, "iwl-bar0", BAR0_SIZE);
     pci_register_bar(pd, 0, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64, &s->bar0);
     if (pcie_endpoint_cap_init(pd, 0x40) < 0) {
         error_setg(errp, "iwl-ax200: PCIe capability");
@@ -1620,9 +1756,15 @@ static void iwl_exit(PCIDevice *pd)
 static const Property iwl_props[] = {
     DEFINE_NIC_PROPERTIES(IwlState, conf),
     DEFINE_PROP_BOOL("debug", IwlState, debug, false),
-    /* the error-table addresses of iwlwifi-cc-a0-77.ucode (its debug-address TLVs 55 and 54); another
-     * firmware file has its own (tools/ucode-info.py --tlvs) */
-    DEFINE_PROP_UINT32("lmac-err-table", IwlState, lmac_err_table, 0x004dff20),
+    /* identity, 0 = the variant's (the table at the top) */
+    DEFINE_PROP_UINT32("device-id", IwlState, device_id, 0),
+    DEFINE_PROP_UINT32("subsystem-id", IwlState, subsystem_id, 0),
+    DEFINE_PROP_UINT32("hw-rev", IwlState, hw_rev, 0),
+    DEFINE_PROP_UINT32("rf-id", IwlState, rf_id, 0),
+    DEFINE_PROP_UINT8("antennas", IwlState, antennas, 0),
+    /* the error-table addresses of the firmware the variant's driver loads (its debug-address TLVs 55 and 54;
+     * cc-a0-77: 0x004dff20/0x00880128, Qu/QuZ-hr-b0-77: 0x004affe0/0x00880128); 0 = the variant's */
+    DEFINE_PROP_UINT32("lmac-err-table", IwlState, lmac_err_table, 0),
     /* how soon the access point starts the key agreement after its association response (real ones: at
      * once); 0 makes message 1 race the driver's own post-association set-up */
     DEFINE_PROP_UINT32("eapol-delay", IwlState, eapol_delay, 20),
@@ -1630,25 +1772,35 @@ static const Property iwl_props[] = {
     DEFINE_PROP_BOOL("lar", IwlState, lar, false),
     DEFINE_PROP_BOOL("ap5", IwlState, ap5, false),
     DEFINE_PROP_BOOL("hidden-ap", IwlState, hidden_ap, false),
-    DEFINE_PROP_UINT32("umac-err-table", IwlState, umac_err_table, 0x00880128),
+    DEFINE_PROP_UINT32("umac-err-table", IwlState, umac_err_table, 0),
 };
 
 static void iwl_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+    const IwlVariant *v = data ? data : &iwl_variants[0];
+
+    IWL_AX200_CLASS(klass)->variant = v;
+    if (data) {
+        /* a sibling: inherits everything from iwl-ax200, but its own identity */
+        k->device_id = v->device_id;
+        k->subsystem_id = v->subsystem_id;
+        dc->desc = v->desc;
+        return;
+    }
 
     k->realize = iwl_realize;
     k->exit = iwl_exit;
     k->vendor_id = PCI_VENDOR_ID_INTEL;
-    k->device_id = 0x2723;
+    k->device_id = v->device_id;
     k->subsystem_vendor_id = PCI_VENDOR_ID_INTEL;
-    k->subsystem_id = 0x0084;           /* the retail AX200NGW */
+    k->subsystem_id = v->subsystem_id;
     k->revision = 0x1a;
     k->class_id = PCI_CLASS_NETWORK_OTHER;
     device_class_set_legacy_reset(dc, iwl_reset);
     device_class_set_props(dc, iwl_props);
-    dc->desc = "Intel Wi-Fi 6 AX200 (modelled at the driver interface)";
+    dc->desc = v->desc;
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
 }
 
@@ -1752,12 +1904,16 @@ static const TypeInfo iwl_types[] = {
         .parent = TYPE_PCI_DEVICE,
         .instance_size = sizeof(IwlState),
         .instance_init = iwl_instance_init,
+        .class_size = sizeof(IwlClass),
         .class_init = iwl_class_init,
         .interfaces = (const InterfaceInfo[]) {
             { INTERFACE_PCIE_DEVICE },
             { },
         },
     },
+    { .name = TYPE_IWL_AX201, .parent = TYPE_IWL_AX200, .class_init = iwl_class_init, .class_data = &iwl_variants[1] },
+    { .name = TYPE_IWL_AX101, .parent = TYPE_IWL_AX200, .class_init = iwl_class_init, .class_data = &iwl_variants[2] },
+    { .name = TYPE_IWL_AX203, .parent = TYPE_IWL_AX200, .class_init = iwl_class_init, .class_data = &iwl_variants[3] },
 };
 
 DEFINE_TYPES(iwl_types)

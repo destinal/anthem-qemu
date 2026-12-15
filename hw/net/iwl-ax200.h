@@ -11,6 +11,15 @@
 #define IWL_AX200_HW_REV                0x00000340
 #define IWL_AX200_RF_ID                 0x0010a100
 
+/* the CNVi parts (Wi-Fi 6 AX201/AX101/AX203): the MAC is in the chipset, the radio a CRF module. MAC type Qu (0x33,
+ * B0 or C0 step) or QuZ (0x35); the driver builds the firmware name from these and the RF type (iwl-drv.c):
+ * Qu-b0-hr-b0, Qu-c0-hr-b0, QuZ-a0-hr-b0. RF HR2 (0x10a, the 2x2 AX201/AX203) or HR1 (0x10c, the 1x1 AX101) */
+#define IWL_QU_B0_HW_REV                0x00000331
+#define IWL_QU_C0_HW_REV                0x00000332
+#define IWL_QUZ_A0_HW_REV               0x00000351
+#define IWL_RF_ID_HR2_B0                0x0010a100
+#define IWL_RF_ID_HR1_B0                0x0010c100
+
 /* CSR */
 #define CSR_HW_IF_CONFIG_REG            0x000
 #define CSR_INT                         0x008
@@ -26,6 +35,7 @@
 #define CSR_UCODE_DRV_GP2               0x060
 #define CSR_MBOX_SET_REG                0x088
 #define CSR_HW_RF_ID                    0x09c
+#define CSR_LTR_LONG_VAL_AD             0x0d4   /* discrete parts: the boot-time LTR; integrated ones use HPM_* */
 #define CSR_DBG_LINK_PWR_MGMT_REG       0x250
 #define CSR_MAC_ADDR0_OTP               0x380
 #define CSR_MAC_ADDR1_OTP               0x384
@@ -53,6 +63,10 @@
 #define HBUS_TARG_PRPH_WDAT             0x44c
 #define HBUS_TARG_PRPH_RDAT             0x450
 #define HBUS_TARG_WRPTR                 0x460
+
+/* peripheral registers an integrated (CNVi) part's driver writes for the boot-time LTR (iwl-prph.h) */
+#define HPM_UMAC_LTR                    0xa03480
+#define HPM_MAC_LTR_CSR                 0xa0348c
 
 /* RX: free-buffer write index per queue */
 #define RFH_Q0_FRBDCB_WIDX_TRG          0x1c80
@@ -112,6 +126,10 @@
 #define SCD_QUEUE_CONFIG_CMD            0x17    /* DATA_PATH_GROUP */
 #define SEC_KEY_CMD                     0x18    /* DATA_PATH_GROUP */
 #define SESSION_PROTECTION_CMD          0x05    /* MAC_CONF_GROUP */
+#define SOC_CONFIGURATION_CMD           0x01    /* SYSTEM_GROUP */
+#define SOC_CONFIG_CMD_FLAGS_DISCRETE   BIT(0)
+#define SOC_CONFIG_CMD_FLAGS_LOW_LATENCY BIT(1)
+#define SOC_FLAGS_LTR_APPLY_DELAY_MASK  0xc
 #define SESSION_PROTECTION_NOTIF        0xfb    /* MAC_CONF_GROUP */
 
 /* SCD_QUEUE_CONFIG_CMD operations */
