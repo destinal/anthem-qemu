@@ -22,6 +22,7 @@
 #include "qemu/module.h"
 #include "qapi/error.h"
 #include "hw/pci/pci_device.h"
+#include "hw/pci/msi.h"
 #include "hw/pci/msix.h"
 #include "hw/pci/pcie.h"
 #include "hw/core/qdev-properties.h"
@@ -175,6 +176,7 @@ struct IwlState {
     uint32_t lmac_err_table;
     uint32_t umac_err_table;
     bool debug;
+    bool msi;               /* offer MSI next to MSI-X, as the cards do */
     /* test aid, settable at run time (qom-set DEV aps-off MASK): bit n switches simulated access point n off, so
      * it sends nothing (no beacons, scan answers, responses or data) and acknowledges nothing, as if it had gone
      * out of range; clearing the bit brings it back */
@@ -237,7 +239,17 @@ static void raise_cause(IwlState *s, bool hw, int bit)
         return;
     }
     if (!msix_enabled(pd)) {
-        qemu_log_mask(LOG_UNIMP, "iwl-ax200: interrupt with MSI-X off (MSI/INTx and the ICT are not modelled)\n");
+        /*
+         * The card offers MSI as well, and an OS enables that unless its driver asks for MSI-X. The MSI-X cause and
+         * mask registers this driver unmasked do nothing then: a card signals through CSR_INT and the ICT instead,
+         * which a driver that set up MSI-X never looks at. No interrupt reaches it, here as on a card.
+         */
+        if (msi_enabled(pd)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: %s cause %d unmasked for MSI-X, but the OS enabled MSI: no "
+                          "interrupt (the driver has to ask for MSI-X)\n", hw ? "hw" : "fh", bit);
+        } else {
+            qemu_log_mask(LOG_UNIMP, "iwl-ax200: interrupt with MSI-X off (INTx and the ICT are not modelled)\n");
+        }
         return;
     }
     vec = cause_vector(s, hw, bit);
@@ -1766,6 +1778,10 @@ static void iwl_realize(PCIDevice *pd, Error **errp)
     for (i = 0; i < MSIX_VECTORS; i++) {
         msix_vector_use(pd, i);
     }
+    /* as on the cards: one 64-bit MSI vector next to MSI-X (msi=off leaves it out) */
+    if (s->msi && msi_init(pd, 0xd0, 1, true, false, errp) < 0) {
+        return;
+    }
     s->prph = g_hash_table_new(g_direct_hash, g_direct_equal);
     s->sram = g_hash_table_new(g_direct_hash, g_direct_equal);
     s->boot_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, fw_booted, s);
@@ -1792,6 +1808,7 @@ static void iwl_exit(PCIDevice *pd)
     timer_free(s->link_timer);
     qemu_bh_delete(s->bh);
     msix_uninit(pd, &s->bar0, &s->bar0);
+    msi_uninit(pd);
     qemu_del_nic(s->nic);
     g_hash_table_destroy(s->prph);
     g_hash_table_destroy(s->sram);
@@ -1800,6 +1817,7 @@ static void iwl_exit(PCIDevice *pd)
 static const Property iwl_props[] = {
     DEFINE_NIC_PROPERTIES(IwlState, conf),
     DEFINE_PROP_BOOL("debug", IwlState, debug, false),
+    DEFINE_PROP_BOOL("msi", IwlState, msi, true),
     /* identity, 0 = the variant's (the table at the top) */
     DEFINE_PROP_UINT32("device-id", IwlState, device_id, 0),
     DEFINE_PROP_UINT32("subsystem-id", IwlState, subsystem_id, 0),
