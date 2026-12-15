@@ -127,6 +127,7 @@
 #define PCI_CLASS_SERIAL_IPMI            0x0c07
 #define PCI_CLASS_SERIAL_SERCOS          0x0c08
 #define PCI_CLASS_SERIAL_CANBUS          0x0c09
+#define PCI_CLASS_SERIAL_OTHER           0x0c80
 
 #define PCI_BASE_CLASS_WIRELESS          0x0d
 #define PCI_CLASS_WIRELESS_IRDA          0x0d00
