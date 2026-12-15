@@ -28,6 +28,7 @@ config PC
     imply PARALLEL
     imply PCI_DEVICES
     imply PVPANIC_ISA
+    imply ACPI_LAPTOP
     imply QXL
     imply SEV
     imply SGX
