@@ -17,10 +17,12 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/units.h"
+#include "qemu/cutils.h"
 #include "qemu/timer.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "hw/pci/pci_device.h"
 #include "hw/pci/msi.h"
 #include "hw/pci/msix.h"
@@ -31,12 +33,16 @@
 #include "net/checksum.h"
 #include "qom/object.h"
 #include "iwl-ax200.h"
+#include "iwl-gen3.h"
 #include "anx_wifi_ap.h"
 
 #define TYPE_IWL_AX200 "iwl-ax200"
 #define TYPE_IWL_AX201 "iwl-ax201"
 #define TYPE_IWL_AX101 "iwl-ax101"
 #define TYPE_IWL_AX203 "iwl-ax203"
+#define TYPE_IWL_AX210 "iwl-ax210"
+#define TYPE_IWL_AX211 "iwl-ax211"
+#define TYPE_IWL_AX211_MA "iwl-ax211-ma"
 OBJECT_DECLARE_TYPE(IwlState, IwlClass, IWL_AX200)
 
 /*
@@ -59,6 +65,8 @@ typedef struct IwlVariant {
     uint8_t antennas;
     uint32_t lmac_err_table;
     uint32_t umac_err_table;
+    bool gen3;                  /* the AX210 generation's host interface (iwl-gen3.c.inc) */
+    uint32_t sku_id;            /* gen3: ALIVE's SKU id (word 0), which names a section of the PNVM file */
 } IwlVariant;
 
 static const IwlVariant iwl_variants[] = {
@@ -75,6 +83,19 @@ static const IwlVariant iwl_variants[] = {
     /* the AX203: HR2 limited to 80 MHz, which the subsystem id says (bit 9); on QuZ here (Comet Lake 06f0) */
     { TYPE_IWL_AX203, "Intel Wi-Fi 6 AX203, CNVi (modelled at the driver interface)",
       0x06f0, 0x0274, IWL_QUZ_A0_HW_REV, IWL_RF_ID_HR2_B0, true, 0x3, 0x004affe0, 0x00880128 },
+    /* the AX210 generation (gen3 = true, the transport in iwl-gen3.c.inc): the M.2 AX210 (Ty MAC, GF radio,
+     * iwlwifi-ty-a0-gf-a0), and the CNVi AX211 of 12th to 14th generation Core (So MAC, GF radio,
+     * iwlwifi-so-a0-gf-a0). Other So parts by device-id; with rf-id=0x10a100 the radio is an HR one, the
+     * 12th-generation AX201/AX203 (iwlwifi-so-a0-hr-b0). Error tables of the -89 files, which Linux 7.3 loads; the
+     * SKU id names a section that the linux-firmware PNVM files have. */
+    { TYPE_IWL_AX210, "Intel Wi-Fi 6E AX210 160MHz (modelled at the driver interface)",
+      0x2725, 0x0024, IWL_TY_HW_REV, IWL_RF_ID_GF_A0, false, 0x3, 0x004f2358, 0x00471488, true, 0x000610d0 },
+    { TYPE_IWL_AX211, "Intel Wi-Fi 6E AX211 160MHz, CNVi (modelled at the driver interface)",
+      0x51f0, 0x0090, IWL_SO_HW_REV, IWL_RF_ID_GF_A0, true, 0x3, 0x004f3208, 0x004745a0, true, 0x000610d1 },
+    /* the same module on Meteor Lake (Ma MAC, B step: iwlwifi-ma-b0-gf-a0-89, whose station commands are the MLD
+     * API) */
+    { TYPE_IWL_AX211_MA, "Intel Wi-Fi 6E AX211 160MHz on Meteor Lake, CNVi (modelled at the driver interface)",
+      0x7e40, 0x0090, IWL_MA_B0_HW_REV, IWL_RF_ID_GF_A0, true, 0x3, 0x002f7208, 0x0024b5c0, true, 0x000610d1 },
 };
 
 struct IwlClass {
@@ -102,6 +123,8 @@ typedef struct RxQ {
 } RxQ;
 
 #define IWL_WRPTR_MOD 256       /* TX write pointers wrap here */
+#define IWL_WRPTR_MOD_GEN3 65536
+#define WRPTR_MOD(s) ((s)->gen3 ? IWL_WRPTR_MOD_GEN3 : IWL_WRPTR_MOD)
 
 typedef struct TxQ {
     bool valid;
@@ -125,6 +148,29 @@ typedef struct IwlKey {
     uint64_t tx_pn;
 } IwlKey;
 
+/* what the firmware keeps between commands (iwl-ax200-fw.c.inc) */
+typedef struct FwPhy {
+    bool valid;
+    uint8_t band;
+    uint32_t channel;
+    uint32_t chains;
+} FwPhy;
+typedef struct FwMac {
+    bool valid, legacy;
+    uint8_t bssid[6];
+    uint32_t assoc, aid, cck, ofdm, protection, short_preamble, short_slot, bi, dtim_interval;
+    uint64_t dtim_tsf;
+} FwMac;
+typedef struct FwLink {                 /* a MAC on a PHY context: a binding, or a link of the MLD API */
+    bool valid, active;
+    uint8_t mac, phy;
+} FwLink;
+typedef struct FwSta {
+    bool valid, tlc, drain;
+    uint8_t mac;
+    uint8_t addr[6];
+} FwSta;
+
 struct IwlState {
     PCIDevice parent_obj;
     MemoryRegion bar0;
@@ -133,7 +179,31 @@ struct IwlState {
     GHashTable *sram;
     uint32_t prph_raddr, prph_waddr, mem_raddr, mem_waddr;
 
-    enum { FW_OFF, FW_BOOTING, FW_ALIVE } fw;
+    enum { FW_OFF, FW_BOOTING, FW_ALIVE, FW_HUNG } fw;
+    bool kicked;                /* the context info was read; CPU_INIT_RUN starts the firmware */
+    struct {
+        FwPhy phy[3];
+        FwMac mac[4];
+        FwLink link[4];
+        FwSta sta[16];
+        bool thermal;           /* TEMP_REPORTING_THRESHOLDS_CMD came: the firmware looks after the heat */
+        uint32_t scan_chains;   /* SCAN_CFG_CMD's receive chains */
+        uint64_t told;          /* the complaints made already */
+    } fwc;
+    unsigned beacons;           /* since the association */
+    bool scan_away;             /* a scan without an out-of-channel limit, while associated */
+    uint16_t mcc;               /* the country last set */
+
+    /* the chip around the firmware */
+    int64_t reset_done;         /* a software reset is under way until then (ns) */
+    bool dirty;                 /* reset with the persistence bit set: the reset did not clean it */
+    bool gated;                 /* integrated: a power-gating cycle was made since the last start */
+    uint64_t ivars[2];          /* interrupt table entries written since the last reset (0x2880..) */
+    uint32_t vec_masked;        /* vectors masked by the hardware until the driver re-arms them */
+    bool rf_kill;               /* the radio switch is off (rf-kill) */
+    bool rb_wraps;              /* rb-count-wraps: closed_rb_num counts modulo the ring, not modulo 4096 */
+    bool persistence;           /* persistence-bit: set when power comes on, as after some firmware */
+    bool no_5ghz;               /* sku-no-5ghz: the NVM says this card has no 5 GHz */
     uint32_t rb_bytes;
     uint32_t cmd_queue;
     RxQ rxq[NUM_RXQ];
@@ -156,7 +226,7 @@ struct IwlState {
     const AnxAP *bss;
     bool associated;
     AnxAPLink link;
-    uint16_t ap_seq;
+    AnxAPOptions ap_opts;
     QEMUTimer *beacon_timer;
     QEMUTimer *link_timer;
     IwlKey keys[NUM_KEYS];
@@ -172,6 +242,13 @@ struct IwlState {
     uint32_t rf_id;
     uint8_t antennas;
     bool integrated;
+
+    /* the AX210 generation (iwl-gen3.c.inc) */
+    bool gen3;
+    uint32_t sku_id;
+    char *fw_file, *pnvm_file;      /* what the driver under test loads, to compare with what it hands over */
+    bool otp_blank;                 /* CSR_HW_RF_ID has no radio type */
+    IwlGen3State g3;
 
     uint32_t lmac_err_table;
     uint32_t umac_err_table;
@@ -191,6 +268,11 @@ struct IwlState {
     bool scan_chan_probe[SCAN_MAX_CHANNELS];                       /* an open 5 GHz network, "anathema-5g" on channel 36 */
     bool tx_hold;                   /* test aid: data queues are not served (a busy medium) */                       /* NVM says LAR: the driver must ask MCC_UPDATE for the channel map */                   /* a second BSS of "anathema" (channel 1, -60 dBm, 02:61:6e:61:74:04) */           /* ms from the association response to message 1 of the 4-way handshake */
 };
+
+static bool bring_up_ok(IwlState *s);
+static uint64_t g3_rxb_free(IwlState *s, RxQ *q, uint32_t slot, uint32_t *vid);
+static void g3_rxb_done(IwlState *s, RxQ *q, uint32_t slot, uint32_t vid, uint32_t closed);
+static void g3_rxb_stale(IwlState *s, uint64_t buf, uint32_t off);
 
 #define DBG(s, fmt, ...) do { \
     if ((s)->debug) { \
@@ -216,14 +298,72 @@ static void set_reg32(IwlState *s, hwaddr a, uint32_t v)
  * causes share one table, FH first */
 static int cause_vector(IwlState *s, bool hw, int bit)
 {
-    uint8_t v;
+    hwaddr at = !hw && bit < 16 ? CSR_MSIX_RX_IVAR(bit) : CSR_MSIX_IVAR(hw ? bit + 16 : bit - 16);
+    unsigned n = at - CSR_MSIX_RX_IVAR(0);
 
-    if (!hw && bit < 16) {
-        v = s->regs[CSR_MSIX_RX_IVAR(bit)];
-    } else {
-        v = s->regs[CSR_MSIX_IVAR(hw ? bit + 16 : bit - 16)];
+    if (!(s->ivars[n / 64] & BIT_ULL(n % 64))) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: %s cause %d raised, and its interrupt table entry was not written "
+                      "since the last reset, which clears the table\n", hw ? "hw" : "fh", bit);
     }
-    return v & 0x0f;
+    return s->regs[at] & 0x0f;
+}
+
+static void raise_vector(IwlState *s, int vec)
+{
+    if (s->vec_masked & BIT(vec)) {
+        return;                         /* the driver has not re-armed it: the cause waits */
+    }
+    s->vec_masked |= BIT(vec);          /* the hardware masks a vector when it fires */
+    msix_notify(PCI_DEVICE(s), vec);
+    /* and clears the causes whose table entry does not say NON_AUTO_CLEAR (bit 7) */
+    for (int bit = 0; bit < 64; bit++) {
+        bool hw = bit >= 32;
+        hwaddr causes = hw ? CSR_MSIX_HW_INT_CAUSES_AD : CSR_MSIX_FH_INT_CAUSES_AD;
+        int b = bit & 31;
+        uint8_t ivar = s->regs[!hw && b < 16 ? CSR_MSIX_RX_IVAR(b) : CSR_MSIX_IVAR(hw ? b + 16 : b - 16)];
+
+        if ((ivar & 0x8f) == vec) {
+            set_reg32(s, causes, reg32(s, causes) & ~BIT(b));
+        }
+    }
+}
+
+/* the driver re-arms vectors (write 1 to clear): causes that came meanwhile fire now */
+static void rearm_vectors(IwlState *s, uint32_t v)
+{
+    int hw, bit;
+
+    s->vec_masked &= ~v;
+    for (hw = 0; hw < 2; hw++) {
+        uint32_t causes = reg32(s, hw ? CSR_MSIX_HW_INT_CAUSES_AD : CSR_MSIX_FH_INT_CAUSES_AD) &
+                          ~reg32(s, hw ? CSR_MSIX_HW_INT_MASK_AD : CSR_MSIX_FH_INT_MASK_AD);
+
+        for (bit = 0; bit < 32; bit++) {
+            if ((causes & BIT(bit)) && (v & BIT(cause_vector(s, hw, bit)))) {
+                raise_vector(s, cause_vector(s, hw, bit));
+            }
+        }
+    }
+}
+
+static uint32_t prph_read(IwlState *s, uint32_t addr);
+static void rx_dma_cfg(IwlState *s, uint32_t val);
+
+/* the key of a peripheral register in s->prph: 20 bits of address on the 22000 family, 24 on the AX210 generation, whose
+ * UMAC registers are also UMAC_PRPH_GEN3 further up */
+static uint32_t prph_key(IwlState *s, uint32_t addr)
+{
+    return s->gen3 ? addr & 0x00ffffff : PRPH(addr);
+}
+
+static uint32_t umac_prph(IwlState *s, uint32_t addr)
+{
+    return s->gen3 ? addr + UMAC_PRPH_GEN3 : addr;
+}
+
+static uint32_t rx_dma_reg(IwlState *s)
+{
+    return s->gen3 ? RFH_RXF_DMA_CFG_AX210 + UMAC_PRPH_GEN3 : RFH_RXF_DMA_CFG;
 }
 
 static void raise_cause(IwlState *s, bool hw, int bit)
@@ -252,9 +392,15 @@ static void raise_cause(IwlState *s, bool hw, int bit)
         }
         return;
     }
+    if (!(prph_read(s, umac_prph(s, UREG_CHICK)) & UREG_CHICK_MSIX_ENABLE) &&
+        !(hw && bit == MSIX_HW_CAUSE_RF_KILL)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: MSI-X is on, but UREG_CHICK does not say so since the last reset: no "
+                      "interrupt\n");
+        return;
+    }
     vec = cause_vector(s, hw, bit);
     DBG(s, "%s cause %d -> vector %d", hw ? "hw" : "fh", bit, vec);
-    msix_notify(pd, vec);
+    raise_vector(s, vec);
 }
 
 /* ---- RX: packets from the "firmware" to the host ------------------------------------------------------- */
@@ -278,10 +424,14 @@ static void rxq_flush(IwlState *s, int qid)
         uint32_t vid, off = 0;
         uint8_t le[8];
 
-        pci_dma_read(pd, q->free_ba + slot * 8, &bd, 8);
-        bd = le64_to_cpu(bd);
-        buf = bd & ~0xfffULL;
-        vid = bd & 0xfff;
+        if (s->gen3) {
+            buf = g3_rxb_free(s, q, slot, &vid);
+        } else {
+            pci_dma_read(pd, q->free_ba + slot * 8, &bd, 8);
+            bd = le64_to_cpu(bd);
+            buf = bd & ~0xfffULL;
+            vid = bd & 0xfff;
+        }
 
         while (!g_queue_is_empty(&q->pending)) {
             GByteArray *pkt = g_queue_peek_head(&q->pending);
@@ -299,17 +449,26 @@ static void rxq_flush(IwlState *s, int qid)
             pci_dma_write(pd, buf + off, pkt->data, pkt->len);
             off += need;
             g_byte_array_free(g_queue_pop_head(&q->pending), true);
+            if (s->gen3) {
+                break;                          /* this generation puts one packet in a buffer */
+            }
         }
-        if (off + 4 <= s->rb_bytes) {
+        if (s->gen3) {
+            g3_rxb_stale(s, buf, off);          /* and nothing that says it was the last */
+        } else if (off + 4 <= s->rb_bytes) {
             stl_le_p(le, FH_RSCSR_FRAME_INVALID);
             pci_dma_write(pd, buf + off, le, 4);
         }
-        stl_le_p(le, vid);
-        pci_dma_write(pd, q->used_ba + slot * 4, le, 4);
-        q->idx = (q->idx + 1) & 0xfff;
-        stw_le_p(le, q->idx);           /* closed_rb_num */
-        stw_le_p(le + 2, q->idx);       /* closed_fr_num */
-        pci_dma_write(pd, q->stts_ba, le, 4);
+        q->idx = (q->idx + 1) & (s->rb_wraps ? q->size - 1 : 0xfff);
+        if (s->gen3) {
+            g3_rxb_done(s, q, slot, vid, q->idx);
+        } else {
+            stl_le_p(le, vid);
+            pci_dma_write(pd, q->used_ba + slot * 4, le, 4);
+            stw_le_p(le, q->idx);           /* closed_rb_num */
+            stw_le_p(le + 2, q->idx);       /* closed_fr_num */
+            pci_dma_write(pd, q->stts_ba, le, 4);
+        }
         DBG(s, "rxq %d: rb vid %u, %u bytes, closed %u", qid, vid, off, q->idx);
         raise_cause(s, false, qid);
     }
@@ -320,9 +479,13 @@ static void rxq_flush(IwlState *s, int qid)
 static void rx_packet(IwlState *s, int qid, uint8_t group, uint8_t cmd, uint16_t seq, const void *data,
                       size_t len)
 {
-    GByteArray *pkt = g_byte_array_sized_new(8 + len);
+    GByteArray *pkt;
     uint8_t hdr[8];
 
+    if (s->fw == FW_HUNG) {
+        return;
+    }
+    pkt = g_byte_array_sized_new(8 + len);
     stl_le_p(hdr, (4 + len) | ((uint32_t)qid << FH_RSCSR_RXQ_POS));
     hdr[4] = cmd;
     hdr[5] = group;
@@ -357,6 +520,9 @@ static void fw_reset(IwlState *s)
     s->associated = false;
     memset(&s->link, 0, sizeof(s->link));
     memset(s->keys, 0, sizeof(s->keys));
+    memset(&s->fwc, 0, sizeof(s->fwc));
+    s->scan_away = false;
+    s->kicked = false;
     s->fw = FW_OFF;
     for (i = 0; i < NUM_RXQ; i++) {
         RxQ *q = &s->rxq[i];
@@ -371,6 +537,8 @@ static void fw_reset(IwlState *s)
         s->txq[i] = (TxQ){};
     }
 }
+
+#include "iwl-gen3.c.inc"
 
 static void ctxt_info_kick(IwlState *s, uint64_t ba)
 {
@@ -409,8 +577,52 @@ static void ctxt_info_kick(IwlState *s, uint64_t ba)
     DBG(s, "context info at 0x%" PRIx64 ": mac_id 0x%x, flags 0x%x, rxq0 %u x %u bytes, cmd queue %u, "
         "umac img0 0x%" PRIx64, ba, le16_to_cpu(ci.mac_id), flags, s->rxq[0].size, s->rb_bytes,
         s->txq[0].size, le64_to_cpu(ci.umac_img[0]));
+    if (ci.version || le16_to_cpu(ci.size) != sizeof(ci) / 4 || !(flags & CTXT_INFO_TFD_FORMAT_LONG)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: context info version %u, %u dwords, flags 0x%x: not what the boot "
+                      "ROM takes\n", le16_to_cpu(ci.version), le16_to_cpu(ci.size), flags);
+        return;
+    }
     if (!ci.umac_img[0] || !ci.lmac_img[0]) {
         qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: context info without firmware sections\n");
+        return;
+    }
+    s->kicked = true;
+}
+
+/* what has to have happened around the CPU before it starts; false when it does not start without */
+static bool bring_up_ok(IwlState *s)
+{
+    if (s->dirty) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: the persistence bit (HPM_DEBUG) was set through the reset, so the "
+                      "device was not cleaned: the firmware does not start\n");
+        return false;
+    }
+    if (s->integrated && !s->gen3 && !s->gated) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: integrated part started without the power-gating cycle "
+                      "(HPM_HIPM_GEN_CFG) and the second reset: some do not come up then\n");
+    }
+    if (!(reg32(s, CSR_GIO_CHICKEN_BITS) & CSR_GIO_CHICKEN_BITS_L1A_NO_L0S_RX) ||
+        (reg32(s, CSR_DBG_HPET_MEM_REG) & CSR_DBG_HPET_MEM_REG_VAL) != CSR_DBG_HPET_MEM_REG_VAL ||
+        !(reg32(s, CSR_HW_IF_CONFIG_REG) & CSR_HW_IF_CONFIG_REG_HAP_WAKE) ||
+        !(reg32(s, CSR_GIO_REG) & CSR_GIO_REG_VAL_L0S_DISABLED)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: started without the PCIe work-arounds (GIO_CHICKEN 0x%x, HPET_MEM "
+                      "0x%x, HW_IF_CONFIG 0x%x, GIO_REG 0x%x): errors under load on a card\n",
+                      reg32(s, CSR_GIO_CHICKEN_BITS), reg32(s, CSR_DBG_HPET_MEM_REG), reg32(s, CSR_HW_IF_CONFIG_REG),
+                      reg32(s, CSR_GIO_REG));
+    }
+    s->gated = false;
+    return true;
+}
+
+/* UREG_CPU_INIT_RUN: the CPU starts, with what the context info said */
+static void cpu_init_run(IwlState *s)
+{
+    if (!s->kicked) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: CPU_INIT_RUN without a context info\n");
+        return;
+    }
+    s->kicked = false;
+    if (!bring_up_ok(s)) {
         return;
     }
     s->fw = FW_BOOTING;
@@ -424,6 +636,7 @@ static void fw_booted(void *opaque)
     IwlAliveNtfV6 alive = {};
 
     s->fw = FW_ALIVE;
+    rx_dma_cfg(s, 1);
     alive.status = cpu_to_le16(IWL_ALIVE_STATUS_OK);
     alive.lmac[0].ucode_major = cpu_to_le32(77);
     alive.lmac[0].ver_type = 0;
@@ -432,6 +645,12 @@ static void fw_booted(void *opaque)
     alive.lmac[0].error_event_table_ptr = cpu_to_le32(s->lmac_err_table);
     alive.umac.umac_major = cpu_to_le32(77);
     alive.umac.error_info_addr = cpu_to_le32(s->umac_err_table);
+    if (s->gen3) {
+        g3_alive(s, &alive);
+    }
+    if (s->gen3) {
+        raise_cause(s, true, MSIX_HW_CAUSE_IML);    /* the image loader has finished (integrated parts poll for it) */
+    }
     /* the RFH is "configured" now: the driver restocks the RX queue on this interrupt */
     raise_cause(s, true, MSIX_HW_CAUSE_ALIVE);
     notify(s, LEGACY_GROUP, UCODE_ALIVE_NTFY, &alive, sizeof(alive));
@@ -451,6 +670,8 @@ static void respond_status(IwlState *s, const IwlHcmd *c, uint32_t status)
     respond(s, c, &st, 4);
 }
 
+#include "iwl-ax200-fw.c.inc"
+
 /* ---- frames from the air ---------------------------------------------------------------------------------- */
 
 /* 1 Mb/s CCK on 2.4 GHz, 6 Mb/s OFDM on 5 GHz, antenna A: every frame is "sent" at the basic rate */
@@ -463,16 +684,24 @@ static uint32_t legacy_rate(int channel)
  * descriptor ("v1" layout, rates in the version-2 format) */
 static void rx_mpdu(IwlState *s, const uint8_t *frame, size_t len, int channel, int rssi, uint32_t extra_status)
 {
-    g_autofree uint8_t *p = g_malloc0(IWL_RX_DESC_SIZE_V1 + len);
+    g_autofree uint8_t *p = g_malloc0(IWL_RX_DESC_SIZE_V1 + len + 2);
     IwlRxMpduDesc *d = (IwlRxMpduDesc *)p;
     bool g24 = channel <= 14;
-    unsigned hdrlen = 24;
+    unsigned hdrlen = 24, front, pad;
+
+    if (s->gen3) {
+        g3_rx_mpdu(s, frame, len, channel, g24 ? PHY_BAND_24 : PHY_BAND_5, rssi, extra_status);
+        return;
+    }
 
     if ((frame[0] & 0x0c) == 0x08) {            /* data: QoS data has 2 more bytes of header */
-        hdrlen = (frame[0] & 0x80) ? 26 : 24;
+        hdrlen = anx_ap_header_len(frame);
     }
-    d->mpdu_len = cpu_to_le16(len);
-    d->mac_flags2 = (hdrlen / 2) & IWL_RX_MPDU_MFLG2_HDR_LEN_MASK;
+    /* the firmware aligns the payload: 2 bytes after the MAC header, and after the CCMP header where it decrypted */
+    front = hdrlen + ((extra_status & IWL_RX_MPDU_STATUS_DECRYPTED) ? IEEE80211_CCMP_HDR_LEN : 0);
+    pad = front & 3;
+    d->mpdu_len = cpu_to_le16(len + pad);
+    d->mac_flags2 = ((hdrlen / 2) & IWL_RX_MPDU_MFLG2_HDR_LEN_MASK) | (pad ? IWL_RX_MPDU_MFLG2_PAD : 0);
     d->mac_phy_band = (g24 ? PHY_BAND_24 : PHY_BAND_5) << 6;
     d->status = cpu_to_le32(IWL_RX_MPDU_STATUS_CRC_OK | IWL_RX_MPDU_STATUS_OVERRUN_OK | extra_status);
     /* not part of a block-ack session */
@@ -483,8 +712,11 @@ static void rx_mpdu(IwlState *s, const uint8_t *frame, size_t len, int channel, 
     d->channel = channel;
     d->gp2_on_air_rise = cpu_to_le32(qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
     d->tsf_on_air_rise = cpu_to_le64(qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
-    memcpy(p + IWL_RX_DESC_SIZE_V1, frame, len);
-    rx_packet(s, 0, LEGACY_GROUP, REPLY_RX_MPDU_CMD, SEQ_RX_FRAME, p, IWL_RX_DESC_SIZE_V1 + len);
+    memcpy(p + IWL_RX_DESC_SIZE_V1, frame, MIN(front, len));
+    if (len > front) {
+        memcpy(p + IWL_RX_DESC_SIZE_V1 + front + pad, frame + front, len - front);
+    }
+    rx_packet(s, 0, LEGACY_GROUP, REPLY_RX_MPDU_CMD, SEQ_RX_FRAME, p, IWL_RX_DESC_SIZE_V1 + len + pad);
 }
 
 /* ---- the air: the access point at the other end ------------------------------------------------------------ */
@@ -526,12 +758,13 @@ static bool ap_is_off(IwlState *s, const AnxAP *ap)
 /* a frame from the access point the client is with, as the firmware would pass it up */
 static void ap_send(IwlState *s, uint8_t *frame, size_t len, uint32_t extra_status)
 {
-    if (ap_is_off(s, s->bss)) {
+    if (ap_is_off(s, s->bss) || s->rf_kill || !fw_receives(s)) {
         return;
     }
-    /* the access point numbers its frames (the simulator leaves that to the sender) */
-    stw_le_p(frame + 22, (s->ap_seq++ & 0xfff) << 4);
     rx_mpdu(s, frame, len, s->bss->channel, s->bss->rssi, extra_status);
+    if (anx_ap_retry(frame)) {
+        rx_mpdu(s, frame, len, s->bss->channel, s->bss->rssi, extra_status);    /* the same frame once more */
+    }
 }
 
 static void ap_beacon(void *opaque)
@@ -545,6 +778,9 @@ static void ap_beacon(void *opaque)
     /* the firmware only passes beacons up while a station context sits on the channel, so only the access
      * point the client is with sends them: mac80211 takes the DTIM period and its "AP alive" from them */
     ap_send(s, frame, anx_ap_beacon(s->bss, frame), 0);
+    if (s->associated && ++s->beacons == 10) {
+        fw_check_associated(s);
+    }
     timer_mod(s->beacon_timer, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 102400);
 }
 
@@ -594,7 +830,7 @@ static void ap_send_packet(IwlState *s, const uint8_t *eth, size_t len)
         return;
     }
     if (protect) {
-        IwlKey *k = key_find(s, group, ~0u, frame[24 + 3] >> 6);
+        IwlKey *k = key_find(s, group, ~0u, frame[anx_ap_header_len(frame) + 3] >> 6);
         const uint8_t *tk = group ? s->link.gtk : anx_ap_tk(&s->link);
 
         if (!k || memcmp(k->key, tk, 16)) {
@@ -610,6 +846,17 @@ static void ap_send_packet(IwlState *s, const uint8_t *eth, size_t len)
     ap_send(s, frame, n, status);
 }
 
+/* no answer to four repeats of a key agreement message: the access point lets the client go */
+static void ap_gone(void *opaque, uint16_t reason)
+{
+    IwlState *s = opaque;
+    uint8_t out[ANX_AP_MGMT_MAX];
+
+    if (s->bss) {
+        ap_send(s, out, anx_ap_deauth(s->bss, s->link.sta, reason, out), 0);
+    }
+}
+
 /* a moment after the association response, the way an access point starts the key agreement: the client has
  * to have taken the response in first */
 static void ap_link_start(void *opaque)
@@ -622,6 +869,7 @@ static void ap_link_start(void *opaque)
         /* the link is cleared before the address is taken in: pass a copy */
         memcpy(sta, s->link.sta, 6);
         anx_ap_link_start(&s->link, s->bss, sta, ap_send_eapol, s);
+        s->link.gone = ap_gone;
     }
 }
 
@@ -687,10 +935,15 @@ static void ap_rx_mgmt(IwlState *s, const uint8_t *f, size_t len)
         if (!ap || ap != s->bss) {
             break;
         }
-        DBG(s, "ap %s: association", ap->ssid);
-        n = anx_ap_assoc_response(ap, sta, (f[0] & 0xfc) == 0x20, 0, out);
-        s->associated = true;
+        alg = anx_ap_assoc_request(ap, f, len);
+        DBG(s, "ap %s: association, status %u", ap->ssid, alg);
+        n = anx_ap_assoc_response(ap, sta, (f[0] & 0xfc) == 0x20, alg, out);
+        s->associated = alg == 0;
+        s->beacons = 0;
         ap_send(s, out, n, 0);
+        if (alg) {
+            break;
+        }
         timer_mod(s->link_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->eapol_delay);
         break;
     case 0xa0:                                  /* disassociation, deauthentication */
@@ -791,6 +1044,9 @@ static void ap_rx_data(IwlState *s, const uint8_t *f, size_t len, const IwlKey *
     DBG(s, "ap: %zu-byte packet from the client, type 0x%04x%s%s", n, lduw_be_p(eth + 12),
         (f[1] & 0x40) ? ", encrypted by the firmware" : "", csum ? ", L4 checksum filled in" : "");
     qemu_send_packet(qemu_get_queue(s->nic), eth, n);
+    if (anx_ap_echoes(eth)) {
+        ap_send_packet(s, eth, n);              /* the access point repeats a client's broadcast to its network */
+    }
 }
 
 /* whether the frame reached someone who acknowledges it (or needs no acknowledgement) */
@@ -835,7 +1091,7 @@ static void scan_done(void *opaque)
      * carry the same elements) */
     for (n = 0; n < ANX_AP_COUNT; n++) {
         const AnxAP *ap = anx_ap(n);
-        uint8_t frame[256];
+        uint8_t frame[ANX_AP_MGMT_MAX];
         size_t len;
 
         for (i = 0; i < s->scan_n; i++) {
@@ -861,7 +1117,7 @@ static void scan_done(void *opaque)
         }
         rx_mpdu(s, frame, len, ap->channel, ap->rssi, 0);
     }
-    s->scanning = false;
+    s->scanning = s->scan_away = false;
     c.uid = cpu_to_le32(s->scan_uid);
     c.last_schedule = 1;
     c.last_iter = 1;
@@ -869,9 +1125,48 @@ static void scan_done(void *opaque)
     notify(s, LEGACY_GROUP, SCAN_COMPLETE_UMAC, &c, sizeof(c));
 }
 
+/* 2.4 GHz 1..14, then 5 GHz 36..144 and 149..181 in steps of 4: the "extended" NVM channel list (51 entries) */
+static uint32_t nvm_channel_flags(IwlState *s, int idx)
+{
+    const uint32_t base = NVM_CHANNEL_VALID | NVM_CHANNEL_IBSS | NVM_CHANNEL_ACTIVE | NVM_CHANNEL_20MHZ |
+                          NVM_CHANNEL_40MHZ;
+    int ch;
+
+    if (idx < 14) {
+        /* channel 14 is Japan-only 802.11b: off; the US end at 11 */
+        return idx == 13 || (idx >= 11 && s->mcc == 0x5553) ? 0 : base;
+    }
+    if (s->no_5ghz) {
+        return base;                            /* (the SKU flags say no; the profile alone does not) */
+    }
+    ch = 36 + (idx - 14) * 4 + (idx >= 42);
+    if ((ch >= 36 && ch <= 64) || (ch >= 100 && ch <= 144) || (ch >= 149 && ch <= 165)) {
+        uint32_t f = base | NVM_CHANNEL_80MHZ | NVM_CHANNEL_160MHZ;
+
+        if (ch >= 52 && ch <= 144) {
+            f |= NVM_CHANNEL_RADAR;
+        }
+        if (ch >= 149) {
+            f &= ~NVM_CHANNEL_160MHZ;
+        }
+        return f;
+    }
+    return 0;
+}
+
+/* by channel number, and with the bands the card has */
+static uint32_t channel_flags(IwlState *s, int ch)
+{
+    int idx = ch >= 1 && ch <= 14 ? ch - 1 : ch >= 36 && ch <= 144 && !(ch % 4) ? 14 + (ch - 36) / 4 :
+              ch >= 149 && ch <= 181 && ch % 4 == 1 ? 42 + (ch - 149) / 4 : -1;
+
+    return idx < 0 || (s->no_5ghz && ch > 14) ? 0 : nvm_channel_flags(s, idx);
+}
+
 static void cmd_scan_req(IwlState *s, const IwlHcmd *c)
 {
     int i, n;
+    bool linked;
 
     if (c->len < SCAN_REQ_CHANNELS_OFF) {
         respond_status(s, c, 1);
@@ -880,6 +1175,36 @@ static void cmd_scan_req(IwlState *s, const IwlHcmd *c)
     s->scan_uid = ldl_le_p(c->data);
     n = c->data[SCAN_REQ_COUNT_OFF];
     s->scan_n = 0;
+    if (!s->fwc.thermal) {
+        BAD_ONCE(s, T_THERMAL, "no TEMP_REPORTING_THRESHOLDS_CMD since the start: nobody looks after the heat");
+    }
+    if (!s->fwc.scan_chains) {
+        BAD_ONCE(s, T_SCAN_CHAINS, "scan without receive chains (SCAN_CFG_CMD)");
+    }
+    for (i = 0; i < n && SCAN_REQ_CHANNELS_OFF + i * 8 + 8 <= c->len; i++) {
+        uint8_t ch = c->data[SCAN_REQ_CHANNELS_OFF + i * 8 + 4], band = c->data[SCAN_REQ_CHANNELS_OFF + i * 8 + 5];
+
+        unsigned want = ch > 14 ? PHY_BAND_5 : PHY_BAND_24;
+
+        /* from version 17 on (the AX210 generation's -89 firmware) the band is in the flags, bits 30 and 31 */
+        if (s->gen3 && band != want) {
+            band = ldl_le_p(c->data + SCAN_REQ_CHANNELS_OFF + i * 8) >> 30;
+        }
+        if (!(channel_flags(s, ch) & NVM_CHANNEL_VALID) || band != want) {
+            BAD(s, "scan refused: channel %u in band %u is not one this card may use here", ch, band);
+            respond_status(s, c, 1);
+            return;
+        }
+    }
+    for (i = 0, linked = false; i < ARRAY_SIZE(s->fwc.mac); i++) {
+        linked |= s->fwc.mac[i].valid && s->fwc.mac[i].assoc;
+    }
+    s->scan_away = linked && (!ldl_le_p(c->data + SCAN_REQ_MAX_OUT_OFF) ||
+                                     !ldl_le_p(c->data + SCAN_REQ_MAX_OUT_OFF + 8));
+    if (s->scan_away) {
+        BAD_ONCE(s, T_SCAN_OUT, "scan while associated without max_out_of_time and suspend_time: off the access point's "
+                 "channel for all of it");
+    }
     for (i = 0; i < n && s->scan_n < SCAN_MAX_CHANNELS; i++) {
         uint32_t off = SCAN_REQ_CHANNELS_OFF + i * 8;
 
@@ -900,7 +1225,7 @@ static void cmd_scan_req(IwlState *s, const IwlHcmd *c)
     s->scanning = true;
     respond_status(s, c, 0);
     /* a real scan dwells on each channel; a short while for all of them is enough here */
-    timer_mod(s->scan_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 20 + s->scan_n);
+    timer_mod(s->scan_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 20 + s->scan_n * (s->scan_away ? 60 : 1));
 }
 
 static void cmd_scan_abort(IwlState *s, const IwlHcmd *c)
@@ -910,36 +1235,11 @@ static void cmd_scan_abort(IwlState *s, const IwlHcmd *c)
         IwlUmacScanComplete n = {};
 
         timer_del(s->scan_timer);
-        s->scanning = false;
+        s->scanning = s->scan_away = false;
         n.uid = cpu_to_le32(s->scan_uid);
         n.status = IWL_SCAN_OFFLOAD_ABORTED;
         notify(s, LEGACY_GROUP, SCAN_COMPLETE_UMAC, &n, sizeof(n));
     }
-}
-
-/* 2.4 GHz 1..14, then 5 GHz 36..181 in steps of 4: the "extended" NVM channel list (51 entries) */
-static uint32_t nvm_channel_flags(int idx)
-{
-    const uint32_t base = NVM_CHANNEL_VALID | NVM_CHANNEL_IBSS | NVM_CHANNEL_ACTIVE | NVM_CHANNEL_20MHZ |
-                          NVM_CHANNEL_40MHZ;
-    int ch;
-
-    if (idx < 14) {
-        return idx == 13 ? 0 : base;            /* channel 14 is Japan-only 802.11b: off */
-    }
-    ch = 36 + (idx - 14) * 4;
-    if ((ch >= 36 && ch <= 64) || (ch >= 100 && ch <= 144) || (ch >= 149 && ch <= 165)) {
-        uint32_t f = base | NVM_CHANNEL_80MHZ | NVM_CHANNEL_160MHZ;
-
-        if (ch >= 52 && ch <= 144) {
-            f |= NVM_CHANNEL_RADAR;
-        }
-        if (ch >= 149) {
-            f &= ~NVM_CHANNEL_160MHZ;
-        }
-        return f;
-    }
-    return 0;
 }
 
 static void cmd_nvm_get_info(IwlState *s, const IwlHcmd *c)
@@ -949,7 +1249,8 @@ static void cmd_nvm_get_info(IwlState *s, const IwlHcmd *c)
 
     r.nvm_version = cpu_to_le16(0x0a1d);
     r.n_hw_addrs = 1;
-    r.mac_sku_flags = cpu_to_le32(NVM_MAC_SKU_FLAGS_BAND_2_4_ENABLED | NVM_MAC_SKU_FLAGS_BAND_5_2_ENABLED |
+    r.mac_sku_flags = cpu_to_le32(NVM_MAC_SKU_FLAGS_BAND_2_4_ENABLED |
+                                  (s->no_5ghz ? 0 : NVM_MAC_SKU_FLAGS_BAND_5_2_ENABLED) |
                                   NVM_MAC_SKU_FLAGS_802_11N_ENABLED | NVM_MAC_SKU_FLAGS_802_11AC_ENABLED |
                                   NVM_MAC_SKU_FLAGS_802_11AX_ENABLED);
     r.tx_chains = cpu_to_le32(s->antennas);
@@ -959,7 +1260,7 @@ static void cmd_nvm_get_info(IwlState *s, const IwlHcmd *c)
     r.lar_enabled = cpu_to_le32(s->lar ? 1 : 0);
     r.n_channels = cpu_to_le32(IWL_NVM_NUM_CHANNELS_EXT);
     for (i = 0; i < IWL_NVM_NUM_CHANNELS_EXT; i++) {
-        r.channel_profile[i] = cpu_to_le32(nvm_channel_flags(i));
+        r.channel_profile[i] = cpu_to_le32(nvm_channel_flags(s, i));
     }
     respond(s, c, &r, sizeof(r));
 }
@@ -982,6 +1283,12 @@ static void cmd_scd_queue_cfg(IwlState *s, const IwlHcmd *c)
             r.flags = cpu_to_le16(1);
             respond(s, c, &r, sizeof(r));
             return;
+        }
+        for (int sta = 0; sta < ARRAY_SIZE(s->fwc.sta); sta++) {
+            if ((le32_to_cpu(q.u.add.sta_mask) & BIT(sta)) && !s->fwc.sta[sta].valid) {
+                fw_assert(s, "TX queue for station %d, which does not exist", sta);
+                return;
+            }
         }
         s->txq[i] = (TxQ){
             .valid = true,
@@ -1006,6 +1313,11 @@ static void cmd_scd_queue_cfg(IwlState *s, const IwlHcmd *c)
                 continue;
             }
             if (op == IWL_SCD_QUEUE_REMOVE) {
+                if (t->rd != t->wr) {
+                    fw_assert(s, "TX queue %d removed with %u frames in it (no drain and flush)", i,
+                              (t->wr - t->rd) & (t->size - 1));
+                    return;
+                }
                 DBG(s, "txq %d removed", i);
                 *t = (TxQ){};
             } else {
@@ -1080,8 +1392,8 @@ static void cmd_sec_key(IwlState *s, const IwlHcmd *c)
         s->keys[free].sta_mask);
 }
 
-/* every frame is answered as soon as it is queued, so there is never anything left to flush: the answer only
- * says which queues the station has and where they stand */
+/* what still waits in the station's queues (tx-hold) is thrown away; the answer says which queues it has and where
+ * they stood before and after */
 static void cmd_txpath_flush(IwlState *s, const IwlHcmd *c)
 {
     IwlTxPathFlushCmd f = {};
@@ -1100,7 +1412,11 @@ static void cmd_txpath_flush(IwlState *s, const IwlHcmd *c)
         r.queues[n].tid = cpu_to_le16(q->tid);
         r.queues[n].queue_num = cpu_to_le16(i);
         r.queues[n].read_before_flush = cpu_to_le16(q->rd & (q->size - 1));
-        r.queues[n].read_after_flush = r.queues[n].read_before_flush;
+        if (q->rd != q->wr) {
+            DBG(s, "txq %d: %u frames flushed", i, (q->wr - q->rd) & (q->size - 1));
+            q->rd = q->wr;
+        }
+        r.queues[n].read_after_flush = cpu_to_le16(q->rd & (q->size - 1));
         n++;
     }
     r.sta_id = cpu_to_le16(sta);
@@ -1167,7 +1483,7 @@ static void cmd_session_protection(IwlState *s, const IwlHcmd *c)
 }
 
 /* MCC_UPDATE_CMD (LAR): the answer is the "world" domain ("ZZ") whatever was asked, with the NVM's channel
- * flags as the map. Layout: iwl_mcc_update_resp_v4 (notification version 5 for this firmware, below 8) */
+ * flags as the map (the US without channels 12 and 13). Layout: iwl_mcc_update_resp_v4 (notification version 5 for this firmware, below 8) */
 static void cmd_mcc_update(IwlState *s, const IwlHcmd *c)
 {
     struct QEMU_PACKED {
@@ -1180,13 +1496,16 @@ static void cmd_mcc_update(IwlState *s, const IwlHcmd *c)
     int i;
 
     r.status = cpu_to_le32(0);                  /* MCC_RESP_NEW_CHAN_PROFILE */
-    r.mcc = cpu_to_le16('Z' << 8 | 'Z');
+    /* "ZZ" asks for the NVM's own domain; a country is taken as told */
+    s->mcc = c->len >= 2 ? lduw_le_p(c->data) : 0;
+    r.mcc = cpu_to_le16(s->mcc);
     r.source_id = c->len >= 3 ? c->data[2] : 0;
     r.n_channels = cpu_to_le32(IWL_NVM_NUM_CHANNELS_EXT);
     for (i = 0; i < IWL_NVM_NUM_CHANNELS_EXT; i++) {
-        r.channels[i] = cpu_to_le32(nvm_channel_flags(i) & 0xffff);
+        r.channels[i] = cpu_to_le32(nvm_channel_flags(s, i) & 0xffff);
     }
-    DBG(s, "MCC update: answered \"ZZ\", %d channels", IWL_NVM_NUM_CHANNELS_EXT);
+    DBG(s, "MCC update: \"%c%c\" (source %u), %d channels", s->mcc >> 8, s->mcc & 0xff, r.source_id,
+        IWL_NVM_NUM_CHANNELS_EXT);
     respond(s, c, &r, sizeof(r));
 }
 
@@ -1204,7 +1523,14 @@ static bool cnvi_soc_expect(uint16_t dev, uint32_t *latency, uint32_t *delay, bo
     case 0x34f0: case 0x3df0: case 0x4df0:
         *latency = 1820; *delay = 3; *low = false;      /* 1820 us */
         return true;
+    case 0x7e40: case 0x2729:                           /* Ma (AX210 generation) */
+        *latency = 0; *delay = 0; *low = false;
+        return true;
+    case 0x7af0: case 0x7f70:                           /* So (AX210 generation) */
+        *latency = 500; *delay = 1; *low = false;       /* 200 us */
+        return true;
     case 0x43f0: case 0xa0f0:
+    case 0x51f0: case 0x51f1: case 0x54f0: case 0x7a70:
         *latency = 12000; *delay = 2; *low = true;      /* 2500 us */
         return true;
     }
@@ -1243,7 +1569,34 @@ static void handle_cmd(IwlState *s, const IwlHcmd *c)
     uint32_t zero = 0;
 
     DBG(s, "cmd %02x.%02x v%u seq 0x%04x len %u", c->group, c->cmd, c->version, c->seq, c->len);
+    if (!fw_length_ok(s, c)) {
+        return;                                 /* the firmware is gone */
+    }
+    if (s->gen3 && g3_handle_cmd(s, c)) {
+        return;
+    }
     switch (id) {
+    /* the contexts: what each needs to be there, and what it is checked for, is in iwl-ax200-fw.c.inc */
+#define CTXT_CMD(_id, _fn) case _id: if (_fn) { respond_status(s, c, 0); } break
+    CTXT_CMD(WIDE(LONG_GROUP, 0x08), fw_phy_context(s, c));
+    CTXT_CMD(WIDE(DATA_PATH_GROUP, 0x08), fw_rlc_config(s, c));
+    CTXT_CMD(WIDE(LONG_GROUP, 0x28), fw_mac_context(s, c));
+    CTXT_CMD(WIDE(LONG_GROUP, 0x2b), fw_binding(s, c));
+    CTXT_CMD(WIDE(LONG_GROUP, 0x18), fw_add_sta(s, c));
+    CTXT_CMD(WIDE(LONG_GROUP, 0x19), fw_remove_sta(s, c->data[0]));
+    CTXT_CMD(WIDE(MAC_CONF_GROUP, 0x08), fw_mac_config(s, c));
+    CTXT_CMD(WIDE(MAC_CONF_GROUP, 0x09), fw_link_config(s, c));
+    CTXT_CMD(WIDE(MAC_CONF_GROUP, 0x0a), fw_sta_config(s, c));
+    CTXT_CMD(WIDE(MAC_CONF_GROUP, 0x0c), fw_remove_sta(s, ldl_le_p(c->data)));
+    CTXT_CMD(WIDE(DATA_PATH_GROUP, 0x0f), fw_tlc_config(s, c));
+    case WIDE(LONG_GROUP, 0x0c):                /* SCAN_CFG_CMD: ..., TX chains, RX chains */
+        s->fwc.scan_chains = ldl_le_p(c->data + 8);
+        respond_status(s, c, 0);
+        break;
+    case WIDE(PHY_OPS_GROUP, 0x04):             /* TEMP_REPORTING_THRESHOLDS_CMD */
+        s->fwc.thermal = true;
+        respond_status(s, c, 0);
+        break;
     case WIDE(REGULATORY_AND_NVM_GROUP, NVM_ACCESS_COMPLETE):
         respond_status(s, c, 0);
         /* a unified image finishes its init once the NVM is settled */
@@ -1320,11 +1673,13 @@ static unsigned tfd_gather(IwlState *s, TxQ *q, uint32_t slot, GByteArray *buf)
  * transmission.  Bits 0-11 are the length of the 802.11 frame (the TX command's len: header and payload, without
  * the command, the padding, or the CCMP header) in dwords, rounded up.  Bits 12-15 are how many 64-byte chunks of the
  * TFD itself are in use, minus one.  This model finds the frame through the TFD and does not need the table, so
- * check it: a driver that gets it wrong works here and not on a card.
+ * check it: a driver that gets it wrong works here and not on a card.  The AX210 generation has the length in bytes
+ * in bits 0-13 and the chunks in bits 14-15.
  */
 static bool byte_count_ok(IwlState *s, int qid, TxQ *q, uint32_t slot, unsigned flen, unsigned ntbs)
 {
-    uint16_t want = DIV_ROUND_UP(flen, 4) | ((DIV_ROUND_UP(2 + ntbs * 10, 64) - 1) << 12);
+    unsigned chunks = DIV_ROUND_UP(2 + ntbs * 10, 64) - 1;
+    uint16_t want = s->gen3 ? flen | (chunks << 14) : DIV_ROUND_UP(flen, 4) | (chunks << 12);
     uint16_t got;
 
     pci_dma_read(PCI_DEVICE(s), q->bc_ba + slot * sizeof(got), &got, sizeof(got));
@@ -1376,32 +1731,55 @@ static void txq_process_cmd(IwlState *s, TxQ *q, uint32_t slot)
 static void txq_process_frame(IwlState *s, int qid, TxQ *q, uint32_t slot)
 {
     g_autoptr(GByteArray) buf = g_byte_array_new();
-    const size_t cmd_end = 4 + sizeof(IwlTxCmdGen2);
+    size_t cmd_end = 4 + sizeof(IwlTxCmdGen2);
     IwlTxCmdGen2 tx;
     IwlTxResp r = {};
     IwlKey *key = NULL;
     g_autofree uint8_t *frame = NULL;
     unsigned hdrlen, pad, flen, sta, ntbs;
-    uint16_t seq, offload;
+    uint16_t seq, len;
+    uint32_t offload, flags, rate_n_flags;
+    unsigned rate = 0;
+    const AnxAP *ap;
+    FwPhy *phy;
     bool sent;
 
     ntbs = tfd_gather(s, q, slot, buf);
-    if (buf->len < cmd_end) {
+    if (s->gen3 ? !g3_tx_cmd(buf, &len, &flags, &offload, &rate_n_flags, &cmd_end) : buf->len < cmd_end) {
         qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: txq %d: TFD %u with %u bytes\n", qid, slot, buf->len);
         return;
     }
     seq = lduw_le_p(buf->data + 2);
-    memcpy(&tx, buf->data + 4, sizeof(tx));
-    offload = le16_to_cpu(tx.offload_assist);
+    if (!s->gen3) {
+        memcpy(&tx, buf->data + 4, sizeof(tx));
+        len = le16_to_cpu(tx.len);
+        flags = le32_to_cpu(tx.flags);
+        offload = le16_to_cpu(tx.offload_assist);
+        rate_n_flags = le32_to_cpu(tx.rate_n_flags);
+    }
     hdrlen = ((offload >> TX_CMD_OFFLD_MH_SIZE_POS) & TX_CMD_OFFLD_MH_SIZE_MASK) * 2;
     pad = (offload & TX_CMD_OFFLD_PAD) ? 2 : 0;
-    flen = le16_to_cpu(tx.len);
+    flen = len;
     if (hdrlen < 10 || flen < hdrlen || cmd_end + pad + flen > buf->len) {
         qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: txq %d: bad TX command (header %u, frame %u, TBs %u)\n",
                       qid, hdrlen, flen, buf->len);
         return;
     }
     sent = byte_count_ok(s, qid, q, slot, flen, ntbs);
+    sta = q->sta_mask ? ctz32(q->sta_mask) : 0;
+    phy = fw_sta_phy(s, sta);
+    if (!phy || !phy->valid) {
+        BAD_ONCE(s, T_NOSTA, "frame for station %u, whose MAC is on no PHY context", sta);
+        sent = false;
+    } else if (s->fwc.sta[sta].drain || s->rf_kill) {
+        sent = false;
+    } else if (flags & IWL_TX_FLAGS_CMD_RATE) {
+        rate = fw_tx_rate(s, rate_n_flags, phy->channel);
+    } else if (!s->fwc.sta[sta].tlc) {
+        BAD_ONCE(s, T_TLC, "frame without a rate, and the firmware was never told the station's rates "
+                 "(TLC_MNG_CONFIG_CMD): not sent");
+        sent = false;
+    }
     frame = g_malloc(flen + IEEE80211_CCMP_HDR_LEN);
     memcpy(frame, buf->data + cmd_end, hdrlen);
     memcpy(frame + hdrlen, buf->data + cmd_end + hdrlen + pad, flen - hdrlen);
@@ -1410,7 +1788,7 @@ static void txq_process_frame(IwlState *s, int qid, TxQ *q, uint32_t slot)
         stw_le_p(frame + 22, (q->next_seq << 4) | (lduw_le_p(frame + 22) & 0xf));
         q->next_seq = (q->next_seq + 1) & 0xfff;
     }
-    if ((frame[0] & 0x0c) == 0x08 && !(le32_to_cpu(tx.flags) & IWL_TX_FLAGS_ENCRYPT_DIS)) {
+    if ((frame[0] & 0x0c) == 0x08 && !(flags & IWL_TX_FLAGS_ENCRYPT_DIS)) {
         /* the firmware encrypts: it puts in the CCMP header with the key's next packet number; the payload stays
          * in clear here, the access point side takes it that way (and checks the key was the agreed one) */
         key = key_find(s, false, q->sta_mask, 0);
@@ -1436,17 +1814,26 @@ static void txq_process_frame(IwlState *s, int qid, TxQ *q, uint32_t slot)
         }
     }
     DBG(s, "txq %d: frame fc 0x%04x, %u bytes to %02x:%02x:%02x:%02x:%02x:%02x, flags 0x%x", qid,
-        lduw_le_p(frame), flen, frame[4], frame[5], frame[6], frame[7], frame[8], frame[9], le32_to_cpu(tx.flags));
+        lduw_le_p(frame), flen, frame[4], frame[5], frame[6], frame[7], frame[8], frame[9], flags);
 
-    sta = q->sta_mask ? ctz32(q->sta_mask) : 0;
+    ap = anx_ap_by_bssid(frame + 4);
+    if (sent && ap && (ap->channel != phy->channel || (rate && !anx_ap_hears_rate(ap, rate)))) {
+        if (ap->channel != phy->channel) {
+            DBG(s, "frame on channel %u, the access point is on %u", phy->channel, ap->channel);
+        } else {
+            BAD_ONCE(s, T_SLOW, "frame at %u.%u Mb/s: the access point does not take that rate", rate / 2, rate % 2 * 5);
+        }
+        sent = false;                           /* on the air, but nobody acknowledges it */
+    }
     r.frame_count = 1;
     r.initial_rate = cpu_to_le32(legacy_rate(s->bss ? s->bss->channel : 1));
     r.seq_ctl = cpu_to_le16(lduw_le_p(frame + 22));
-    r.byte_cnt = tx.len;
+    r.byte_cnt = cpu_to_le16(len);
     r.ra_tid = (sta << 4) | (q->tid & 0xf);
     r.frame_ctrl = cpu_to_le16(lduw_le_p(frame));
     r.tx_queue = cpu_to_le16(qid);
-    r.status = cpu_to_le16(sent && ap_acks(s, frame) ? TX_STATUS_SUCCESS : TX_STATUS_FAIL_LONG_LIMIT);
+    r.status = cpu_to_le16(sent && ap_acks(s, frame) ? TX_STATUS_SUCCESS : s->fwc.sta[sta & 15].drain ?
+                           TX_STATUS_FAIL_DRAIN_FLOW : TX_STATUS_FAIL_LONG_LIMIT);
     r.sequence = r.seq_ctl;
     r.scd_ssn = cpu_to_le32((slot + 1) & (q->size - 1));
     rx_packet(s, 0, LEGACY_GROUP, TX_CMD, seq, &r, sizeof(r));
@@ -1472,7 +1859,10 @@ static void txq_kick(IwlState *s, int qid)
         } else {
             txq_process_frame(s, qid, q, slot);
         }
-        q->rd++;
+        if (!q->valid) {
+            return;                             /* the firmware asserted over it */
+        }
+        q->rd = (q->rd + 1) & (WRPTR_MOD(s) - 1);             /* as the write pointer */
     }
 }
 
@@ -1496,27 +1886,72 @@ static void iwl_bh(void *opaque)
 
 /* ---- peripheral registers and device memory (through HBUS) ---------------------------------------------- */
 
+/* the receive DMA: the running firmware turns it on, the driver off before it stops the card */
+static void rx_dma_cfg(IwlState *s, uint32_t val)
+{
+    g_hash_table_insert(s->prph, GUINT_TO_POINTER(prph_key(s, rx_dma_reg(s))), GUINT_TO_POINTER(val));
+    g_hash_table_insert(s->prph, GUINT_TO_POINTER(prph_key(s, s->gen3 ? RFH_GEN_STATUS_AX210 + UMAC_PRPH_GEN3 :
+                                                            RFH_GEN_STATUS)),
+                        GUINT_TO_POINTER(val ? 0 : RFH_GEN_STATUS_RXF_DMA_IDLE));
+}
+
+static bool rx_dma_on(IwlState *s)
+{
+    return s->fw == FW_ALIVE && prph_read(s, rx_dma_reg(s));
+}
+
+static bool mac_access_ok(IwlState *s, const char *what, uint32_t addr)
+{
+    uint32_t v = reg32(s, CSR_GP_CNTRL);
+
+    /* the persistence bit and its write protection are looked at before anything runs */
+    if (PRPH(addr) == PRPH(HPM_DEBUG) || PRPH(addr) == PRPH(PREG_PRPH_WPROT_22000)) {
+        return true;
+    }
+    if (!(v & CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY) || !(v & CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: %s 0x%06x without MAC access (GP_CNTRL 0x%08x)\n", what, addr, v);
+        return false;
+    }
+    return true;
+}
+
 static uint32_t prph_read(IwlState *s, uint32_t addr)
 {
-    gpointer v;
+    uint32_t val;
 
-    addr &= 0x00ffffff;
-    v = g_hash_table_lookup(s->prph, GUINT_TO_POINTER(addr));
-    return GPOINTER_TO_UINT(v);
+    if (s->gen3 && g3_prph_read(s, addr, &val)) {
+        return val;
+    }
+    return GPOINTER_TO_UINT(g_hash_table_lookup(s->prph, GUINT_TO_POINTER(prph_key(s, addr))));
 }
 
 static void prph_write(IwlState *s, uint32_t addr, uint32_t val)
 {
-    addr &= 0x00ffffff;
-    /* the 22000 driver sends peripheral addresses masked to 20 bits */
-    if ((addr & 0xfffff) == (HPM_UMAC_LTR & 0xfffff) || (addr & 0xfffff) == (HPM_MAC_LTR_CSR & 0xfffff)) {
+    uint32_t old = prph_read(s, addr);
+
+    addr = prph_key(s, addr);
+    if (addr == PRPH(HPM_UMAC_LTR) || addr == PRPH(HPM_MAC_LTR_CSR)) {
         DBG(s, "boot-time LTR (integrated way): prph 0x%06x = 0x%08x", addr, val);
         if (!s->integrated) {
             qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: LTR through prph 0x%06x on a discrete part "
                           "(that is the CNVi way)\n", addr);
         }
     }
+    if (addr == PRPH(HPM_HIPM_GEN_CFG) && (old & HPM_HIPM_GEN_CFG_CR_FORCE_ACTIVE) &&
+        !(val & HPM_HIPM_GEN_CFG_CR_FORCE_ACTIVE) && (val & HPM_HIPM_GEN_CFG_CR_PG_EN) &&
+        (val & HPM_HIPM_GEN_CFG_CR_SLP_EN)) {
+        DBG(s, "power-gating cycle");
+        s->gated = true;                        /* (the reset that has to follow is checked at the start) */
+    }
     g_hash_table_insert(s->prph, GUINT_TO_POINTER(addr), GUINT_TO_POINTER(val));
+    if (addr == prph_key(s, rx_dma_reg(s))) {   /* it stops at once */
+        rx_dma_cfg(s, val);
+    }
+    if (s->gen3) {
+        g3_prph_write(s, addr, val);
+    } else if (addr == PRPH(UREG_CPU_INIT_RUN) && val == 1) {
+        cpu_init_run(s);
+    }
 }
 
 static uint32_t sram_read(IwlState *s, uint32_t addr)
@@ -1538,10 +1973,12 @@ static uint64_t iwl_read(void *opaque, hwaddr a, unsigned size)
 
     switch (a) {
     case HBUS_TARG_PRPH_RDAT:
+        mac_access_ok(s, "prph read", s->prph_raddr);
         v = prph_read(s, s->prph_raddr);
         DBG(s, "prph read 0x%06x = 0x%08x", s->prph_raddr & 0xffffff, v);
         return v;
     case HBUS_TARG_MEM_RDAT:
+        mac_access_ok(s, "memory read", s->mem_raddr);
         v = sram_read(s, s->mem_raddr);
         s->mem_raddr += 4;
         return v;
@@ -1556,13 +1993,23 @@ static uint64_t iwl_read(void *opaque, hwaddr a, unsigned size)
     }
 }
 
+static void chip_reset(IwlState *s);
+
 static void iwl_write(void *opaque, hwaddr a, uint64_t val, unsigned size)
 {
     IwlState *s = opaque;
     uint32_t v = val;
 
+    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->reset_done) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: register 0x%03x written within 5 ms of a software reset: lost\n",
+                      (unsigned)a);
+        return;
+    }
     if (size == 1) {
         s->regs[a] = v;
+        if (a >= CSR_MSIX_RX_IVAR(0) && a < CSR_MSIX_RX_IVAR(0) + 128) {
+            s->ivars[(a - CSR_MSIX_RX_IVAR(0)) / 64] |= BIT_ULL((a - CSR_MSIX_RX_IVAR(0)) % 64);
+        }
         return;
     }
     if (size == 2) {
@@ -1572,6 +2019,11 @@ static void iwl_write(void *opaque, hwaddr a, uint64_t val, unsigned size)
     if (a >= RFH_Q0_FRBDCB_WIDX_TRG && a < RFH_Q0_FRBDCB_WIDX_TRG + 4 * NUM_RXQ) {
         int q = (a - RFH_Q0_FRBDCB_WIDX_TRG) / 4;
 
+        if ((v & 7) || (s->rxq[q].valid && v >= s->rxq[q].size)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: rxq %d: free-buffer write index %u: it has to be a position in "
+                          "the ring of %u, and a multiple of 8\n", q, v, s->rxq[q].size);
+            return;
+        }
         s->rxq[q].widx = v;
         DBG(s, "rxq %d widx %u", q, v);
         rxq_flush(s, q);
@@ -1585,9 +2037,18 @@ static void iwl_write(void *opaque, hwaddr a, uint64_t val, unsigned size)
     case CSR_RESET:
         if (v & CSR_RESET_REG_FLAG_SW_RESET) {
             DBG(s, "sw reset");
+            if (rx_dma_on(s)) {
+                qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: software reset with the receive DMA running "
+                              "(RFH_RXF_DMA_CFG not cleared)\n");
+            }
+            if (s->fw == FW_ALIVE && !(reg32(s, CSR_RESET) & CSR_RESET_REG_FLAG_MASTER_DISABLED)) {
+                qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: software reset under a running firmware without stopping the "
+                              "bus master first (STOP_MASTER): it may be writing to memory\n");
+            }
             fw_reset(s);
-            set_reg32(s, CSR_MSIX_FH_INT_CAUSES_AD, 0);
-            set_reg32(s, CSR_MSIX_HW_INT_CAUSES_AD, 0);
+            chip_reset(s);
+            s->dirty = prph_read(s, HPM_DEBUG) & HPM_DEBUG_PERSISTENCE_BIT;
+            s->reset_done = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 4500 * SCALE_US;  /* 5 ms, less a clock's error */
         }
         if (v & CSR_RESET_REG_FLAG_FORCE_NMI) {
             qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: driver forced an NMI (it thinks the firmware hung)\n");
@@ -1607,7 +2068,7 @@ static void iwl_write(void *opaque, hwaddr a, uint64_t val, unsigned size)
         if (v & (CSR_GP_CNTRL_REG_FLAG_INIT_DONE | CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ)) {
             v |= CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY;
         }
-        v |= CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW;
+        v = s->rf_kill ? v & ~CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW : v | CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW;
         set_reg32(s, a, v);
         return;
     case CSR_HW_REV:
@@ -1628,11 +2089,17 @@ static void iwl_write(void *opaque, hwaddr a, uint64_t val, unsigned size)
         return;
     case CSR_CTXT_INFO_BA + 4:
         set_reg32(s, a, v);
+        if (s->gen3) {
+            return;
+        }
         ctxt_info_kick(s, ((uint64_t)v << 32) | reg32(s, CSR_CTXT_INFO_BA));
         return;
     case CSR_MSIX_FH_INT_CAUSES_AD:
     case CSR_MSIX_HW_INT_CAUSES_AD:
         set_reg32(s, a, reg32(s, a) & ~v);     /* write 1 to clear */
+        return;
+    case CSR_MSIX_AUTOMASK_ST_AD:
+        rearm_vectors(s, v);
         return;
     case HBUS_TARG_PRPH_WADDR:
         s->prph_waddr = v;
@@ -1642,7 +2109,9 @@ static void iwl_write(void *opaque, hwaddr a, uint64_t val, unsigned size)
         return;
     case HBUS_TARG_PRPH_WDAT:
         DBG(s, "prph write 0x%06x = 0x%08x", s->prph_waddr & 0xffffff, v);
-        prph_write(s, s->prph_waddr, v);
+        if (mac_access_ok(s, "prph write", s->prph_waddr)) {
+            prph_write(s, s->prph_waddr, v);
+        }
         return;
     case HBUS_TARG_MEM_RADDR:
         s->mem_raddr = v;
@@ -1659,15 +2128,17 @@ static void iwl_write(void *opaque, hwaddr a, uint64_t val, unsigned size)
 
         if (q < NUM_TXQ) {
             /*
-             * The pointer counts modulo 256 whatever the queue's size (iwlwifi's max_tfd_queue_size for this family),
+             * The pointer counts modulo 256 whatever the queue's size (iwlwifi's max_tfd_queue_size for this family;
+             * 65536 for the AX210 generation),
              * so one that wraps at a smaller ring's size looks like a jump far ahead: more TFDs than the ring has.
              */
-            unsigned wr = v & 0xffff, pending = (wr - s->txq[q].rd) & (IWL_WRPTR_MOD - 1);
+            unsigned mod = WRPTR_MOD(s);
+            unsigned wr = v & 0xffff, pending = (wr - s->txq[q].rd) & (mod - 1);
 
-            if (s->txq[q].valid && (wr >= IWL_WRPTR_MOD || pending > s->txq[q].size)) {
+            if (s->txq[q].valid && (wr >= mod || pending > s->txq[q].size)) {
                 qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: txq %d: write pointer %u with the read pointer at %u: the "
                               "ring has %u TFDs and the pointers wrap at %u; ignored\n", q, wr,
-                              s->txq[q].rd & (IWL_WRPTR_MOD - 1), s->txq[q].size, IWL_WRPTR_MOD);
+                              s->txq[q].rd & (mod - 1), s->txq[q].size, mod);
                 return;
             }
             s->txq[q].wr = wr;
@@ -1677,6 +2148,25 @@ static void iwl_write(void *opaque, hwaddr a, uint64_t val, unsigned size)
     }
     }
     set_reg32(s, a, v);
+}
+
+/* what a software reset does to the registers around the firmware */
+static void chip_reset(IwlState *s)
+{
+    set_reg32(s, CSR_MSIX_FH_INT_CAUSES_AD, 0);
+    set_reg32(s, CSR_MSIX_HW_INT_CAUSES_AD, 0);
+    set_reg32(s, CSR_MSIX_FH_INT_MASK_AD, 0xffffffff);
+    set_reg32(s, CSR_MSIX_HW_INT_MASK_AD, 0xffffffff);
+    memset(s->regs + CSR_MSIX_RX_IVAR(0), 0, 128);
+    memset(s->ivars, 0, sizeof(s->ivars));
+    s->vec_masked = 0;
+    set_reg32(s, CSR_GIO_CHICKEN_BITS, 0);
+    set_reg32(s, CSR_DBG_HPET_MEM_REG, 0);
+    set_reg32(s, CSR_GIO_REG, 0);
+    set_reg32(s, CSR_HW_IF_CONFIG_REG, reg32(s, CSR_HW_IF_CONFIG_REG) & ~(CSR_HW_IF_CONFIG_REG_HAP_WAKE |
+              (s->gen3 ? CSR_AUTO_FUNC_BOOT_ENA : 0)));
+    set_reg32(s, CSR_GP_CNTRL, s->rf_kill ? 0 : CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW);
+    g_hash_table_remove(s->prph, GUINT_TO_POINTER(prph_key(s, umac_prph(s, UREG_CHICK))));
 }
 
 static const MemoryRegionOps iwl_ops = {
@@ -1715,8 +2205,8 @@ static void iwl_reset_regs(IwlState *s)
 
     memset(s->regs, 0, sizeof(s->regs));
     set_reg32(s, CSR_HW_REV, s->hw_rev);
-    set_reg32(s, CSR_HW_RF_ID, s->rf_id);
-    set_reg32(s, CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW);
+    set_reg32(s, CSR_HW_RF_ID, s->otp_blank ? 0 : s->rf_id);
+    set_reg32(s, CSR_GP_CNTRL, s->rf_kill ? 0 : CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW);
     /* everything masked until the driver opens it */
     set_reg32(s, CSR_MSIX_FH_INT_MASK_AD, 0xffffffff);
     set_reg32(s, CSR_MSIX_HW_INT_MASK_AD, 0xffffffff);
@@ -1726,6 +2216,14 @@ static void iwl_reset_regs(IwlState *s)
     set_reg32(s, CSR_MAC_ADDR1_OTP, mac[5] | mac[4] << 8);
     g_hash_table_remove_all(s->prph);
     g_hash_table_remove_all(s->sram);
+    if (s->persistence) {
+        g_hash_table_insert(s->prph, GUINT_TO_POINTER(PRPH(HPM_DEBUG)), GUINT_TO_POINTER(HPM_DEBUG_PERSISTENCE_BIT));
+    }
+    s->dirty = s->persistence;
+    s->gated = false;
+    s->reset_done = 0;
+    memset(s->ivars, 0, sizeof(s->ivars));
+    s->vec_masked = 0;
     for (i = 0; i < NUM_RXQ; i++) {
         g_queue_init(&s->rxq[i].pending);
     }
@@ -1754,8 +2252,13 @@ static void iwl_realize(PCIDevice *pd, Error **errp)
     s->umac_err_table = s->umac_err_table ? s->umac_err_table : v->umac_err_table;
     /* the PCI id says whether the MAC is the chipset's: -global iwl-ax200.device-id=0x02f0 makes the AX200 type a
      * CNVi one too (with hw-rev and rf-id to go with it) */
+    anx_ap_options(&s->ap_opts);
     s->integrated = cnvi_soc_expect(s->device_id, &(uint32_t){ 0 }, &(uint32_t){ 0 }, &(bool){ false }) ||
                     (v->integrated && s->device_id != 0x2723);
+    s->gen3 = v->gen3;
+    if (s->gen3) {
+        g3_identity(s, v);
+    }
     if (s->device_id > 0xffff || s->subsystem_id > 0xffff) {
         error_setg(errp, "iwl-ax200: device-id and subsystem-id are 16-bit");
         return;
@@ -1801,6 +2304,7 @@ static void iwl_exit(PCIDevice *pd)
     IwlState *s = IWL_AX200(pd);
 
     fw_reset(s);
+    anx_ap_link_stop(&s->link);
     timer_free(s->boot_timer);
     timer_free(s->scan_timer);
     timer_free(s->session_timer);
@@ -1824,6 +2328,12 @@ static const Property iwl_props[] = {
     DEFINE_PROP_UINT32("hw-rev", IwlState, hw_rev, 0),
     DEFINE_PROP_UINT32("rf-id", IwlState, rf_id, 0),
     DEFINE_PROP_UINT8("antennas", IwlState, antennas, 0),
+    /* gen3: word 0 of the SKU id in ALIVE, which picks the PNVM section (0: the card has none, the driver loads no
+     * PNVM); 0xffffffff = the variant's */
+    DEFINE_PROP_UINT32("sku-id", IwlState, sku_id, UINT32_MAX),
+    DEFINE_PROP_STRING("fw-file", IwlState, fw_file),
+    DEFINE_PROP_STRING("pnvm-file", IwlState, pnvm_file),
+    DEFINE_PROP_BOOL("otp-blank", IwlState, otp_blank, false),
     /* the error-table addresses of the firmware the variant's driver loads (its debug-address TLVs 55 and 54;
      * cc-a0-77: 0x004dff20/0x00880128, Qu/QuZ-hr-b0-77: 0x004affe0/0x00880128); 0 = the variant's */
     DEFINE_PROP_UINT32("lmac-err-table", IwlState, lmac_err_table, 0),
@@ -1834,6 +2344,11 @@ static const Property iwl_props[] = {
     DEFINE_PROP_BOOL("lar", IwlState, lar, false),
     DEFINE_PROP_BOOL("ap5", IwlState, ap5, false),
     DEFINE_PROP_BOOL("hidden-ap", IwlState, hidden_ap, false),
+    ANX_AP_PROPS(IwlState, ap_opts),
+    /* whether closed_rb_num counts modulo the ring or modulo 4096 is not known; drivers have to take both */
+    DEFINE_PROP_BOOL("rb-count-wraps", IwlState, rb_wraps, false),
+    DEFINE_PROP_BOOL("persistence-bit", IwlState, persistence, true),
+    DEFINE_PROP_BOOL("sku-no-5ghz", IwlState, no_5ghz, false),
     DEFINE_PROP_UINT32("umac-err-table", IwlState, umac_err_table, 0),
 };
 
@@ -1881,7 +2396,16 @@ static void iwl_set_fw_crash(Object *obj, bool value, Error **errp)
         return;
     }
     DBG(s, "firmware crash (fw-crash)");
+    fw_crash(s);
+}
+
+/* what the firmware leaves behind when it asserts, and the interrupt */
+static void fw_crash(IwlState *s)
+{
+    uint32_t told = s->fwc.told;
+
     fw_reset(s);
+    s->fwc.told = told;
     /* the error logs a real firmware leaves at the addresses its ALIVE gave (fw/dump.c's iwl_error_event_table
      * and iwl_umac_error_event_table): valid, error_id, and a recognisable data1 ("MODL"); the rest zero */
     for (int i = 0; i < 40; i++) {
@@ -1911,7 +2435,9 @@ static void iwl_set_gtk_rekey(Object *obj, bool value, Error **errp)
     IwlState *s = IWL_AX200(obj);
 
     if (value && s->associated) {
-        DBG(s, "ap: group key handshake %s", anx_ap_group_rekey(&s->link) ? "started" : "not possible now");
+        bool ok = anx_ap_group_rekey(&s->link);         /* (not inside DBG, which drops its arguments) */
+
+        DBG(s, "ap: group key handshake %s", ok ? "started" : "not possible now");
     }
 }
 
@@ -1927,7 +2453,9 @@ static void iwl_set_ptk_rekey(Object *obj, bool value, Error **errp)
     IwlState *s = IWL_AX200(obj);
 
     if (value && s->associated) {
-        DBG(s, "ap: pairwise rekey %s", anx_ap_pairwise_rekey(&s->link) ? "started" : "not possible now");
+        bool ok = anx_ap_pairwise_rekey(&s->link);
+
+        DBG(s, "ap: pairwise rekey %s", ok ? "started" : "not possible now");
     }
 }
 
@@ -1949,6 +2477,88 @@ static void iwl_set_tx_hold(Object *obj, bool value, Error **errp)
     }
 }
 
+/* test aid (qom-set DEV fw-hang on): the firmware stops answering and receiving, and raises nothing */
+static void iwl_set_fw_hang(Object *obj, bool value, Error **errp)
+{
+    IwlState *s = IWL_AX200(obj);
+
+    if (value && s->fw == FW_ALIVE) {
+        DBG(s, "firmware hangs (fw-hang)");
+        s->fw = FW_HUNG;
+    }
+}
+
+/* test aid (qom-set DEV rf-kill on|off): the machine's radio switch */
+static bool iwl_get_rf_kill(Object *obj, Error **errp)
+{
+    return IWL_AX200(obj)->rf_kill;
+}
+
+static void iwl_set_rf_kill(Object *obj, bool value, Error **errp)
+{
+    IwlState *s = IWL_AX200(obj);
+    uint32_t v = reg32(s, CSR_GP_CNTRL);
+
+    s->rf_kill = value;
+    DBG(s, "radio switch %s", value ? "off" : "on");
+    set_reg32(s, CSR_GP_CNTRL, value ? v & ~CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW :
+                                       v | CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW);
+    raise_cause(s, true, MSIX_HW_CAUSE_RF_KILL);
+}
+
+/* test aid (qom-set DEV ct-kill on): the card is too hot; the firmware says so and the interrupt cause comes */
+static void iwl_set_ct_kill(Object *obj, bool value, Error **errp)
+{
+    IwlState *s = IWL_AX200(obj);
+    const uint8_t n[4] = { 118, 0, 1, 0 };      /* degrees, sensors, scheme */
+
+    if (value && s->fw == FW_ALIVE) {
+        DBG(s, "critical temperature (ct-kill)");
+        notify(s, PHY_OPS_GROUP, CT_KILL_NOTIFICATION, n, sizeof(n));
+        raise_cause(s, true, MSIX_HW_CAUSE_CT_KILL);
+    }
+}
+
+/* test aid (qom-set DEV fh-err on): the DMA engine (flow handler) fails */
+static void iwl_set_fh_err(Object *obj, bool value, Error **errp)
+{
+    IwlState *s = IWL_AX200(obj);
+
+    if (value && s->fw == FW_ALIVE) {
+        DBG(s, "flow handler error (fh-err)");
+        fw_reset(s);
+        raise_cause(s, false, MSIX_FH_CAUSE_FH_ERR);
+    }
+}
+
+static bool iwl_get_false(Object *obj, Error **errp)
+{
+    return false;
+}
+
+/* test aid (qom-set DEV ap-switch N*1000+CH): access point N announces channel CH in five beacons and goes there */
+static void iwl_set_ap_switch(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    IwlState *s = IWL_AX200(obj);
+    uint32_t val;
+
+    if (visit_type_uint32(v, name, &val, errp) && anx_ap(val / 1000)) {
+        DBG(s, "ap %u goes to channel %u", val / 1000, val % 1000);
+        anx_ap_switch_channel(anx_ap(val / 1000), val % 1000, 5);
+    }
+}
+
+/* test aid (qom-set DEV mcc-chub '"US"'): the firmware found out the country (from beacons, say) and tells the host */
+static void iwl_set_mcc_chub(Object *obj, const char *value, Error **errp)
+{
+    IwlState *s = IWL_AX200(obj);
+    const uint8_t n[4] = { value[0] ? value[1] : 0, value[0], 1 /* MCC_SOURCE_ME */, 0 };
+
+    if (s->fw == FW_ALIVE && s->lar) {
+        notify(s, LEGACY_GROUP, MCC_CHUB_UPDATE_CMD, n, sizeof(n));
+    }
+}
+
 static void iwl_instance_init(Object *obj)
 {
     IwlState *s = IWL_AX200(obj);
@@ -1958,6 +2568,13 @@ static void iwl_instance_init(Object *obj)
     object_property_add_bool(obj, "gtk-rekey", iwl_get_gtk_rekey, iwl_set_gtk_rekey);
     object_property_add_bool(obj, "ptk-rekey", iwl_get_ptk_rekey, iwl_set_ptk_rekey);
     object_property_add_bool(obj, "tx-hold", iwl_get_tx_hold, iwl_set_tx_hold);
+    object_property_add_bool(obj, "fw-hang", iwl_get_false, iwl_set_fw_hang);
+    object_property_add_bool(obj, "rf-kill", iwl_get_rf_kill, iwl_set_rf_kill);
+    object_property_add_bool(obj, "ct-kill", iwl_get_false, iwl_set_ct_kill);
+    object_property_add_bool(obj, "fh-err", iwl_get_false, iwl_set_fh_err);
+    object_property_add(obj, "ap-switch", "uint32", NULL, iwl_set_ap_switch, NULL, NULL);
+    object_property_add_str(obj, "mcc-chub", NULL, iwl_set_mcc_chub);
+    object_property_add_bool(obj, "rx-split", g3_get_split, g3_set_split);
 }
 
 static const TypeInfo iwl_types[] = {
@@ -1976,6 +2593,9 @@ static const TypeInfo iwl_types[] = {
     { .name = TYPE_IWL_AX201, .parent = TYPE_IWL_AX200, .class_init = iwl_class_init, .class_data = &iwl_variants[1] },
     { .name = TYPE_IWL_AX101, .parent = TYPE_IWL_AX200, .class_init = iwl_class_init, .class_data = &iwl_variants[2] },
     { .name = TYPE_IWL_AX203, .parent = TYPE_IWL_AX200, .class_init = iwl_class_init, .class_data = &iwl_variants[3] },
+    { .name = TYPE_IWL_AX210, .parent = TYPE_IWL_AX200, .class_init = iwl_class_init, .class_data = &iwl_variants[4] },
+    { .name = TYPE_IWL_AX211, .parent = TYPE_IWL_AX200, .class_init = iwl_class_init, .class_data = &iwl_variants[5] },
+    { .name = TYPE_IWL_AX211_MA, .parent = TYPE_IWL_AX200, .class_init = iwl_class_init, .class_data = &iwl_variants[6] },
 };
 
 DEFINE_TYPES(iwl_types)
