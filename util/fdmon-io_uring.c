@@ -470,7 +470,28 @@ static int fdmon_io_uring_wait(AioContext *ctx, AioHandlerList *ready_list,
 
     assert(ret >= 0);
 
-    return process_cq_ring(ctx, ready_list);
+    ret = process_cq_ring(ctx, ready_list);
+
+    /*
+     * A vCPU thread that holds the BQL can get here for the main loop's
+     * AioContext (synchronous block I/O, e.g. a pflash write) while the main
+     * loop thread sleeps in ppoll() on the ring fd.  process_cq_ring() has only
+     * queued the sqes that re-arm the one-shot IORING_OP_POLL_ADDs.  Until they
+     * are submitted nothing monitors those file descriptors, ctx->notifier
+     * included, so aio_notify() would not wake the main loop.  It submits sqes
+     * in gsource_prepare(), which it does not reach before it is woken.
+     */
+    if ((qatomic_read(&ctx->notify_me) & 1) &&
+        io_uring_sq_ready(&ctx->fdmon_io_uring)) {
+        int submitted;
+
+        do {
+            configure_iowait_accounting(ctx);
+            submitted = io_uring_submit(&ctx->fdmon_io_uring);
+        } while (submitted == -EINTR);
+    }
+
+    return ret;
 }
 
 static bool fdmon_io_uring_need_wait(AioContext *ctx)
