@@ -166,7 +166,8 @@ static uint64_t dw_ic_data_cmd_reg_post_read(RegisterInfo *reg, uint64_t value)
 
     g_assert(value == 0);
 
-    if (s->status != DW_I2C_STATUS_RECEIVING) {
+    /* what was received can be read after the STOP, too */
+    if (s->status != DW_I2C_STATUS_RECEIVING && fifo8_is_empty(&s->rx_fifo)) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "%s: Attempted to read from RX fifo when not in receive "
                       "state.\n", DEVICE(s)->canonical_path);
@@ -204,6 +205,7 @@ static uint64_t dw_ic_clr_intr_reg_post_read(RegisterInfo *reg, uint64_t value)
     switch (reg->access->addr) {
     case A_DW_IC_CLR_INTR:
         s->regs[R_DW_IC_RAW_INTR_STAT] &= ~DW_IC_INTR_ANY_SW_CLEAR_MASK;
+        s->regs[R_DW_IC_TX_ABRT_SOURCE] = 0;
         break;
     case A_DW_IC_CLR_RX_UNDER:
         s->regs[R_DW_IC_RAW_INTR_STAT] &= ~DW_IC_INTR_RX_UNDER_MASK;
@@ -219,6 +221,7 @@ static uint64_t dw_ic_clr_intr_reg_post_read(RegisterInfo *reg, uint64_t value)
         break;
     case A_DW_IC_CLR_TX_ABRT:
         s->regs[R_DW_IC_RAW_INTR_STAT] &= ~DW_IC_INTR_TX_ABRT_MASK;
+        s->regs[R_DW_IC_TX_ABRT_SOURCE] = 0;
         break;
     case A_DW_IC_CLR_RX_DONE:
         s->regs[R_DW_IC_RAW_INTR_STAT] &= ~DW_IC_INTR_RX_DONE_MASK;
@@ -254,6 +257,16 @@ static uint64_t dw_ic_intr_stat_reg_post_read(RegisterInfo *reg, uint64_t value)
     g_assert(value == 0);
 
     return s->regs[R_DW_IC_RAW_INTR_STAT] & s->regs[R_DW_IC_INTR_MASK];
+}
+
+static uint64_t dw_ic_status_reg_post_read(RegisterInfo *reg, uint64_t value)
+{
+    DesignWareI2CState *s = DESIGNWARE_I2C(reg->opaque);
+
+    value = FIELD_DP32(value, DW_IC_STATUS, RFNE,
+                       !fifo8_is_empty(&s->rx_fifo));
+    value = FIELD_DP32(value, DW_IC_STATUS, RFF, fifo8_is_full(&s->rx_fifo));
+    return value;
 }
 
 static uint64_t dw_ic_unsupported_reg_post_read(RegisterInfo *reg, uint64_t value)
@@ -299,16 +312,51 @@ static void dw_i2c_reset_to_idle(DesignWareI2CState *s)
     s->regs[R_DW_IC_RAW_INTR_STAT] &= ~DW_IC_INTR_RX_OVER_MASK;
     s->regs[R_DW_IC_RXFLR] = 0;
     fifo8_reset(&s->rx_fifo);
-    s->regs[R_DW_IC_STATUS] &= ~R_DW_IC_STATUS_ACTIVITY_MASK;
+    s->regs[R_DW_IC_STATUS] &= ~(R_DW_IC_STATUS_ACTIVITY_MASK |
+                                 R_DW_IC_STATUS_MST_ACTIVITY_MASK);
+    if (s->status == DW_I2C_STATUS_SENDING ||
+        s->status == DW_I2C_STATUS_RECEIVING) {
+        i2c_end_transfer(s->bus);       /* disabled with no STOP sent */
+    }
     s->status = DW_I2C_STATUS_IDLE;
     dw_i2c_update_irq(s);
 }
 
+/* The address goes out with the first command: a (repeated) START. */
+static bool dw_i2c_start(DesignWareI2CState *s, bool recv)
+{
+    s->regs[R_DW_IC_RAW_INTR_STAT] |= DW_IC_INTR_START_DET_MASK |
+                                      DW_IC_INTR_ACTIVITY_MASK;
+    s->regs[R_DW_IC_STATUS] |= R_DW_IC_STATUS_ACTIVITY_MASK |
+                               R_DW_IC_STATUS_MST_ACTIVITY_MASK;
+    if (i2c_start_transfer(s->bus,
+                           ARRAY_FIELD_EX32(s->regs, DW_IC_TAR, ADDRESS),
+                           recv)) {
+        return false;
+    }
+    s->status = recv ? DW_I2C_STATUS_RECEIVING : DW_I2C_STATUS_SENDING;
+    return true;
+}
+
+/* The bus is free again, the controller still enabled. */
+static void dw_i2c_stop(DesignWareI2CState *s)
+{
+    s->regs[R_DW_IC_RAW_INTR_STAT] |= DW_IC_INTR_STOP_DET_MASK;
+    s->regs[R_DW_IC_STATUS] &= ~(R_DW_IC_STATUS_ACTIVITY_MASK |
+                                 R_DW_IC_STATUS_MST_ACTIVITY_MASK);
+    i2c_end_transfer(s->bus);
+    s->status = DW_I2C_STATUS_SENDING_ADDRESS;
+}
+
+/*
+ * The controller sends a STOP and takes no commands until the driver has read
+ * IC_CLR_TX_ABRT or IC_CLR_INTR.
+ */
 static void dw_ic_tx_abort(DesignWareI2CState *s, uint32_t src)
 {
     s->regs[R_DW_IC_TX_ABRT_SOURCE] |= src;
     s->regs[R_DW_IC_RAW_INTR_STAT] |= DW_IC_INTR_TX_ABRT_MASK;
-    dw_i2c_reset_to_idle(s);
+    dw_i2c_stop(s);
     dw_i2c_update_irq(s);
 }
 
@@ -336,48 +384,25 @@ static void dw_ic_data_cmd_reg_post_write(RegisterInfo *reg, uint64_t value)
         return;
     }
 
-    /* Send the address if it hasn't been sent yet. */
-    if (s->status == DW_I2C_STATUS_SENDING_ADDRESS) {
-        int rv = i2c_start_transfer(s->bus,
-                     ARRAY_FIELD_EX32(s->regs, DW_IC_TAR, ADDRESS), recv);
-        if (rv) {
+    /* Send the address if it hasn't been sent yet, or again for a restart. */
+    if (s->status == DW_I2C_STATUS_SENDING_ADDRESS ||
+        recv != (s->status == DW_I2C_STATUS_RECEIVING) ||
+        value & R_DW_IC_DATA_CMD_RESTART_MASK) {
+        if (s->status != DW_I2C_STATUS_SENDING_ADDRESS) {
+            s->regs[R_DW_IC_RAW_INTR_STAT] |= DW_IC_INTR_RESTART_DET_MASK;
+        }
+        if (!dw_i2c_start(s, recv)) {
             dw_ic_tx_abort(s, R_DW_IC_TX_ABRT_SOURCE_7B_ADDR_NOACK_MASK);
             return;
         }
-        s->status = recv ? DW_I2C_STATUS_RECEIVING : DW_I2C_STATUS_SENDING;
     }
 
-    /* Send data */
     if (!recv) {
-        int rv = i2c_send(s->bus, FIELD_EX32(value, DW_IC_DATA_CMD, DAT));
-        if (rv) {
-            i2c_end_transfer(s->bus);
+        if (i2c_send(s->bus, FIELD_EX32(value, DW_IC_DATA_CMD, DAT))) {
             dw_ic_tx_abort(s, R_DW_IC_TX_ABRT_SOURCE_TXDATA_NOACK_MASK);
             return;
         }
-        dw_i2c_update_irq(s);
-    }
-
-    /* Restart command */
-    if (value & R_DW_IC_DATA_CMD_RESTART_MASK &&
-            s->regs[R_DW_IC_CON] & R_DW_IC_CON_IC_RESTART_EN_MASK) {
-        s->regs[R_DW_IC_RAW_INTR_STAT] |= DW_IC_INTR_RESTART_DET_MASK |
-                                          DW_IC_INTR_START_DET_MASK |
-                                          DW_IC_INTR_ACTIVITY_MASK;
-        s->regs[R_DW_IC_STATUS] |= R_DW_IC_STATUS_ACTIVITY_MASK;
-        dw_i2c_update_irq(s);
-
-        if (i2c_start_transfer(s->bus,
-                    ARRAY_FIELD_EX32(s->regs, DW_IC_TAR, ADDRESS), recv)) {
-            dw_ic_tx_abort(s, R_DW_IC_TX_ABRT_SOURCE_7B_ADDR_NOACK_MASK);
-            return;
-        }
-
-        s->status = recv ? DW_I2C_STATUS_RECEIVING : DW_I2C_STATUS_SENDING;
-    }
-
-    /* Receive data */
-    if (recv) {
+    } else {
         g_assert(s->regs[R_DW_IC_RXFLR] == fifo8_num_used(&s->rx_fifo));
 
         if (!fifo8_is_full(&s->rx_fifo)) {
@@ -385,26 +410,20 @@ static void dw_ic_data_cmd_reg_post_write(RegisterInfo *reg, uint64_t value)
             s->regs[R_DW_IC_RXFLR]++;
         } else {
             s->regs[R_DW_IC_RAW_INTR_STAT] |= DW_IC_INTR_RX_OVER_MASK;
-            dw_i2c_update_irq(s);
         }
 
         if (s->regs[R_DW_IC_RXFLR] > s->regs[R_DW_IC_RX_TL]) {
             s->regs[R_DW_IC_RAW_INTR_STAT] |= DW_IC_INTR_RX_FULL_MASK;
-            dw_i2c_update_irq(s);
         }
         if (value & R_DW_IC_DATA_CMD_STOP_MASK) {
             i2c_nack(s->bus);
         }
     }
 
-    /* Stop command */
     if (value & R_DW_IC_DATA_CMD_STOP_MASK) {
-        s->regs[R_DW_IC_RAW_INTR_STAT] |= DW_IC_INTR_STOP_DET_MASK;
-        s->regs[R_DW_IC_STATUS] &= ~R_DW_IC_STATUS_ACTIVITY_MASK;
-        s->regs[R_DW_IC_RAW_INTR_STAT] &= ~DW_IC_INTR_TX_EMPTY_MASK;
-        i2c_end_transfer(s->bus);
-        dw_i2c_update_irq(s);
+        dw_i2c_stop(s);
     }
+    dw_i2c_update_irq(s);
 }
 
 static void dw_ic_intr_mask_reg_post_write(RegisterInfo *reg, uint64_t value)
@@ -442,11 +461,10 @@ static void dw_ic_enable_reg_post_write(RegisterInfo *reg, uint64_t value)
 
     if (value & R_DW_IC_ENABLE_ENABLE_MASK) {
         s->regs[R_DW_IC_ENABLE_STATUS] |= R_DW_IC_ENABLE_STATUS_IC_EN_MASK;
-        s->regs[R_DW_IC_STATUS] |= R_DW_IC_STATUS_ACTIVITY_MASK;
-        s->regs[R_DW_IC_RAW_INTR_STAT] |= DW_IC_INTR_ACTIVITY_MASK |
-                                          DW_IC_INTR_START_DET_MASK |
-                                          DW_IC_INTR_TX_EMPTY_MASK;
-        s->status = DW_I2C_STATUS_SENDING_ADDRESS;
+        s->regs[R_DW_IC_RAW_INTR_STAT] |= DW_IC_INTR_TX_EMPTY_MASK;
+        if (s->status == DW_I2C_STATUS_IDLE) {
+            s->status = DW_I2C_STATUS_SENDING_ADDRESS;
+        }
         dw_i2c_update_irq(s);
     } else if ((value & R_DW_IC_ENABLE_ENABLE_MASK) == 0) {
         dw_i2c_reset_to_idle(s);
@@ -582,6 +600,7 @@ static const RegisterAccessInfo designware_i2c_regs_info[] = {
     },{ .name  = "DW_IC_STATUS", .addr = A_DW_IC_STATUS,
         .reset =        0x6,
         .ro    = 0xffffffff,
+        .post_read = dw_ic_status_reg_post_read,
     },{ .name  = "DW_IC_TXFLR", .addr = A_DW_IC_TXFLR,
         .ro    = 0xffffffff,
     },{ .name  = "DW_IC_RXFLR", .addr = A_DW_IC_RXFLR,
