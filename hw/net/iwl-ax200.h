@@ -173,6 +173,7 @@
 /* RX */
 #define IWL_RX_DESC_SIZE_V1             48
 #define IWL_RX_MPDU_MFLG2_HDR_LEN_MASK  0x1f
+#define IWL_RX_MPDU_MFLG2_PAD           0x20
 #define IWL_RX_MPDU_STATUS_CRC_OK       BIT(0)
 #define IWL_RX_MPDU_STATUS_OVERRUN_OK   BIT(1)
 #define IWL_RX_MPDU_STATUS_SRC_STA_FOUND BIT(2)

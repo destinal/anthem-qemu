@@ -156,7 +156,7 @@ struct IwlState {
     const AnxAP *bss;
     bool associated;
     AnxAPLink link;
-    uint16_t ap_seq;
+    AnxAPOptions ap_opts;
     QEMUTimer *beacon_timer;
     QEMUTimer *link_timer;
     IwlKey keys[NUM_KEYS];
@@ -463,16 +463,19 @@ static uint32_t legacy_rate(int channel)
  * descriptor ("v1" layout, rates in the version-2 format) */
 static void rx_mpdu(IwlState *s, const uint8_t *frame, size_t len, int channel, int rssi, uint32_t extra_status)
 {
-    g_autofree uint8_t *p = g_malloc0(IWL_RX_DESC_SIZE_V1 + len);
+    g_autofree uint8_t *p = g_malloc0(IWL_RX_DESC_SIZE_V1 + len + 2);
     IwlRxMpduDesc *d = (IwlRxMpduDesc *)p;
     bool g24 = channel <= 14;
-    unsigned hdrlen = 24;
+    unsigned hdrlen = 24, front, pad;
 
     if ((frame[0] & 0x0c) == 0x08) {            /* data: QoS data has 2 more bytes of header */
-        hdrlen = (frame[0] & 0x80) ? 26 : 24;
+        hdrlen = anx_ap_header_len(frame);
     }
-    d->mpdu_len = cpu_to_le16(len);
-    d->mac_flags2 = (hdrlen / 2) & IWL_RX_MPDU_MFLG2_HDR_LEN_MASK;
+    /* the firmware aligns the payload: 2 bytes after the MAC header, and after the CCMP header where it decrypted */
+    front = hdrlen + ((extra_status & IWL_RX_MPDU_STATUS_DECRYPTED) ? IEEE80211_CCMP_HDR_LEN : 0);
+    pad = front & 3;
+    d->mpdu_len = cpu_to_le16(len + pad);
+    d->mac_flags2 = ((hdrlen / 2) & IWL_RX_MPDU_MFLG2_HDR_LEN_MASK) | (pad ? IWL_RX_MPDU_MFLG2_PAD : 0);
     d->mac_phy_band = (g24 ? PHY_BAND_24 : PHY_BAND_5) << 6;
     d->status = cpu_to_le32(IWL_RX_MPDU_STATUS_CRC_OK | IWL_RX_MPDU_STATUS_OVERRUN_OK | extra_status);
     /* not part of a block-ack session */
@@ -483,8 +486,11 @@ static void rx_mpdu(IwlState *s, const uint8_t *frame, size_t len, int channel, 
     d->channel = channel;
     d->gp2_on_air_rise = cpu_to_le32(qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
     d->tsf_on_air_rise = cpu_to_le64(qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
-    memcpy(p + IWL_RX_DESC_SIZE_V1, frame, len);
-    rx_packet(s, 0, LEGACY_GROUP, REPLY_RX_MPDU_CMD, SEQ_RX_FRAME, p, IWL_RX_DESC_SIZE_V1 + len);
+    memcpy(p + IWL_RX_DESC_SIZE_V1, frame, MIN(front, len));
+    if (len > front) {
+        memcpy(p + IWL_RX_DESC_SIZE_V1 + front + pad, frame + front, len - front);
+    }
+    rx_packet(s, 0, LEGACY_GROUP, REPLY_RX_MPDU_CMD, SEQ_RX_FRAME, p, IWL_RX_DESC_SIZE_V1 + len + pad);
 }
 
 /* ---- the air: the access point at the other end ------------------------------------------------------------ */
@@ -529,9 +535,10 @@ static void ap_send(IwlState *s, uint8_t *frame, size_t len, uint32_t extra_stat
     if (ap_is_off(s, s->bss)) {
         return;
     }
-    /* the access point numbers its frames (the simulator leaves that to the sender) */
-    stw_le_p(frame + 22, (s->ap_seq++ & 0xfff) << 4);
     rx_mpdu(s, frame, len, s->bss->channel, s->bss->rssi, extra_status);
+    if (anx_ap_retry(frame)) {
+        rx_mpdu(s, frame, len, s->bss->channel, s->bss->rssi, extra_status);    /* the same frame once more */
+    }
 }
 
 static void ap_beacon(void *opaque)
@@ -594,7 +601,7 @@ static void ap_send_packet(IwlState *s, const uint8_t *eth, size_t len)
         return;
     }
     if (protect) {
-        IwlKey *k = key_find(s, group, ~0u, frame[24 + 3] >> 6);
+        IwlKey *k = key_find(s, group, ~0u, frame[anx_ap_header_len(frame) + 3] >> 6);
         const uint8_t *tk = group ? s->link.gtk : anx_ap_tk(&s->link);
 
         if (!k || memcmp(k->key, tk, 16)) {
@@ -610,6 +617,17 @@ static void ap_send_packet(IwlState *s, const uint8_t *eth, size_t len)
     ap_send(s, frame, n, status);
 }
 
+/* no answer to four repeats of a key agreement message: the access point lets the client go */
+static void ap_gone(void *opaque, uint16_t reason)
+{
+    IwlState *s = opaque;
+    uint8_t out[ANX_AP_MGMT_MAX];
+
+    if (s->bss) {
+        ap_send(s, out, anx_ap_deauth(s->bss, s->link.sta, reason, out), 0);
+    }
+}
+
 /* a moment after the association response, the way an access point starts the key agreement: the client has
  * to have taken the response in first */
 static void ap_link_start(void *opaque)
@@ -622,6 +640,7 @@ static void ap_link_start(void *opaque)
         /* the link is cleared before the address is taken in: pass a copy */
         memcpy(sta, s->link.sta, 6);
         anx_ap_link_start(&s->link, s->bss, sta, ap_send_eapol, s);
+        s->link.gone = ap_gone;
     }
 }
 
@@ -687,10 +706,14 @@ static void ap_rx_mgmt(IwlState *s, const uint8_t *f, size_t len)
         if (!ap || ap != s->bss) {
             break;
         }
-        DBG(s, "ap %s: association", ap->ssid);
-        n = anx_ap_assoc_response(ap, sta, (f[0] & 0xfc) == 0x20, 0, out);
-        s->associated = true;
+        alg = anx_ap_assoc_request(ap, f, len);
+        DBG(s, "ap %s: association, status %u", ap->ssid, alg);
+        n = anx_ap_assoc_response(ap, sta, (f[0] & 0xfc) == 0x20, alg, out);
+        s->associated = alg == 0;
         ap_send(s, out, n, 0);
+        if (alg) {
+            break;
+        }
         timer_mod(s->link_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->eapol_delay);
         break;
     case 0xa0:                                  /* disassociation, deauthentication */
@@ -791,6 +814,9 @@ static void ap_rx_data(IwlState *s, const uint8_t *f, size_t len, const IwlKey *
     DBG(s, "ap: %zu-byte packet from the client, type 0x%04x%s%s", n, lduw_be_p(eth + 12),
         (f[1] & 0x40) ? ", encrypted by the firmware" : "", csum ? ", L4 checksum filled in" : "");
     qemu_send_packet(qemu_get_queue(s->nic), eth, n);
+    if (anx_ap_echoes(eth)) {
+        ap_send_packet(s, eth, n);              /* the access point repeats a client's broadcast to its network */
+    }
 }
 
 /* whether the frame reached someone who acknowledges it (or needs no acknowledgement) */
@@ -835,7 +861,7 @@ static void scan_done(void *opaque)
      * carry the same elements) */
     for (n = 0; n < ANX_AP_COUNT; n++) {
         const AnxAP *ap = anx_ap(n);
-        uint8_t frame[256];
+        uint8_t frame[ANX_AP_MGMT_MAX];
         size_t len;
 
         for (i = 0; i < s->scan_n; i++) {
@@ -1754,6 +1780,7 @@ static void iwl_realize(PCIDevice *pd, Error **errp)
     s->umac_err_table = s->umac_err_table ? s->umac_err_table : v->umac_err_table;
     /* the PCI id says whether the MAC is the chipset's: -global iwl-ax200.device-id=0x02f0 makes the AX200 type a
      * CNVi one too (with hw-rev and rf-id to go with it) */
+    anx_ap_options(&s->ap_opts);
     s->integrated = cnvi_soc_expect(s->device_id, &(uint32_t){ 0 }, &(uint32_t){ 0 }, &(bool){ false }) ||
                     (v->integrated && s->device_id != 0x2723);
     if (s->device_id > 0xffff || s->subsystem_id > 0xffff) {
@@ -1801,6 +1828,7 @@ static void iwl_exit(PCIDevice *pd)
     IwlState *s = IWL_AX200(pd);
 
     fw_reset(s);
+    anx_ap_link_stop(&s->link);
     timer_free(s->boot_timer);
     timer_free(s->scan_timer);
     timer_free(s->session_timer);
@@ -1834,6 +1862,7 @@ static const Property iwl_props[] = {
     DEFINE_PROP_BOOL("lar", IwlState, lar, false),
     DEFINE_PROP_BOOL("ap5", IwlState, ap5, false),
     DEFINE_PROP_BOOL("hidden-ap", IwlState, hidden_ap, false),
+    ANX_AP_PROPS(IwlState, ap_opts),
     DEFINE_PROP_UINT32("umac-err-table", IwlState, umac_err_table, 0),
 };
 
