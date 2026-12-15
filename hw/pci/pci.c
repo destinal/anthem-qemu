@@ -2392,6 +2392,15 @@ static void pci_qdev_realize(DeviceState *qdev, Error **errp)
         return;
     }
 
+    /*
+     * The port's hot plug handler does this too, but only native hot plug
+     * has one: with ACPI's, or with none, the link would stay down, and
+     * macOS does not look behind a port whose link is down.
+     */
+    if (!qdev->hotplugged && pcie_has_upstream_port(pci_dev)) {
+        pcie_cap_link_up(pci_bridge_get_device(pci_get_bus(pci_dev)));
+    }
+
     pci_set_power(pci_dev, true);
 
     pci_dev->msi_trigger = pci_msi_trigger;

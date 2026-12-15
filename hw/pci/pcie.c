@@ -525,6 +525,22 @@ void pcie_cap_slot_pre_plug_cb(HotplugHandler *hotplug_dev, DeviceState *dev,
     pcie_cap_slot_plug_common(PCI_DEVICE(hotplug_dev), dev, errp);
 }
 
+void pcie_cap_link_up(PCIDevice *port)
+{
+    uint8_t *exp_cap;
+
+    if (!port->exp.exp_cap) {
+        return;
+    }
+    exp_cap = port->config + port->exp.exp_cap;
+    if (pci_get_word(exp_cap + PCI_EXP_FLAGS) & PCI_EXP_FLAGS_SLOT) {
+        pci_word_test_and_set_mask(exp_cap + PCI_EXP_SLTSTA, PCI_EXP_SLTSTA_PDS);
+    }
+    if (pci_get_long(exp_cap + PCI_EXP_LNKCAP) & PCI_EXP_LNKCAP_DLLLARC) {
+        pci_word_test_and_set_mask(exp_cap + PCI_EXP_LNKSTA, PCI_EXP_LNKSTA_DLLLA);
+    }
+}
+
 void pcie_cap_slot_plug_cb(HotplugHandler *hotplug_dev, DeviceState *dev,
                            Error **errp)
 {
