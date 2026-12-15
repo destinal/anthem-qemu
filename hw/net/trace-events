@@ -317,6 +317,10 @@ igb_set_vfmailbox(uint32_t vf_num, uint32_t val) "VFMailbox[%d]: 0x%x"
 
 igb_wrn_rx_desc_modes_not_supp(int desc_type) "Not supported descriptor type: %d"
 
+# igc_core.c
+igc_mmd_read(uint16_t devad, uint16_t reg, uint16_t val) "MMD READ: %u.0x%x = 0x%x"
+igc_mmd_write(uint16_t devad, uint16_t reg, uint16_t val) "MMD WRITE: %u.0x%x = 0x%x"
+
 # igbvf.c
 igbvf_wrn_io_addr_unknown(uint64_t addr) "IO unknown register 0x%"PRIx64
 
