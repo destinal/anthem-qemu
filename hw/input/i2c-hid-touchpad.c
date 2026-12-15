@@ -782,6 +782,9 @@ static void touchpad_realize(DeviceState *dev, Error **errp)
     TouchpadState *s = I2C_HID_TOUCHPAD(dev);
     Object *isa = object_resolve_path_type("", TYPE_ISA_BUS, NULL);
 
+    if (!acpi_laptop_only_one(dev, errp)) {
+        return;
+    }
     if (isa && s->isa_irq < ISA_NUM_IRQS) {
         s->irq = isa_bus_get_irq(ISA_BUS(isa), s->isa_irq);
     }
