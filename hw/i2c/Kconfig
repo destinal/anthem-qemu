@@ -29,6 +29,12 @@ config INTEL_LPSS_I2C
     depends on PCI
     select DESIGNWARE_I2C
 
+config ACPI_I2C
+    bool
+    default y if PC
+    depends on ACPI_LAPTOP
+    select DESIGNWARE_I2C
+
 config ACPI_SMBUS
     bool
     select SMBUS
