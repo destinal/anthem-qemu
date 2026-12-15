@@ -235,6 +235,22 @@ e1000e_mac_set_sw(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, ui
 e1000e_vm_state_running(void) "VM state is running"
 e1000e_vm_state_stopped(void) "VM state is stopped"
 
+# rtl8168.c
+rtl8168_read(uint64_t addr, unsigned size, uint64_t val) "addr 0x%"PRIx64" size %u val 0x%"PRIx64
+rtl8168_write(uint64_t addr, unsigned size, uint64_t val) "addr 0x%"PRIx64" size %u val 0x%"PRIx64
+rtl8168_irq(uint16_t isr, uint16_t imr, int level, int msi) "isr 0x%04x imr 0x%04x level %d msi %d"
+rtl8168_link(int up, int speed, int fd) "up %d speed %d fd %d"
+rtl8168_phy_read(int page, int reg, uint16_t val) "page 0x%x reg 0x%x val 0x%04x"
+rtl8168_phy_write(int page, int reg, uint16_t val) "page 0x%x reg 0x%x val 0x%04x"
+rtl8168_dtccr(uint64_t addr, uint32_t cmd) "dump to 0x%"PRIx64" cmd 0x%x"
+rtl8168_tx_desc(uint32_t idx, uint32_t opts1, uint32_t opts2, uint64_t addr) "idx %u opts1 0x%08x opts2 0x%08x addr 0x%"PRIx64
+rtl8168_tx_frame(uint64_t len, uint32_t opts1, uint32_t opts2) "len %"PRIu64" opts1 0x%08x opts2 0x%08x"
+rtl8168_rx_desc(uint32_t idx, uint32_t opts1, uint32_t opts2, uint64_t addr) "idx %u opts1 0x%08x opts2 0x%08x addr 0x%"PRIx64
+rtl8168_rx_no_desc(uint32_t idx) "idx %u not owned by the chip"
+rtl8168_cmd(uint8_t cmd) "cmd 0x%02x"
+rtl8168_soft_reset(void) ""
+rtl8168_reset(void) ""
+
 # e1000e.c
 e1000e_cb_pci_realize(void) "E1000E PCI realize entry"
 e1000e_cb_pci_uninit(void) "E1000E PCI unit entry"
