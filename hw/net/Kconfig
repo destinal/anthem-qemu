@@ -64,6 +64,11 @@ config RTL8139_PCI
     default y if PCI_DEVICES
     depends on PCI
 
+config RTL8125_PCI_EXPRESS
+    bool
+    default y if PCI_DEVICES || PCIE_DEVICES
+    depends on PCI_EXPRESS && MSI_NONBROKEN
+
 config VMXNET3_PCI
     bool
     default y if PCI_DEVICES
