@@ -239,16 +239,6 @@ igb_rx_csum_enabled(IGBCore *core)
     return (core->mac[RXCSUM] & E1000_RXCSUM_PCSD) ? false : true;
 }
 
-static inline bool
-igb_rx_use_legacy_descriptor(IGBCore *core)
-{
-    /*
-     * TODO: If SRRCTL[n],DESCTYPE = 000b, the 82576 uses the legacy Rx
-     * descriptor.
-     */
-    return false;
-}
-
 typedef struct E1000ERingInfo {
     int dbah;
     int dbal;
@@ -264,6 +254,24 @@ igb_rx_queue_desctyp_get(IGBCore *core, const E1000ERingInfo *r)
     return core->mac[E1000_SRRCTL(r->idx) >> 2] & E1000_SRRCTL_DESCTYPE_MASK;
 }
 
+/*
+ * If SRRCTL[n].DESCTYPE = 000b, queue n uses the legacy Rx descriptor (82576
+ * and I210 datasheets, SRRCTL). OpenBSD's em(4) relies on it on the I210.
+ */
+static inline bool
+igb_rx_use_legacy_descriptor(IGBCore *core, const E1000ERingInfo *r)
+{
+    return igb_rx_queue_desctyp_get(core, r) == E1000_SRRCTL_DESCTYPE_LEGACY;
+}
+
+/* For the decisions taken before a queue is chosen (RSS): queue 0's type */
+static inline bool
+igb_rx_queue0_uses_legacy_descriptor(IGBCore *core)
+{
+    return (core->mac[E1000_SRRCTL(0) >> 2] & E1000_SRRCTL_DESCTYPE_MASK) ==
+           E1000_SRRCTL_DESCTYPE_LEGACY;
+}
+
 static bool
 igb_rx_use_ps_descriptor(IGBCore *core, const E1000ERingInfo *r)
 {
@@ -277,7 +285,7 @@ igb_rss_enabled(IGBCore *core)
 {
     return (core->mac[MRQC] & 3) == E1000_MRQC_ENABLE_RSS_MQ &&
            !igb_rx_csum_enabled(core) &&
-           !igb_rx_use_legacy_descriptor(core);
+           !igb_rx_queue0_uses_legacy_descriptor(core);
 }
 
 typedef struct E1000E_RSSInfo_st {
@@ -1277,7 +1285,7 @@ igb_read_rx_descr(IGBCore *core,
 {
     uint32_t desc_type;
 
-    if (igb_rx_use_legacy_descriptor(core)) {
+    if (igb_rx_use_legacy_descriptor(core, r)) {
         igb_read_lgcy_rx_descr(core, &desc->legacy, &pdma_st->ba[1]);
         pdma_st->ba[0] = 0;
         return;
@@ -1428,8 +1436,11 @@ igb_write_lgcy_rx_descr(IGBCore *core, struct e1000_rx_desc *desc,
 {
     uint32_t status_flags;
 
-    assert(!rss_info->enabled);
-
+    /*
+     * The legacy descriptor has no RSS field. RSS is decided on queue 0's
+     * descriptor type, so a guest can still mix RSS with a legacy queue:
+     * the hash is dropped, as there is nowhere to put it.
+     */
     memset(desc, 0, sizeof(*desc));
     desc->length = cpu_to_le16(length);
     igb_build_rx_metadata_common(core, pkt, pkt != NULL,
@@ -1576,7 +1587,7 @@ igb_write_rx_descr(IGBCore *core,
                    IGBPacketRxDMAState *pdma_st,
                    const E1000ERingInfo *r)
 {
-    if (igb_rx_use_legacy_descriptor(core)) {
+    if (igb_rx_use_legacy_descriptor(core, r)) {
         igb_write_lgcy_rx_descr(core, &desc->legacy, pkt, rss_info,
                                 pdma_st->bastate.written[1]);
     } else if (igb_rx_use_ps_descriptor(core, r)) {
@@ -1590,9 +1601,10 @@ igb_write_rx_descr(IGBCore *core,
 
 static inline void
 igb_pci_dma_write_rx_desc(IGBCore *core, PCIDevice *dev, dma_addr_t addr,
-                          union e1000_rx_desc_union *desc, dma_addr_t len)
+                          union e1000_rx_desc_union *desc, dma_addr_t len,
+                          const E1000ERingInfo *r)
 {
-    if (igb_rx_use_legacy_descriptor(core)) {
+    if (igb_rx_use_legacy_descriptor(core, r)) {
         struct e1000_rx_desc *d = &desc->legacy;
         size_t offset = offsetof(struct e1000_rx_desc, status);
         uint8_t status = d->status;
@@ -1944,7 +1956,7 @@ igb_write_packet_to_guest(IGBCore *core, struct NetRxPkt *pkt,
                            etqf, ts,
                            &pdma_st,
                            rxi);
-        igb_pci_dma_write_rx_desc(core, d, base, &desc, rx_desc_len);
+        igb_pci_dma_write_rx_desc(core, d, base, &desc, rx_desc_len, rxi);
         igb_ring_advance(core, rxi, rx_desc_len / E1000_MIN_RX_DESC_LEN);
     } while (pdma_st.desc_offset < pdma_st.total_size);
 
@@ -2212,7 +2224,8 @@ igb_set_rfctl(IGBCore *core, int index, uint32_t val)
 static void
 igb_calc_rxdesclen(IGBCore *core)
 {
-    if (igb_rx_use_legacy_descriptor(core)) {
+    /* legacy and advanced one-buffer descriptors are both 16 bytes */
+    if (igb_rx_queue0_uses_legacy_descriptor(core)) {
         core->rx_desc_len = sizeof(struct e1000_rx_desc);
     } else {
         core->rx_desc_len = sizeof(union e1000_adv_rx_desc);
