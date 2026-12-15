@@ -1,10 +1,14 @@
 /*
- * QEMU Intel I210 / I211 Gigabit Ethernet Controller Emulation
+ * QEMU Intel I210 / I211 / I350 Gigabit Ethernet Controller Emulation
  *
  * Models the I210 (8086:1533, with an SPI flash) by default; the
  * "device-id" property selects another member of the family:
  *   0x1539  I211 (no flash: MAC address and settings in the iNVM OTP)
  *   0x157b  I210 flashless (iNVM, like the I211)
+ *   0x1521  I350 copper, LAN function 0 of the (up to) four-port part:
+ *           82580-style internal PHY (ID 0x015403B0, status in register
+ *           26, no page select), an EEPROM with one checksummed section
+ *           per LAN function, EEMNGCTL at 0x1010, 10 MSI-X vectors
  *
  * The I210/I211 descend from the 82576: the same advanced descriptors,
  * per-queue register blocks, interrupt scheme (EICR/EIMS/IVAR/EITR),
@@ -28,8 +32,9 @@
  *  - EITR: the interval is bits 14:2 in 1.024 us steps, i.e. 256 ns per
  *    unit of the raw register value; the core counts 1024 ns.
  *
- * No SR-IOV (the I210 has none), 5 MSI-X vectors, BAR 0 128 KiB memory,
- * BAR 2 32-byte I/O window, BAR 3 16 KiB MSI-X.
+ * No SR-IOV (the I210 has none; the I350's is not modelled), 5 MSI-X
+ * vectors (10 on the I350), BAR 0 128 KiB memory, BAR 2 32-byte I/O
+ * window, BAR 3 16 KiB MSI-X.
  *
  * Based on QEMU's igb.c:
  * Copyright (c) 2020-2023 Red Hat, Inc.
@@ -80,8 +85,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(I210State, I210)
 #define I210_DEV_ID_COPPER          0x1533
 #define I210_DEV_ID_I211_COPPER     0x1539
 #define I210_DEV_ID_COPPER_FLASHLESS 0x157b
+#define I350_DEV_ID_COPPER          0x1521
 
 #define I210_MSIX_VEC_NUM           5
+#define I350_MSIX_VEC_NUM           10
+#define I210_REVISION_DEFAULT       0xff    /* per part: I210/I211 3, I350 1 */
 
 #define I210_MMIO_IDX               0
 #define I210_IO_IDX                 2
@@ -115,7 +123,22 @@ OBJECT_DECLARE_SIMPLE_TYPE(I210State, I210)
 #define I210_REG_TSICR              0x0b66c
 #define I210_REG_TSIM               0x0b674
 #define I210_REG_RQDPC0             0x0c030
+/* I350 registers (Linux igb touches them on an I350) */
+#define I350_REG_LVMMC              0x03548 /* last VM misbehaviour cause */
+#define I350_REG_TXSWC              0x05acc
+#define I350_REG_THMJT              0x08100 /* thermal: THMJT, THLOWTC, */
+#define I350_REG_THHIGHTC           0x0810c /* THMIDTC, THHIGHTC */
+#define I350_REG_THSTAT             0x08110
+#define I350_REG_SYSTIMR            0x0b6f8
+#define I350_REG_DVMOLR0            0x0c038 /* + 0x40 per queue, 8 queues */
 #define I210_INVM_SIZE              64
+
+/*
+ * EECD.SIZE_EX on the I350: the four LAN function sections reach word
+ * 0x13f, and both drivers bound EERD reads by this size (3: 512 words).
+ */
+#define I350_EECD_SIZE_EX           (3 << E1000_EECD_SIZE_EX_SHIFT)
+#define I350_NVM_SECTIONS           4
 
 #define I210_EECD_FLASH_DETECTED    BIT(19)
 #define I210_EEMNGCTL_CFG_DONE0     BIT(18)
@@ -134,6 +157,17 @@ OBJECT_DECLARE_SIMPLE_TYPE(I210State, I210)
 #define I210_PSSR_DPLX              BIT(13)
 #define I210_PSSR_SPD_DPLX_RESOLVED BIT(11)
 #define I210_PSSR_LINK              BIT(10)
+
+/*
+ * I350 internal PHY (82580 family): no page select; register 22 is a
+ * configuration register, 26 "PHY status 2" (speed in bits 9:8, the only
+ * field the drivers act on), 18 control 2, 31 diagnostics (cable length
+ * in bits 9:2; 0 reads as a valid "short cable").
+ */
+#define I350_PHY_ID                 0x015403b0
+#define I350_PHY_STATUS2            26
+#define I350_PHY_STATUS2_1000       0x0200
+#define I350_PHY_STATUS2_100        0x0100
 
 /* iNVM record layout */
 #define I210_INVM_WORD_AUTOLOAD     0x1
@@ -165,10 +199,22 @@ struct I210State {
     uint32_t invm[I210_INVM_SIZE];
 };
 
+static bool i210_is_i350(I210State *s)
+{
+    return s->device_id == I350_DEV_ID_COPPER;
+}
+
+/* the I210's flash (EECD bit 19); the I350's EEPROM is not that */
 static bool i210_has_flash(I210State *s)
 {
     return s->device_id != I210_DEV_ID_I211_COPPER &&
-           s->device_id != I210_DEV_ID_COPPER_FLASHLESS;
+           s->device_id != I210_DEV_ID_COPPER_FLASHLESS &&
+           !i210_is_i350(s);
+}
+
+static uint32_t i210_phy_id(I210State *s)
+{
+    return i210_is_i350(s) ? I350_PHY_ID : I210_PHY_ID;
 }
 
 /*
@@ -186,6 +232,13 @@ static bool i210_is_zero_stat(hwaddr addr)
 static bool i210_is_storage_reg(hwaddr addr)
 {
     if (addr >= I210_REG_SAQF0 && addr <= I210_REG_FTQF7) {
+        return true;
+    }
+    if (addr >= I350_REG_THMJT && addr <= I350_REG_THHIGHTC) {
+        return true;
+    }
+    if (addr >= I350_REG_DVMOLR0 && addr < I350_REG_DVMOLR0 + 8 * 0x40 &&
+        (addr & 0x3f) == (I350_REG_DVMOLR0 & 0x3f)) {
         return true;
     }
     switch (addr) {
@@ -207,9 +260,21 @@ static bool i210_is_storage_reg(hwaddr addr)
     case I210_REG_EEARBC:
     case I210_REG_FLA:
     case I210_REG_FLSWCTL:
+    case I350_REG_TXSWC:
         return true;
     }
     return false;
+}
+
+/*
+ * Status the model never sets: no VM misbehaviour (LVMMC), no thermal
+ * event (THSTAT), no SYSTIM residue (SYSTIMR, read by Linux before
+ * SYSTIML on the I350).
+ */
+static bool i350_is_zero_status(hwaddr addr)
+{
+    return addr == I350_REG_LVMMC || addr == I350_REG_THSTAT ||
+           addr == I350_REG_SYSTIMR;
 }
 
 /* PHY */
@@ -218,8 +283,10 @@ static void i210_phy_reset(I210State *s)
 {
     memset(s->phy_regs, 0, sizeof(s->phy_regs));
     s->phy_page = 0;
-    /* auto MDI/MDI-X, as after a hardware reset */
-    s->phy_regs[0][I210_PHY_PSCR] = 0x0060;
+    /* auto MDI/MDI-X, as after a hardware reset (I210 register map) */
+    if (!i210_is_i350(s)) {
+        s->phy_regs[0][I210_PHY_PSCR] = 0x0060;
+    }
 }
 
 static uint16_t i210_phy_pssr(I210State *s)
@@ -239,6 +306,42 @@ static uint16_t i210_phy_pssr(I210State *s)
         v |= I210_PSSR_DPLX;
     }
     return v | I210_PSSR_SPD_DPLX_RESOLVED | I210_PSSR_LINK;
+}
+
+static uint16_t i350_phy_status2(I210State *s)
+{
+    uint32_t status = s->core.mac[STATUS];
+
+    if (!(status & E1000_STATUS_LU)) {
+        return 0;
+    }
+    if (status & E1000_STATUS_SPEED_1000) {
+        return I350_PHY_STATUS2_1000;
+    }
+    return status & E1000_STATUS_SPEED_100 ? I350_PHY_STATUS2_100 : 0;
+}
+
+/* Registers computed from the link rather than stored */
+static bool i210_phy_is_computed(I210State *s, unsigned reg)
+{
+    if (reg == MII_PHYID1 || reg == MII_PHYID2) {
+        return true;
+    }
+    return i210_is_i350(s) ? reg == I350_PHY_STATUS2 : reg == I210_PHY_PSSR;
+}
+
+static uint16_t i210_phy_computed(I210State *s, unsigned reg)
+{
+    switch (reg) {
+    case MII_PHYID1:
+        return i210_phy_id(s) >> 16;
+    case MII_PHYID2:
+        return i210_phy_id(s) & 0xffff;
+    case I210_PHY_PSSR:
+        return i210_phy_pssr(s);
+    default:
+        return i350_phy_status2(s);
+    }
 }
 
 /* Page 0 registers 0..15 the 82576 core models (its igb_phy_regcap) */
@@ -268,7 +371,9 @@ static void i210_set_mdic(I210State *s, uint64_t val)
     uint32_t phy = (val & E1000_MDIC_PHY_MASK) >> E1000_MDIC_PHY_SHIFT;
     bool rd = val & E1000_MDIC_OP_READ;
     bool wr = val & E1000_MDIC_OP_WRITE;
-    uint16_t page = s->phy_page;
+    /* the I350's PHY has no pages: its register 22 is plain storage */
+    bool paged = !i210_is_i350(s);
+    uint16_t page = paged ? s->phy_page : 0;
     uint32_t out = val;
 
     if (phy != I210_PHY_ADDR || rd == wr) {
@@ -277,7 +382,8 @@ static void i210_set_mdic(I210State *s, uint64_t val)
         return;
     }
 
-    if (reg != I210_PHY_PAGE_SELECT && page == 0 && i210_phy_is_core_reg(reg)) {
+    if ((!paged || reg != I210_PHY_PAGE_SELECT) && page == 0 &&
+        i210_phy_is_core_reg(reg)) {
         igb_core_write(core, E1000_MDIC, val, 4);
         trace_i210_phy(rd ? "read" : "write", page, reg,
                        rd ? core->mac[MDIC] & E1000_MDIC_DATA_MASK : data);
@@ -287,24 +393,19 @@ static void i210_set_mdic(I210State *s, uint64_t val)
     if (rd) {
         uint16_t v;
 
-        if (reg == I210_PHY_PAGE_SELECT) {
+        if (paged && reg == I210_PHY_PAGE_SELECT) {
             v = s->phy_page;
-        } else if (page == 0 && reg == MII_PHYID1) {
-            v = I210_PHY_ID >> 16;
-        } else if (page == 0 && reg == MII_PHYID2) {
-            v = I210_PHY_ID & 0xffff;
-        } else if (page == 0 && reg == I210_PHY_PSSR) {
-            v = i210_phy_pssr(s);
+        } else if (page == 0 && i210_phy_is_computed(s, reg)) {
+            v = i210_phy_computed(s, reg);
         } else {
             v = s->phy_regs[page][reg];
         }
         out = (val & ~E1000_MDIC_DATA_MASK) | v;
         trace_i210_phy("read", page, reg, v);
     } else {
-        if (reg == I210_PHY_PAGE_SELECT) {
+        if (paged && reg == I210_PHY_PAGE_SELECT) {
             s->phy_page = data & (I210_PHY_PAGES - 1);
-        } else if (!(page == 0 && (reg == MII_PHYID1 || reg == MII_PHYID2 ||
-                                   reg == I210_PHY_PSSR))) {
+        } else if (!(page == 0 && i210_phy_is_computed(s, reg))) {
             s->phy_regs[page][reg] = data;
         }
         trace_i210_phy("write", page, reg, data);
@@ -366,8 +467,15 @@ static uint64_t i210_reg_read(I210State *s, hwaddr addr)
 
     if (addr == E1000_EECD) {
         uint32_t v = igb_core_read(core, addr, 4) | E1000_EECD_AUTO_RD;
+        if (i210_is_i350(s)) {
+            v = (v & ~E1000_EECD_SIZE_EX_MASK) | I350_EECD_SIZE_EX;
+        }
         return i210_has_flash(s) ? v | I210_EECD_FLASH_DETECTED
                                  : v & ~I210_EECD_FLASH_DETECTED;
+    }
+    if (addr == E1000_EEMNGCTL && i210_is_i350(s)) {
+        /* the I350 keeps EEMNGCTL where the 82576 has it (I210: 0x12030) */
+        return igb_core_read(core, addr, 4) | I210_EEMNGCTL_CFG_DONE0;
     }
     if (addr >= E1000_IVAR0 && addr < E1000_IVAR0 + 8 * 4) {
         return i210_ivar_read(s, (addr - E1000_IVAR0) >> 2);
@@ -383,7 +491,8 @@ static uint64_t i210_reg_read(I210State *s, hwaddr addr)
     if (i210_is_storage_reg(addr)) {
         return core->mac[addr >> 2];
     }
-    if (i210_is_zero_stat(addr) || addr == I210_REG_TSICR) {
+    if (i210_is_zero_stat(addr) || addr == I210_REG_TSICR ||
+        i350_is_zero_status(addr)) {
         return 0;
     }
     return igb_core_read(core, addr, 4);
@@ -411,6 +520,7 @@ static void i210_reg_write(I210State *s, hwaddr addr, uint64_t val)
         return;
     }
     if (i210_is_zero_stat(addr) || addr == I210_REG_TSICR ||
+        i350_is_zero_status(addr) ||
         (addr >= I210_REG_RQDPC0 && addr < I210_REG_RQDPC0 + 16 * 0x40 &&
          (addr & 0x3f) == (I210_REG_RQDPC0 & 0x3f))) {
         /* write-to-clear statistics and causes: nothing to clear */
@@ -568,19 +678,50 @@ static const uint16_t i210_eeprom_template[] = {
     0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0x0000,
 };
 
+static void i210_nvm_checksum(uint16_t *section)
+{
+    uint16_t sum = 0;
+    int i;
+
+    for (i = 0; i < 0x3f; i++) {
+        sum += section[i];
+    }
+    section[0x3f] = 0xbaba - sum;
+}
+
+/*
+ * The I350's EEPROM has a 64-word section per LAN function, at 0x00,
+ * 0x80, 0xC0 and 0x100 (Linux NVM_82580_LAN_FUNC_OFFSET, the same in
+ * OpenBSD), each with its own MAC address and checksum; Linux checks all
+ * four. The model is function 0; the others get copies of its section
+ * with the next MAC addresses, as on a four-port card.
+ */
+static void i350_prepare_nvm_sections(I210State *s)
+{
+    uint16_t *ee = s->core.eeprom;
+    int f;
+
+    for (f = 1; f < I350_NVM_SECTIONS; f++) {
+        uint16_t *sec = ee + 0x40 + 0x40 * f;
+
+        memcpy(sec, ee, 0x40 * sizeof(*ee));
+        sec[2] = (sec[2] & 0x00ff) | (((sec[2] >> 8) + f) & 0xff) << 8;
+        i210_nvm_checksum(sec);
+    }
+}
+
 static void i210_prepare_nvm(I210State *s, const uint8_t *macaddr)
 {
     uint16_t *ee = s->core.eeprom;
-    uint16_t sum = 0;
     int i;
 
     /* the core put the class's device ID in words 0x0B and 0x0D */
     ee[0x0b] = 0x0000;
     ee[0x0d] = s->device_id;
-    for (i = 0; i < 0x3f; i++) {
-        sum += ee[i];
+    i210_nvm_checksum(ee);
+    if (i210_is_i350(s)) {
+        i350_prepare_nvm_sections(s);
     }
-    ee[0x3f] = 0xbaba - sum;
 
     /* iNVM: one word-autoload record per MAC address word, then empty */
     memset(s->invm, 0, sizeof(s->invm));
@@ -590,18 +731,23 @@ static void i210_prepare_nvm(I210State *s, const uint8_t *macaddr)
     }
 }
 
+static unsigned i210_msix_vectors(I210State *s)
+{
+    return i210_is_i350(s) ? I350_MSIX_VEC_NUM : I210_MSIX_VEC_NUM;
+}
+
 static void i210_init_msix(I210State *s)
 {
     int i, res;
 
-    res = msix_init(PCI_DEVICE(s), I210_MSIX_VEC_NUM,
+    res = msix_init(PCI_DEVICE(s), i210_msix_vectors(s),
                     &s->msix, I210_MSIX_IDX, 0,
                     &s->msix, I210_MSIX_IDX, 0x2000,
                     0x70, NULL);
     if (res < 0) {
         trace_e1000e_msix_init_fail(res);
     } else {
-        for (i = 0; i < I210_MSIX_VEC_NUM; i++) {
+        for (i = 0; i < i210_msix_vectors(s); i++) {
             msix_vector_use(PCI_DEVICE(s), i);
         }
     }
@@ -677,11 +823,16 @@ static void i210_pci_realize(PCIDevice *pci_dev, Error **errp)
     case I210_DEV_ID_COPPER:
     case I210_DEV_ID_I211_COPPER:
     case I210_DEV_ID_COPPER_FLASHLESS:
+    case I350_DEV_ID_COPPER:
         break;
     default:
-        error_setg(errp, "i210: device-id 0x%04x is not an I210/I211 copper "
-                   "part (0x1533, 0x1539, 0x157b)", s->device_id);
+        error_setg(errp, "i210: device-id 0x%04x is not an I210/I211/I350 "
+                   "copper part (0x1533, 0x1539, 0x157b, 0x1521)",
+                   s->device_id);
         return;
+    }
+    if (s->revision == I210_REVISION_DEFAULT) {
+        s->revision = i210_is_i350(s) ? 1 : 3;
     }
 
     pci_dev->config_write = i210_write_config;
@@ -870,7 +1021,7 @@ static const Property i210_properties[] = {
     DEFINE_NIC_PROPERTIES(I210State, conf),
     DEFINE_PROP_BOOL("x-pcie-flr-init", I210State, has_flr, true),
     DEFINE_PROP_UINT16("device-id", I210State, device_id, I210_DEV_ID_COPPER),
-    DEFINE_PROP_UINT8("revision", I210State, revision, 3),
+    DEFINE_PROP_UINT8("revision", I210State, revision, I210_REVISION_DEFAULT),
 };
 
 static void i210_class_init(ObjectClass *class, const void *data)
@@ -888,7 +1039,7 @@ static void i210_class_init(ObjectClass *class, const void *data)
 
     rc->phases.hold = i210_qdev_reset_hold;
 
-    dc->desc = "Intel I210/I211 Gigabit Ethernet Controller";
+    dc->desc = "Intel I210/I211/I350 Gigabit Ethernet Controller";
     dc->vmsd = &i210_vmstate;
 
     device_class_set_props(dc, i210_properties);
