@@ -1,28 +1,33 @@
 /*
- * QEMU Intel X550 / X540 10 Gigabit Ethernet controller (ixgbe family)
+ * QEMU Intel X550 / X540 / 82599 10 Gigabit Ethernet controller (ixgbe family)
  *
  * Models the X550-T (8086:1563, internal 10GBASE-T PHY) by default; the
- * "device-id" property selects another member of the family, e.g. the
- * X540-T2 (8086:1528).  Written from Intel's public 82599/X540/X550
- * datasheets and from what Linux ixgbe and OpenBSD ix(4) do with the
- * hardware.  The advanced descriptor handling follows QEMU's igb model
- * (hw/net/igb_core.c: Copyright (c) 2020-2023 Red Hat, Inc., Copyright (c)
- * 2015 Ravello Systems LTD, developed by Daynix Computing LTD), which the
- * 82599 family shares with the 82576; the register map, interrupt block,
- * NVM, firmware host interface and PHY are this file's own.
+ * "device-id" property selects another member of the family: the X540-T2
+ * (8086:1528), or the 82599 of the X520 cards: 8086:10fb (SFP+, X520-DA/SR),
+ * 1557 and 154d (other SFP+ parts), 151c (10GBASE-T through an external
+ * TN1010 PHY) and 10fc (XAUI to an external copper PHY).  The "x520" type is
+ * this device with device-id 0x10fb.  Written from Intel's public
+ * 82599/X540/X550 datasheets, SFF-8472, and from what Linux ixgbe and OpenBSD
+ * ix(4) do with the hardware.  The advanced descriptor handling follows QEMU's
+ * igb model (hw/net/igb_core.c: Copyright (c) 2020-2023 Red Hat, Inc.,
+ * Copyright (c) 2015 Ravello Systems LTD, developed by Daynix Computing LTD),
+ * which the 82599 family shares with the 82576; the register map, interrupt
+ * block, NVM, firmware host interface, PHYs and SFP+ cage are this file's own.
  *
  * Modelled: BAR0 registers, MSI-X (64 vectors, BAR4), MSI, INTx; reset;
  * the SWSM/SW_FW_SYNC semaphores; the NVM shadow RAM read through the
- * firmware host interface (X550) or EERD (X540) with a valid checksum; a
- * clause-45 MDIO PHY that autonegotiates 10G/5G/2.5G/1G/100M; up to 64
- * RX and TX queues with advanced (and legacy) descriptors; RSS; unicast,
+ * firmware host interface (X550) or EERD (X540, 82599) with a valid checksum;
+ * a clause-45 MDIO PHY that autonegotiates 10G/5G/2.5G/1G/100M; on the 82599
+ * SFP+ parts, a module cage (an SFF-8472 EEPROM on the bit-banged I2C bus of
+ * I2CCTL, presence on SDP2, TX_DISABLE on SDP3) whose link follows AUTOC; up
+ * to 64 RX and TX queues with advanced (and legacy) descriptors; RSS; unicast,
  * multicast and VLAN filters; VLAN strip/insert; RX checksum status; TX
  * checksum offload and TSO (in software through net_tx_pkt); per-vector
  * interrupt moderation (EITR); the statistics registers the drivers read.
  *
  * Not modelled: SR-IOV/VMDq pools, DCB, flow director, RSC (packets are
  * never coalesced), header split, IPsec, FCoE, PTP, flow control frames,
- * the I2C/SFP side, NVM writes, Wake-on-LAN.
+ * backplane (KX/KX4/KR) links, SFP+ hot plug, NVM writes, Wake-on-LAN.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -40,6 +45,9 @@
 #include "hw/pci/pcie.h"
 #include "hw/pci/msi.h"
 #include "hw/pci/msix.h"
+#include "hw/i2c/i2c.h"
+#include "hw/i2c/bitbang_i2c.h"
+#include "hw/i2c/smbus_eeprom.h"
 #include "hw/core/qdev-properties.h"
 #include "system/system.h"
 #include "migration/vmstate.h"
@@ -51,12 +59,18 @@
 #include "trace.h"
 
 #define TYPE_X550 "x550"
+#define TYPE_X520 "x520"
 OBJECT_DECLARE_SIMPLE_TYPE(X550State, X550)
 
 #define X550_DEV_ID_X550T      0x1563
 #define X550_DEV_ID_X540T      0x1528
 #define X550_DEV_ID_X540T1     0x1560
 #define X550_DEV_ID_X550T1     0x15d1
+#define X550_DEV_ID_82599_SFP  0x10fb   /* X520-DA2, X520-SR2 */
+#define X550_DEV_ID_82599EN_SFP 0x1557  /* X520-DA1, single port */
+#define X550_DEV_ID_82599_SF2  0x154d
+#define X550_DEV_ID_82599_T3   0x151c   /* X520-T2: TN1010 PHY */
+#define X550_DEV_ID_82599_XAUI 0x10fc
 
 #define X550_MMIO_SIZE         (128 * KiB)
 #define X550_MSIX_SIZE         (16 * KiB)
@@ -73,6 +87,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(X550State, X550)
 #define STATUS      0x00008
 #define CTRL_EXT    0x00018
 #define ESDP        0x00020
+#define I2CCTL      0x00028     /* 82599: bit-banged I2C to the SFP+ cage */
 #define LEDCTL      0x00200
 #define EICR        0x00800
 #define EICS        0x00808
@@ -97,7 +112,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(X550State, X550)
 #define MSCA        0x0425C
 #define MSRWD       0x04260
 #define MAXFRS      0x04268
+#define AUTOC       0x042A0     /* 82599 */
 #define LINKS       0x042A4
+#define AUTOC2      0x042A8     /* 82599 */
+#define ANLP1       0x042B0     /* 82599 */
 #define DMATXCTL    0x04A80
 #define RXCSUM      0x05000
 #define FCTRL       0x05080
@@ -122,6 +140,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(X550State, X550)
 #define FWSM        0x10148
 #define SWFW_SYNC   0x10160
 #define EITR_HI     0x12300     /* EITR(24..127) */
+#define CORECTL     0x14F00     /* 82599: analog core, from the NVM SFP lists */
 #define FLEX_MNG    0x15800
 #define FLEX_MNG_END 0x15EFC
 #define HICR        0x15F00
@@ -189,9 +208,20 @@ OBJECT_DECLARE_SIMPLE_TYPE(X550State, X550)
 #define SRRCTL_DESCTYPE(x)  (((x) >> 25) & 7)
 #define SRRCTL_DESCTYPE_LEGACY 0
 
+#define EEC_SK              BIT(0)
+#define EEC_CS              BIT(1)      /* high: SPI EEPROM deselected */
+#define EEC_DI              BIT(2)
+#define EEC_DO              BIT(3)
+#define EEC_REQ             BIT(6)
+#define EEC_GNT             BIT(7)
 #define EEC_PRES            BIT(8)
 #define EEC_ARD             BIT(9)
+#define EEC_ADDR_SIZE       BIT(10)     /* 16-bit SPI addresses */
 #define EEC_SIZE_SHIFT      11
+#define EEC_RO              (EEC_PRES | EEC_ARD | EEC_ADDR_SIZE | (0xf << EEC_SIZE_SHIFT))
+
+#define SPI_READ            0x03
+#define SPI_RDSR            0x05
 #define EERD_START          BIT(0)
 #define EERD_DONE           BIT(1)
 #define SWSM_SMBI           BIT(0)
@@ -204,6 +234,27 @@ OBJECT_DECLARE_SIMPLE_TYPE(X550State, X550)
 #define MSCA_PHYADDR(x)     (((x) >> 21) & 0x1f)
 #define MSCA_OP(x)          (((x) >> 26) & 3)
 #define MSCA_MDI_CMD        BIT(30)
+
+#define ESDP_SDP1           BIT(1)
+#define ESDP_SDP2           BIT(2)      /* 82599 SFP+: module present */
+#define ESDP_SDP3           BIT(3)      /* 82599 SFP+: TX_DISABLE (laser off) */
+#define ESDP_SDP3_DIR       BIT(11)
+#define ESDP_DIR_SHIFT      8
+
+#define I2C_CLK_IN          BIT(0)
+#define I2C_CLK_OUT         BIT(1)
+#define I2C_DATA_IN         BIT(2)
+#define I2C_DATA_OUT        BIT(3)
+
+#define AUTOC_AN_RESTART    BIT(12)
+#define AUTOC_LMS(x)        (((x) >> 13) & 7)
+#define AUTOC_LMS_1G_NO_AN  0
+#define AUTOC_LMS_10G_NO_AN 1
+#define AUTOC_LMS_1G_AN     2
+#define AUTOC_LMS_10G_SERIAL 3
+#define AUTOC_PAUSE         (3u << 28)
+#define AUTOC2_10G_SFI      (2u << 16)
+#define ANLP1_AN_STATE      (1u << 16)  /* AN arbitration left state 0 */
 
 #define LINKS_UP            BIT(30)
 #define LINKS_SPEED_10G     0x30000000u
@@ -278,10 +329,58 @@ OBJECT_DECLARE_SIMPLE_TYPE(X550State, X550)
 #define AN_VP1_5G           BIT(11)
 #define AN_VP1_2_5G         BIT(10)
 #define VS1_LOW_POWER       BIT(11)
+#define AN_XNP_TX           0x17        /* TN1010: 1G advertisement */
+#define AN_XNP_1G           BIT(14)
+#define TN_VS1_LINK         BIT(3)
+#define TN_VS1_1G           BIT(4)
 #define PHYXS_RESET         BIT(15)
 
 #define X550_AUTONEG_NS     (300 * SCALE_MS)
+#define X550_SFI_LINK_NS    (30 * SCALE_MS)   /* SFI has no autonegotiation */
 #define X550_PHY_REGS       32
+
+/* NVM layout of the 82599 parts (word addresses) */
+#define NVM_FW_PTR          0x0f
+#define NVM_PHY_INIT_PTR    0x2b
+#define NVM_82599_FW_BLOCK  0x200
+#define NVM_82599_PTP_BLOCK 0x210
+#define NVM_82599_SFP_LIST  0x220
+#define NVM_82599_SFP_SEQ   0x240
+
+/* ixgbe_sfp_type values the NVM SFP init list is keyed on */
+#define SFP_ID_DA_CORE0     3
+#define SFP_ID_DA_CORE1     4
+#define SFP_ID_SRLR_CORE0   5
+#define SFP_ID_SRLR_CORE1   6
+
+#define SFF_SIZE            256
+
+typedef enum X550Mac {
+    X550_MAC_X550,
+    X550_MAC_X540,
+    X550_MAC_82599,
+} X550Mac;
+
+typedef enum X550PhyKind {
+    X550_PHY_NONE,      /* 82599 SFP+: no MDIO PHY, the module is on I2C */
+    X550_PHY_AQ,        /* X540/X550 internal 10GBASE-T PHY */
+    X550_PHY_TN,        /* 82599 T3 LOM: external TN1010 */
+    X550_PHY_EXT,       /* 82599 XAUI LOM: external PHY the drivers do not know */
+} X550PhyKind;
+
+typedef enum X550Sfp {
+    X550_SFP_NONE,
+    X550_SFP_SR,        /* dual-rate 10GBASE-SR / 1000BASE-SX optic */
+    X550_SFP_DA,        /* passive direct-attach copper cable, 10G only */
+} X550Sfp;
+
+typedef enum X550SpiState {
+    X550_SPI_OPCODE,
+    X550_SPI_ADDR,
+    X550_SPI_DATA,
+    X550_SPI_STATUS,
+    X550_SPI_IGNORE,
+} X550SpiState;
 
 typedef struct X550PhyReg {
     uint8_t dev;
@@ -323,6 +422,13 @@ struct X550State {
     uint32_t mac[X550_MMIO_SIZE / 4];
     uint16_t nvm[X550_NVM_WORDS];
 
+    /* 82599: the NVM's SPI side, bit-banged through EEC */
+    X550SpiState spi_state;
+    uint32_t spi_shift;
+    int spi_bits;
+    uint32_t spi_addr;          /* byte address */
+    bool spi_do;
+
     /* Interrupts: per-vector causes and masks, then the "other" causes */
     uint64_t vcause;
     uint64_t vmask;
@@ -346,15 +452,34 @@ struct X550State {
     X550Tx tx[X550_NUM_QUEUES];
     struct NetRxPkt *rx_pkt;
 
+    /* Chip variant, from device_id */
+    X550Mac mac_type;
+    X550PhyKind phy_kind;
+    X550Sfp sfp;
+
+    /* 82599 SFP+ cage: bit-banged I2C to the module's SFF-8472 EEPROMs */
+    I2CBus *i2c;
+    bitbang_i2c_interface bbi2c;
+    bool i2c_sda;               /* SDA as the bus drives it */
+    uint8_t sff_a0[SFF_SIZE];   /* serial ID, I2C 0xA0 */
+    uint8_t sff_a2[SFF_SIZE];   /* diagnostics, I2C 0xA2 */
+
     /* properties */
     uint16_t device_id;
     uint8_t revision;
     uint32_t max_speed;
+    char *sfp_str;
 };
 
-static bool x550_is_x540(X550State *s)
+static bool x550_is_82599(X550State *s)
 {
-    return s->device_id == X550_DEV_ID_X540T || s->device_id == X550_DEV_ID_X540T1;
+    return s->mac_type == X550_MAC_82599;
+}
+
+/* 82599 SFP+ parts: link through the module cage, not a PHY */
+static bool x550_is_sfp(X550State *s)
+{
+    return x550_is_82599(s) && s->phy_kind == X550_PHY_NONE;
 }
 
 #define R(s, off) ((s)->mac[(off) >> 2])
@@ -547,13 +672,43 @@ static void x550_nvm_init(X550State *s)
      * checksum (0x00-0x3e) and the X550 one (0x00-0x41) agree.
      */
     s->nvm[0x00] = 0x0000;          /* control word 1 */
-    s->nvm[0x15] = 0x1563;          /* legacy PBA number, words 0x15-0x16 */
+    s->nvm[0x15] = x550_is_82599(s) ? s->device_id : 0x1563;  /* legacy PBA, 0x15-0x16 */
     s->nvm[0x16] = 0x0100;
     s->nvm[0x2c] = 0x0000;          /* device capabilities */
     s->nvm[0x2d] = 0x8000;          /* eTrack ID */
     s->nvm[0x2e] = 0x0001;
     s->nvm[0x40] = 0x0000;
     s->nvm[0x41] = 0x0000;
+    if (x550_is_82599(s)) {
+        /*
+         * Firmware module (outside the checksum): no LESM, and a pass-through
+         * patch version above 5, which ixgbe_verify_fw_version_82599 wants
+         * on SFP+ parts ("pre-production adapter" otherwise).
+         */
+        s->nvm[NVM_FW_PTR] = NVM_82599_FW_BLOCK;
+        s->nvm[NVM_82599_FW_BLOCK] = 0x0010;
+        s->nvm[NVM_82599_FW_BLOCK + 2] = 0xffff;                  /* LESM parameters */
+        s->nvm[NVM_82599_FW_BLOCK + 4] = NVM_82599_PTP_BLOCK;
+        s->nvm[NVM_82599_PTP_BLOCK + 7] = 0x0006;                 /* patch version */
+        /*
+         * SFP+ PHY init list (ixgbe_get_sfp_init_sequence_offsets): pairs of
+         * module type and the offset of a CORECTL write sequence, ended by
+         * 0xffff.  The model's analog core needs no tuning: empty sequences.
+         */
+        s->nvm[NVM_PHY_INIT_PTR] = NVM_82599_SFP_LIST;
+        s->nvm[NVM_82599_SFP_LIST] = 0x0000;
+        s->nvm[NVM_82599_SFP_LIST + 1] = SFP_ID_DA_CORE0;
+        s->nvm[NVM_82599_SFP_LIST + 2] = NVM_82599_SFP_SEQ;
+        s->nvm[NVM_82599_SFP_LIST + 3] = SFP_ID_DA_CORE1;
+        s->nvm[NVM_82599_SFP_LIST + 4] = NVM_82599_SFP_SEQ;
+        s->nvm[NVM_82599_SFP_LIST + 5] = SFP_ID_SRLR_CORE0;
+        s->nvm[NVM_82599_SFP_LIST + 6] = NVM_82599_SFP_SEQ;
+        s->nvm[NVM_82599_SFP_LIST + 7] = SFP_ID_SRLR_CORE1;
+        s->nvm[NVM_82599_SFP_LIST + 8] = NVM_82599_SFP_SEQ;
+        s->nvm[NVM_82599_SFP_LIST + 9] = 0xffff;
+        s->nvm[NVM_82599_SFP_SEQ] = 0x0000;
+        s->nvm[NVM_82599_SFP_SEQ + 1] = 0xffff;
+    }
     for (i = 0; i <= 0x41; i++) {
         if (i != NVM_CHECKSUM_WORD) {
             sum += s->nvm[i];
@@ -565,6 +720,80 @@ static void x550_nvm_init(X550State *s)
 static uint16_t x550_nvm_read(X550State *s, uint32_t word)
 {
     return word < X550_NVM_WORDS ? s->nvm[word] : 0xffff;
+}
+
+/*
+ * 82599: the NVM is also a SPI EEPROM that software can clock through EEC
+ * (SK/CS/DI/DO) after EEC.REQ is granted.  OpenBSD's shared code reads word 0
+ * that way before it has looked at EEC.PRES (its eeprom type is still
+ * unknown), then uses EERD.  READ (0x03, 16-bit byte address, data streams
+ * out) and RDSR (0x05, never busy) are answered; writes are ignored.
+ */
+static void x550_spi_clock(X550State *s, bool din)
+{
+    uint8_t byte;
+
+    switch (s->spi_state) {
+    case X550_SPI_OPCODE:
+        s->spi_shift = (s->spi_shift << 1) | din;
+        if (++s->spi_bits == 8) {
+            s->spi_bits = 0;
+            if ((s->spi_shift & 0xff) == SPI_READ) {
+                s->spi_state = X550_SPI_ADDR;
+            } else if ((s->spi_shift & 0xff) == SPI_RDSR) {
+                s->spi_state = X550_SPI_STATUS;
+            } else {
+                s->spi_state = X550_SPI_IGNORE;
+            }
+            s->spi_shift = 0;
+        }
+        break;
+    case X550_SPI_ADDR:
+        s->spi_shift = (s->spi_shift << 1) | din;
+        if (++s->spi_bits == 16) {
+            s->spi_addr = s->spi_shift & 0xffff;
+            s->spi_bits = 0;
+            s->spi_state = X550_SPI_DATA;
+        }
+        break;
+    case X550_SPI_DATA:
+        /* bytes in address order, so word w is its low byte, then its high byte */
+        byte = x550_nvm_read(s, s->spi_addr >> 1) >> ((s->spi_addr & 1) ? 8 : 0);
+        s->spi_do = (byte >> (7 - s->spi_bits)) & 1;
+        if (++s->spi_bits == 8) {
+            s->spi_bits = 0;
+            s->spi_addr++;
+        }
+        break;
+    case X550_SPI_STATUS:
+        s->spi_do = 0;          /* status register: ready, not write enabled */
+        break;
+    case X550_SPI_IGNORE:
+        break;
+    }
+}
+
+static void x550_eec_write(X550State *s, uint32_t val)
+{
+    uint32_t old = R(s, EEC);
+
+    R(s, EEC) = (old & EEC_RO) | (val & ~(EEC_RO | EEC_GNT | EEC_DO));
+    if (!x550_is_82599(s)) {
+        return;
+    }
+    if (val & EEC_REQ) {
+        R(s, EEC) |= EEC_GNT;   /* no firmware competes for the EEPROM */
+    }
+    if ((val & EEC_CS) || !(val & EEC_REQ)) {
+        s->spi_state = X550_SPI_OPCODE;
+        s->spi_bits = 0;
+        s->spi_shift = 0;
+        s->spi_do = 0;
+        return;
+    }
+    if (!(old & EEC_SK) && (val & EEC_SK)) {
+        x550_spi_clock(s, val & EEC_DI);
+    }
 }
 
 static void x550_host_command(X550State *s)
@@ -641,13 +870,20 @@ static uint32_t x550_negotiate(X550State *s)
     if (max >= 10000 && (g10 & AN_10GCTL_10G)) {
         return 10000;
     }
-    if (!x550_is_x540(s)) {
+    if (s->mac_type == X550_MAC_X550) {
         if (max >= 5000 && (vp1 & AN_VP1_5G)) {
             return 5000;
         }
         if (max >= 2500 && (vp1 & AN_VP1_2_5G)) {
             return 2500;
         }
+    }
+    if (s->phy_kind == X550_PHY_TN) {
+        /* TN1010: 1000BASE-T in the extended next page register, no 100M */
+        if (max >= 1000 && (x550_phy_get(s, MDIO_DEV_AN, AN_XNP_TX) & AN_XNP_1G)) {
+            return 1000;
+        }
+        return 0;
     }
     if (max >= 1000 && (vp1 & AN_VP1_1G)) {
         return 1000;
@@ -670,12 +906,47 @@ static void x550_set_link(X550State *s, bool up, uint32_t speed)
     }
 }
 
+/*
+ * 82599 SFP+: the MAC runs SFI at the rate AUTOC.LMS selects; the link comes
+ * up when the module can do that rate and the partner (the "speed" property)
+ * too.  A dual-rate optic does 10G and 1G, a passive DA cable 10G only.  An
+ * optic with TX_DISABLE (SDP3) asserted gives no link.
+ */
+static uint32_t x550_sfp_speed(X550State *s)
+{
+    NetClientState *nc = qemu_get_queue(s->nic);
+    uint32_t esdp = R(s, ESDP);
+
+    if (s->sfp == X550_SFP_NONE || nc->link_down) {
+        return 0;
+    }
+    if (s->sfp == X550_SFP_SR && (esdp & ESDP_SDP3_DIR) && (esdp & ESDP_SDP3)) {
+        return 0;
+    }
+    switch (AUTOC_LMS(R(s, AUTOC))) {
+    case AUTOC_LMS_10G_SERIAL:
+        return s->max_speed >= 10000 ? 10000 : 0;
+    case AUTOC_LMS_1G_NO_AN:
+    case AUTOC_LMS_1G_AN:
+        return (s->sfp == X550_SFP_SR && s->max_speed >= 1000) ? 1000 : 0;
+    default:
+        return 0;       /* KX/KX4/KR, XAUI, SGMII: nothing on the other end */
+    }
+}
+
 static void x550_autoneg_done(void *opaque)
 {
     X550State *s = opaque;
     NetClientState *nc = qemu_get_queue(s->nic);
-    uint32_t speed = x550_negotiate(s);
+    uint32_t speed;
 
+    if (x550_is_sfp(s)) {
+        speed = x550_sfp_speed(s);
+        x550_set_link(s, speed != 0, speed);
+        trace_x550_sfp_link(R(s, AUTOC), R(s, ESDP), speed);
+        return;
+    }
+    speed = x550_negotiate(s);
     if (nc->link_down || !speed ||
         (x550_phy_get(s, MDIO_DEV_VS1, 0) & VS1_LOW_POWER)) {
         x550_set_link(s, false, 0);
@@ -684,11 +955,12 @@ static void x550_autoneg_done(void *opaque)
     x550_set_link(s, true, speed);
 }
 
+/* Link retraining: PHY autonegotiation, or on SFP+ parts the SFI link. */
 static void x550_restart_autoneg(X550State *s)
 {
     x550_set_link(s, false, 0);
-    timer_mod(s->autoneg_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + X550_AUTONEG_NS);
+    timer_mod(s->autoneg_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              (x550_is_sfp(s) ? X550_SFI_LINK_NS : X550_AUTONEG_NS));
 }
 
 static void x550_phy_reset(X550State *s)
@@ -699,7 +971,25 @@ static void x550_phy_reset(X550State *s)
     x550_phy_set(s, MDIO_DEV_AN, 0x10, AN_ADV_100FD | 0x01);
     x550_phy_set(s, MDIO_DEV_AN, 0x20, AN_10GCTL_10G | 0x01);
     x550_phy_set(s, MDIO_DEV_AN, 0xc400,
-                 AN_VP1_1G | (x550_is_x540(s) ? 0 : AN_VP1_5G | AN_VP1_2_5G));
+                 AN_VP1_1G | (s->mac_type == X550_MAC_X550 ?
+                              AN_VP1_5G | AN_VP1_2_5G : 0));
+    if (s->phy_kind == X550_PHY_TN) {
+        x550_phy_set(s, MDIO_DEV_AN, AN_XNP_TX, AN_XNP_1G);
+    }
+}
+
+/* PHY identifier (MMD registers 2 and 3) and abilities per PHY kind */
+static uint32_t x550_phy_id(X550State *s)
+{
+    switch (s->phy_kind) {
+    case X550_PHY_TN:
+        return 0x00a19410;      /* TN1010: both drivers' ixgbe_phy_tn */
+    case X550_PHY_EXT:
+        /* an Aquantia-OUI PHY neither driver lists: their "cu_unknown" */
+        return 0x03a1b4a2;
+    default:
+        return 0x01540201;      /* X540-class internal PHY: both drivers' "aq" */
+    }
 }
 
 static uint16_t x550_phy_read(X550State *s, uint8_t dev, uint16_t reg)
@@ -710,10 +1000,10 @@ static uint16_t x550_phy_read(X550State *s, uint8_t dev, uint16_t reg)
     case MDIO_DEV_PHYXS:
     case MDIO_DEV_AN:
         if (reg == 2) {
-            return 0x0154;                      /* OUI part of the ID */
+            return x550_phy_id(s) >> 16;        /* OUI part of the ID */
         }
         if (reg == 3) {
-            return 0x0201;                      /* X540-class internal PHY */
+            return x550_phy_id(s) & 0xffff;     /* model and revision */
         }
         if (reg == 5) {
             return 0x009a;                      /* devices in package: 1, 3, 4, 7 */
@@ -735,10 +1025,12 @@ static uint16_t x550_phy_read(X550State *s, uint8_t dev, uint16_t reg)
         break;
     }
     if (dev == MDIO_DEV_PMA && reg == 4) {
-        return 0x0031;                          /* 10G, 1G, 100M capable */
+        /* 10G, 1G, 100M capable (the TN1010: 10G and 1G) */
+        return s->phy_kind == X550_PHY_TN ? 0x0011 : 0x0031;
     }
     if (dev == MDIO_DEV_PMA && reg == 0xb) {
-        return 0x00a4;                          /* 10GBASE-T, 1000BASE-T, 100BASE-TX */
+        /* 10GBASE-T, 1000BASE-T, 100BASE-TX */
+        return s->phy_kind == X550_PHY_TN ? 0x0024 : 0x00a4;
     }
     if (dev == MDIO_DEV_AN && reg == 0x21) {    /* 10GBASE-T AN status */
         return s->link_speed == 10000 ? 0x0800 : 0;
@@ -750,6 +1042,13 @@ static uint16_t x550_phy_read(X550State *s, uint8_t dev, uint16_t reg)
         case 100: return 0x0002 | (s->link_up ? 1 : 0);
         default: return 0;
         }
+    }
+    if (dev == MDIO_DEV_VS1 && reg == 1 && s->phy_kind == X550_PHY_TN) {
+        /* TN1010 vendor status: bit 3 link, bit 4 set at 1G (clear at 10G) */
+        return s->link_up ? (TN_VS1_LINK | (s->link_speed == 1000 ? TN_VS1_1G : 0)) : 0;
+    }
+    if (dev == MDIO_DEV_VS1 && reg == 0xb && s->phy_kind == X550_PHY_TN) {
+        return 0x0102;                          /* TN1010 firmware revision */
     }
     if (dev == MDIO_DEV_VS1 && reg == 8) {
         return 0x8000;
@@ -798,7 +1097,7 @@ static void x550_set_msca(X550State *s, uint32_t val)
         R(s, MSCA) = val;
         return;
     }
-    if (MSCA_PHYADDR(val) != PHY_ADDR) {
+    if (MSCA_PHYADDR(val) != PHY_ADDR || s->phy_kind == X550_PHY_NONE) {
         /* Nothing answers: reads float high. */
         if (MSCA_OP(val) & 2) {
             R(s, MSRWD) = 0xffff0000u | (R(s, MSRWD) & 0xffff);
@@ -869,6 +1168,12 @@ static void x550_reset_regs(X550State *s)
 
     R(s, STATUS) = STATUS_GIO;
     R(s, EEC) = EEC_PRES | EEC_ARD | (5 << EEC_SIZE_SHIFT);  /* 2048 words */
+    if (x550_is_82599(s)) {
+        R(s, EEC) |= EEC_ADDR_SIZE | EEC_CS;
+    }
+    s->spi_state = X550_SPI_OPCODE;
+    s->spi_bits = 0;
+    s->spi_do = 0;
     R(s, HICR) = HICR_EN;
     R(s, FWSM) = BIT(15);       /* FW_VAL: firmware present and happy */
     R(s, HLREG0) = 0x00002ff3 & ~HLREG0_LPBK;
@@ -879,7 +1184,22 @@ static void x550_reset_regs(X550State *s)
     for (i = 0; i < X550_NUM_QUEUES; i++) {
         R(s, RXQ_BASE + 0x40 * i + Q_SRRCTL) = 0x402;  /* 2 KiB buffers */
     }
-    R(s, RXPBSIZE0) = 384 << 10;
+    R(s, RXPBSIZE0) = (x550_is_82599(s) ? 512 : 384) << 10;
+    if (x550_is_82599(s)) {
+        /*
+         * Link setup as the NVM loads it: SFP+ parts run 10G SFI (serial
+         * PMA = SFI, 1G PMA = SFI), and TX_DISABLE (SDP3) is an output,
+         * laser on; the copper parts run XAUI to their PHY.
+         */
+        if (x550_is_sfp(s)) {
+            R(s, AUTOC) = AUTOC_PAUSE | (AUTOC_LMS_10G_SERIAL << 13);
+            R(s, AUTOC2) = AUTOC2_10G_SFI;
+            R(s, ESDP) = ESDP_SDP3_DIR;
+        } else {
+            R(s, AUTOC) = AUTOC_PAUSE | (AUTOC_LMS_10G_NO_AN << 13);
+        }
+        R(s, I2CCTL) = I2C_CLK_OUT | I2C_DATA_OUT;
+    }
     x550_load_mac(s);
     if (s->intx_level) {
         s->intx_level = false;
@@ -1181,7 +1501,8 @@ static uint8_t x550_reta(X550State *s, uint32_t hash)
 {
     uint32_t i, ent;
 
-    if (x550_is_x540(s)) {
+    /* 128 entries of 4 bits on the X540 and 82599, 512 of 6 bits on the X550 */
+    if (s->mac_type != X550_MAC_X550) {
         i = hash & 0x7f;
     } else {
         i = hash & 0x1ff;
@@ -1192,7 +1513,7 @@ static uint8_t x550_reta(X550State *s, uint32_t hash)
         ent = R(s, ERETA0 + 4 * ((i - 128) >> 2));
     }
     ent = (ent >> (8 * (i & 3))) & 0xff;
-    return x550_is_x540(s) ? (ent & 0xf) : (ent & 0x3f);
+    return s->mac_type != X550_MAC_X550 ? (ent & 0xf) : (ent & 0x3f);
 }
 
 static int x550_rss(X550State *s, struct NetRxPkt *pkt, uint32_t *hash, uint32_t *type)
@@ -1553,6 +1874,90 @@ static bool x550_is_stat_hi(hwaddr a)
     return a >= QBTC_L0 && a < QBTC_L0 + 0x80 && (a & 7) == 4;
 }
 
+/* ------------------------------------------------------ 82599 SFP+ */
+
+/*
+ * SDP pins configured as inputs (ESDP.SDPn_DIR clear) read the board: SDP2 is
+ * the cage's module-present line (both drivers' crosstalk check reads it
+ * before trusting LINKS), SDP1 the module's receive signal.
+ */
+static uint32_t x550_esdp_read(X550State *s)
+{
+    uint32_t esdp = R(s, ESDP);
+    uint32_t inputs, pins = 0;
+
+    if (!x550_is_sfp(s)) {
+        return esdp;
+    }
+    if (s->sfp != X550_SFP_NONE) {
+        pins |= ESDP_SDP2;
+        if (!qemu_get_queue(s->nic)->link_down) {
+            pins |= ESDP_SDP1;
+        }
+    }
+    inputs = ~(esdp >> ESDP_DIR_SHIFT) & 0xff;
+    return (esdp & ~inputs) | (pins & inputs);
+}
+
+static void x550_esdp_write(X550State *s, uint32_t val)
+{
+    uint32_t old = R(s, ESDP);
+    bool was_off = (old & ESDP_SDP3_DIR) && (old & ESDP_SDP3);
+    bool off = (val & ESDP_SDP3_DIR) && (val & ESDP_SDP3);
+
+    R(s, ESDP) = val;
+    if (!x550_is_sfp(s) || s->sfp != X550_SFP_SR || off == was_off) {
+        return;
+    }
+    if (off) {
+        timer_del(s->autoneg_timer);
+        x550_set_link(s, false, 0);
+    } else {
+        x550_restart_autoneg(s);
+    }
+}
+
+/*
+ * I2CCTL drives SCL and SDA by hand (ixgbe_phy.c's bit-banging); QEMU's
+ * bitbang_i2c turns the edges into transfers on the cage's I2C bus.  When
+ * both lines change in one write, SDA moves while SCL is low, so no START or
+ * STOP appears that the driver did not mean.
+ */
+static void x550_i2cctl_write(X550State *s, uint32_t val)
+{
+    uint32_t old = R(s, I2CCTL);
+    int scl = !!(val & I2C_CLK_OUT), sda = !!(val & I2C_DATA_OUT);
+    bool scl_changed = !!(old & I2C_CLK_OUT) != scl;
+    bool sda_changed = !!(old & I2C_DATA_OUT) != sda;
+
+    R(s, I2CCTL) = val & (I2C_CLK_OUT | I2C_DATA_OUT);
+    if (!s->i2c) {
+        s->i2c_sda = sda;
+        return;
+    }
+    if (scl_changed && !scl) {
+        s->i2c_sda = bitbang_i2c_set(&s->bbi2c, BITBANG_I2C_SCL, scl);
+        scl_changed = false;
+    }
+    if (sda_changed) {
+        s->i2c_sda = bitbang_i2c_set(&s->bbi2c, BITBANG_I2C_SDA, sda);
+    }
+    if (scl_changed) {
+        s->i2c_sda = bitbang_i2c_set(&s->bbi2c, BITBANG_I2C_SCL, scl);
+    }
+}
+
+static void x550_autoc_write(X550State *s, uint32_t val)
+{
+    uint32_t old = R(s, AUTOC);
+
+    R(s, AUTOC) = val & ~AUTOC_AN_RESTART;
+    if (x550_is_sfp(s) &&
+        ((val & AUTOC_AN_RESTART) || AUTOC_LMS(old) != AUTOC_LMS(val))) {
+        x550_restart_autoneg(s);
+    }
+}
+
 static uint64_t x550_mmio_read(void *opaque, hwaddr addr, unsigned size)
 {
     X550State *s = opaque;
@@ -1601,6 +2006,23 @@ static uint64_t x550_mmio_read(void *opaque, hwaddr addr, unsigned size)
         break;
     case LINKS:
         val = x550_links(s);
+        break;
+    case ESDP:
+        val = x550_esdp_read(s);
+        break;
+    case I2CCTL:
+        val = R(s, I2CCTL);
+        if (x550_is_82599(s)) {
+            /* no clock stretching: SCL reads back as driven */
+            val |= ((val & I2C_CLK_OUT) ? I2C_CLK_IN : 0) |
+                   (s->i2c_sda ? I2C_DATA_IN : 0);
+        }
+        break;
+    case ANLP1:
+        val = R(s, ANLP1) | (x550_is_82599(s) ? ANLP1_AN_STATE : 0);
+        break;
+    case EEC:
+        val = R(s, EEC) | (s->spi_do ? EEC_DO : 0);
         break;
     case RDRXCTL:
         val = R(s, RDRXCTL) | RDRXCTL_DMAIDONE;
@@ -1679,6 +2101,21 @@ static void x550_mmio_write(void *opaque, hwaddr addr, uint64_t val64, unsigned 
     case STATUS:
     case LINKS:
         return;
+    case ESDP:
+        x550_esdp_write(s, val);
+        return;
+    case I2CCTL:
+        if (x550_is_82599(s)) {
+            x550_i2cctl_write(s, val);
+            return;
+        }
+        break;
+    case AUTOC:
+        if (x550_is_82599(s)) {
+            x550_autoc_write(s, val);
+            return;
+        }
+        break;
     case EICR:
         s->vcause &= ~(uint64_t)(val & EICR_RTX_QUEUE);
         s->ocause &= ~(val & 0xffff0000u);
@@ -1745,8 +2182,7 @@ static void x550_mmio_write(void *opaque, hwaddr addr, uint64_t val64, unsigned 
         }
         return;
     case EEC:
-        R(s, EEC) = (R(s, EEC) & (EEC_PRES | EEC_ARD | (0xf << EEC_SIZE_SHIFT))) |
-                    (val & ~(EEC_PRES | EEC_ARD | (0xf << EEC_SIZE_SHIFT)));
+        x550_eec_write(s, val);
         return;
     case HICR:
         R(s, HICR) = (val & ~HICR_SV) | HICR_EN;
@@ -1837,6 +2273,153 @@ static const MemoryRegionOps x550_mmio_ops = {
     },
 };
 
+/* ------------------------------------------------------- Variants */
+
+static bool x550_set_variant(X550State *s, Error **errp)
+{
+    switch (s->device_id) {
+    case X550_DEV_ID_X550T:
+    case X550_DEV_ID_X550T1:
+        s->mac_type = X550_MAC_X550;
+        s->phy_kind = X550_PHY_AQ;
+        break;
+    case X550_DEV_ID_X540T:
+    case X550_DEV_ID_X540T1:
+        s->mac_type = X550_MAC_X540;
+        s->phy_kind = X550_PHY_AQ;
+        break;
+    case X550_DEV_ID_82599_SFP:
+    case X550_DEV_ID_82599EN_SFP:
+    case X550_DEV_ID_82599_SF2:
+        s->mac_type = X550_MAC_82599;
+        s->phy_kind = X550_PHY_NONE;
+        break;
+    case X550_DEV_ID_82599_T3:
+        s->mac_type = X550_MAC_82599;
+        s->phy_kind = X550_PHY_TN;
+        break;
+    case X550_DEV_ID_82599_XAUI:
+        s->mac_type = X550_MAC_82599;
+        s->phy_kind = X550_PHY_EXT;
+        break;
+    default:
+        error_setg(errp, "x550: device-id 0x%04x is not modelled (0x1563 0x15d1 "
+                   "0x1528 0x1560 0x10fb 0x1557 0x154d 0x151c 0x10fc)",
+                   s->device_id);
+        return false;
+    }
+    s->sfp = X550_SFP_NONE;
+    if (x550_is_sfp(s)) {
+        if (!s->sfp_str || !strcmp(s->sfp_str, "sr")) {
+            s->sfp = X550_SFP_SR;
+        } else if (!strcmp(s->sfp_str, "da")) {
+            s->sfp = X550_SFP_DA;
+        } else if (strcmp(s->sfp_str, "none")) {
+            error_setg(errp, "x550: sfp must be sr, da or none");
+            return false;
+        }
+    }
+    return true;
+}
+
+static void x550_sff_string(uint8_t *dst, const char *str, size_t len)
+{
+    size_t n = MIN(strlen(str), len);
+
+    memset(dst, ' ', len);
+    memcpy(dst, str, n);
+}
+
+/*
+ * The module's SFF-8472 serial ID (0xA0) and diagnostics (0xA2).  The optic
+ * reports Intel's OUI as Intel-branded dual-rate SR optics do: Linux ixgbe
+ * refuses other optics on the 82599 unless the NVM allows any module (OpenBSD
+ * accepts any).  Any DA cable is accepted, so the cable is QEMU's own.
+ */
+static void x550_sfp_build(X550State *s)
+{
+    uint8_t *a0 = s->sff_a0, *a2 = s->sff_a2;
+    char serial[17];
+    uint8_t sum;
+    int i;
+
+    memset(a0, 0, SFF_SIZE);
+    memset(a2, 0, SFF_SIZE);
+    snprintf(serial, sizeof(serial), "QEMU%02X%02X%02X", s->conf.macaddr.a[3],
+             s->conf.macaddr.a[4], s->conf.macaddr.a[5]);
+    a0[0] = 0x03;                       /* identifier: SFP/SFP+ */
+    a0[1] = 0x04;                       /* serial ID over two-wire */
+    a0[11] = 0x06;                      /* encoding: 64B/66B */
+    a0[12] = 0x67;                      /* nominal rate 10.3 GBd, in 100 MBd */
+    x550_sff_string(a0 + 68, serial, 16);
+    x550_sff_string(a0 + 84, "261214", 8);  /* date code YYMMDD */
+    if (s->sfp == X550_SFP_SR) {
+        a0[2] = 0x07;                   /* connector: LC */
+        a0[3] = 0x10;                   /* 10GBASE-SR */
+        a0[6] = 0x01;                   /* 1000BASE-SX */
+        a0[16] = 8;                     /* OM2: 80 m, in 10 m */
+        a0[17] = 3;                     /* OM1: 30 m */
+        a0[19] = 30;                    /* OM3: 300 m */
+        x550_sff_string(a0 + 20, "Intel Corp", 16);
+        a0[37] = 0x00;                  /* vendor OUI */
+        a0[38] = 0x1b;
+        a0[39] = 0x21;
+        x550_sff_string(a0 + 40, "FTLX8571D3BCV-IT", 16);
+        x550_sff_string(a0 + 56, "A", 4);
+        a0[60] = 850 >> 8;              /* wavelength, nm */
+        a0[61] = 850 & 0xff;
+        a0[65] = 0x1a;                  /* TX_DISABLE, TX_FAULT, RX_LOS */
+        a0[92] = 0x68;                  /* DDM, internally calibrated */
+        a0[93] = 0xf0;                  /* alarms, soft TX_DISABLE etc. */
+        a0[94] = 0x03;                  /* SFF-8472 rev 10.2 */
+        /* Diagnostics: 35 C, 3.30 V, 6 mA bias, -3 dBm out, -4 dBm in */
+        a2[96] = 35;
+        a2[98] = 33000 >> 8;
+        a2[99] = 33000 & 0xff;
+        a2[100] = 3000 >> 8;
+        a2[101] = 3000 & 0xff;
+        a2[102] = 5012 >> 8;
+        a2[103] = 5012 & 0xff;
+        a2[104] = 3981 >> 8;
+        a2[105] = 3981 & 0xff;
+    } else {
+        a0[2] = 0x21;                   /* connector: copper pigtail */
+        a0[8] = 0x04;                   /* SFP+ passive cable */
+        a0[18] = 3;                     /* copper length, m */
+        x550_sff_string(a0 + 20, "QEMU", 16);
+        a0[37] = 0x52;                  /* vendor OUI: QEMU's */
+        a0[38] = 0x54;
+        a0[39] = 0x00;
+        x550_sff_string(a0 + 40, "QEMU-DAC-3M", 16);
+        x550_sff_string(a0 + 56, "1", 4);
+        a0[60] = 0x01;                  /* SFF-8431 appendix E passive */
+    }
+    for (sum = 0, i = 0; i < 63; i++) {
+        sum += a0[i];
+    }
+    a0[63] = sum;                       /* CC_BASE */
+    for (sum = 0, i = 64; i < 95; i++) {
+        sum += a0[i];
+    }
+    a0[95] = sum;                       /* CC_EXT */
+}
+
+static void x550_sfp_realize(X550State *s)
+{
+    if (!x550_is_sfp(s)) {
+        return;
+    }
+    s->i2c = i2c_init_bus(DEVICE(s), "sfp-i2c");
+    bitbang_i2c_init(&s->bbi2c, s->i2c);
+    s->i2c_sda = true;
+    if (s->sfp == X550_SFP_NONE) {
+        return;                         /* empty cage: nothing answers */
+    }
+    x550_sfp_build(s);
+    smbus_eeprom_init_one(s->i2c, 0x50, s->sff_a0);
+    smbus_eeprom_init_one(s->i2c, 0x51, s->sff_a2);
+}
+
 /* ---------------------------------------------------------------- PCI */
 
 static void x550_write_config(PCIDevice *dev, uint32_t addr, uint32_t val, int len)
@@ -1868,6 +2451,9 @@ static void x550_pci_realize(PCIDevice *pd, Error **errp)
     uint64_t dsn;
     int i, ret;
 
+    if (!x550_set_variant(s, errp)) {
+        return;
+    }
     pd->config_write = x550_write_config;
     pci_config_set_device_id(pd->config, s->device_id);
     pci_config_set_revision(pd->config, s->revision);
@@ -1936,6 +2522,7 @@ static void x550_pci_realize(PCIDevice *pd, Error **errp)
         net_tx_pkt_init(&s->tx[i].pkt, X550_MAX_TX_FRAGS);
     }
     net_rx_pkt_init(&s->rx_pkt);
+    x550_sfp_realize(s);
     x550_nvm_init(s);
     x550_reset(s);
 }
@@ -1963,7 +2550,17 @@ static void x550_pci_uninit(PCIDevice *pd)
 
 static void x550_reset_hold(Object *obj, ResetType type)
 {
-    x550_reset(X550(obj));
+    X550State *s = X550(obj);
+
+    if (s->i2c) {
+        /* a bus reset ends any transfer the guest left half done */
+        if (s->bbi2c.current_addr >= 0) {
+            i2c_end_transfer(s->i2c);
+        }
+        bitbang_i2c_init(&s->bbi2c, s->i2c);
+        s->i2c_sda = true;
+    }
+    x550_reset(s);
 }
 
 static const VMStateDescription x550_vmstate = {
@@ -1976,6 +2573,7 @@ static const Property x550_properties[] = {
     DEFINE_PROP_UINT16("device-id", X550State, device_id, X550_DEV_ID_X550T),
     DEFINE_PROP_UINT8("revision", X550State, revision, 1),
     DEFINE_PROP_UINT32("speed", X550State, max_speed, 10000),
+    DEFINE_PROP_STRING("sfp", X550State, sfp_str),
 };
 
 static void x550_class_init(ObjectClass *klass, const void *data)
@@ -1993,7 +2591,7 @@ static void x550_class_init(ObjectClass *klass, const void *data)
     c->class_id = PCI_CLASS_NETWORK_ETHERNET;
 
     rc->phases.hold = x550_reset_hold;
-    dc->desc = "Intel X550/X540 10GbE Ethernet controller";
+    dc->desc = "Intel X550/X540/82599 10GbE Ethernet controller";
     dc->vmsd = &x550_vmstate;
     device_class_set_props(dc, x550_properties);
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
@@ -2019,9 +2617,32 @@ static const TypeInfo x550_info = {
     },
 };
 
+/* "x520": the 82599 SFP+ card (X520-DA2/SR2): x550 with device-id 0x10fb */
+static void x520_instance_init(Object *obj)
+{
+    X550(obj)->device_id = X550_DEV_ID_82599_SFP;
+}
+
+static void x520_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *c = PCI_DEVICE_CLASS(klass);
+
+    c->device_id = X550_DEV_ID_82599_SFP;
+    dc->desc = "Intel 82599 (X520) 10GbE SFP+ Ethernet controller";
+}
+
+static const TypeInfo x520_info = {
+    .name = TYPE_X520,
+    .parent = TYPE_X550,
+    .instance_init = x520_instance_init,
+    .class_init = x520_class_init,
+};
+
 static void x550_register_types(void)
 {
     type_register_static(&x550_info);
+    type_register_static(&x520_info);
 }
 
 type_init(x550_register_types)

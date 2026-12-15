@@ -223,3 +223,5 @@ config YUKON_PCI_EXPRESS
     bool
     default y if PCI_DEVICES || PCIE_DEVICES
     depends on PCI_EXPRESS && MSI_NONBROKEN
+    select BITBANG_I2C
+    select SMBUS_EEPROM
