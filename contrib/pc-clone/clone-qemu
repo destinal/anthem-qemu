@@ -105,7 +105,8 @@ def main():
             if not a:
                 a = "clonesilent"
                 devs += ["-audiodev", "none,id=" + a]
-            devs += ["-device", "hda-output,bus=%s.0,audiodev=%s" % (p["id"], a)]
+            codec = dict(d.get("codec") or {"driver": "hda-output"})
+            devs += ["-device", text(codec.pop("driver"), {**codec, "bus": p["id"] + ".0", "audiodev": a})]
     if "disk" in connect:
         # no NVMe disk in the machine: its SATA controller
         devs += ["-device", text("ide-hd", {"bus": "sata.0", **connect["disk"]})]

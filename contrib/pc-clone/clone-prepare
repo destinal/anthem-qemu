@@ -355,7 +355,7 @@ def main():
     # ---- QEMU's command line ----
     args = {"machine": {"max-ram-below-4g": "0x%x" % ram_end, "smbus": "off", "sata": "off"},
             "memory": o.memory, "smp": "%d,sockets=1,cores=%d,threads=%d" % (o.cores * o.threads, o.cores, o.threads),
-            "cpu": cpu(P), "smbios": smbios(P), "devices": devices(pci)}
+            "cpu": cpu(P), "smbios": smbios(P), "devices": devices(pci, P)}
     json.dump(args, open(os.path.join(B, "args.json"), "w"), indent=1)
     json.dump(values, open(os.path.join(B, "values.json"), "w"), indent=1)
     print("%s: %d tables, %d pieces of firmware memory, %d PCI functions" % (B, len(order), len(load), len(pci)))
@@ -438,7 +438,22 @@ def smbios(P):
     return out
 
 
-def devices(pci):
+# the I2C controllers of Intel's 400 series chipsets
+LPSS_I2C = {0x02E8, 0x02E9, 0x02EA, 0x02EB, 0x06E8, 0x06E9, 0x06EA, 0x06EB}
+
+
+def codec(P):
+    """the codec of the board's own sound device, with this board's pins, or QEMU's simple one"""
+    for f in sorted(glob.glob(os.path.join(P, "hda", "hwC*.pins"))):
+        t = open(f).read()
+        m = re.match(r"vendor (0x[0-9a-f]+) subsystem (0x[0-9a-f]+)", t)
+        if m and int(m[1], 16) == 0x10EC1168:
+            pins = re.findall(r"^0x([0-9a-f]{2}) 0x([0-9a-f]{8})$", t, re.M)
+            return dict(driver="hda-alc1220", **{"subsystem-id": m[2]}, pins="/".join("%s:%s" % x for x in pins))
+    return {"driver": "hda-output"}
+
+
+def devices(pci, P):
     """The device tree. role: what clone-run connects (disk, net, ...) and where a device of the test's own can go."""
     out, ports = [], {p.secondary: p for p in pci if p.bridge and p.bus == 0}
     many = {(p.bus, p.dev) for p in pci if p.fn}
@@ -482,6 +497,10 @@ def devices(pci):
             d, role = dict(driver="e1000e", **where, **ident), "net"
         elif p.cls == 0x0403 and p.bus == 0:
             d, role = dict(driver="ich9-intel-hda", id="hda", **where, **ident), "sound"
+            if (p.vendor, p.device) == (0x8086, 0x06C8):
+                d.update(driver="intel-hda", **{"device-id": "0x06c8"})
+        elif p.vendor == 0x8086 and p.device in LPSS_I2C:
+            d = dict(driver="intel-lpss-i2c", **{"device-id": "0x%04x" % p.device}, **where, **ident)
         elif p.cls == 0x0C05:
             d = dict(driver="ICH9-SMB", **where, **ident)
             if p.vendor == 0x8086 and p.c[0x54]:
@@ -492,6 +511,8 @@ def devices(pci):
                 d["bars"] = "+".join("%d:0x%x:%s" % b for b in p.bars)
         del base
         out.append({"of": p.name, "role": role, "device": d})
+        if role == "sound":
+            out[-1]["codec"] = codec(P)
     return out
 
 
