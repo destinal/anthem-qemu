@@ -1699,7 +1699,10 @@ static void iwl_realize(PCIDevice *pd, Error **errp)
     s->antennas = s->antennas ? s->antennas : v->antennas;
     s->lmac_err_table = s->lmac_err_table ? s->lmac_err_table : v->lmac_err_table;
     s->umac_err_table = s->umac_err_table ? s->umac_err_table : v->umac_err_table;
-    s->integrated = v->integrated;
+    /* the PCI id says whether the MAC is the chipset's: -global iwl-ax200.device-id=0x02f0 makes the AX200 type a
+     * CNVi one too (with hw-rev and rf-id to go with it) */
+    s->integrated = cnvi_soc_expect(s->device_id, &(uint32_t){ 0 }, &(uint32_t){ 0 }, &(bool){ false }) ||
+                    (v->integrated && s->device_id != 0x2723);
     if (s->device_id > 0xffff || s->subsystem_id > 0xffff) {
         error_setg(errp, "iwl-ax200: device-id and subsystem-id are 16-bit");
         return;
