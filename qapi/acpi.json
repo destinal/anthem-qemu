@@ -142,3 +142,29 @@
 ##
 { 'event': 'ACPI_DEVICE_OST',
      'data': { 'info': 'ACPIOSTInfo' } }
+
+##
+# @ACPI_BACKLIGHT_CHANGE:
+#
+# Emitted when the guest changes the backlight of an acpi-backlight
+# device.  Not emitted for changes made with qom-set.
+#
+# @path: the device's path in the QOM tree
+#
+# @device: the device's ID, if it has one
+#
+# @brightness: the new level in percent
+#
+# .. note:: This event is rate-limited.
+#
+# Since: 11.1
+#
+# .. qmp-example::
+#
+#     <- { "event": "ACPI_BACKLIGHT_CHANGE",
+#          "data": { "path": "/machine/peripheral/backlight0",
+#                    "device": "backlight0", "brightness": 55 },
+#          "timestamp": { "seconds": 1265044230, "microseconds": 450486 } }
+##
+{ 'event': 'ACPI_BACKLIGHT_CHANGE',
+     'data': { 'path': 'str', '*device': 'str', 'brightness': 'uint32' } }
