@@ -61,3 +61,9 @@ virtio_snd_handle_event(void) "event queue callback called"
 virtio_snd_pcm_stream_flush(uint32_t stream) "flushing stream %"PRIu32
 virtio_snd_handle_tx_xfer(void) "tx queue callback called"
 virtio_snd_handle_rx_xfer(void) "rx queue callback called"
+
+# hda-alc1220.c
+hda_alc1220_verb(uint32_t nid, uint32_t verb, uint32_t arg, uint32_t resp) "nid 0x%02x verb 0x%03x arg 0x%04x -> 0x%08x"
+hda_alc1220_coef(unsigned idx, unsigned was, unsigned val) "coef 0x%02x: 0x%04x -> 0x%04x"
+hda_alc1220_stream(uint32_t tag, const char *dir, uint32_t rate, uint32_t bits, uint32_t ch) "stream %u %s: %u Hz, %u bits, %u channels"
+hda_alc1220_jack(const char *jack, bool on, unsigned unsol) "jack %s: plugged %d (unsol 0x%02x)"

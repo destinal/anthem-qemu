@@ -83,6 +83,19 @@ static void hda_codec_dev_unrealize(DeviceState *qdev)
     }
 }
 
+/*
+ * The format the controller's stream descriptor holds for a running stream (SDnFMT): a codec compares it with what
+ * its own converter was told. 0xffffffff if the stream is not there.
+ */
+uint32_t hda_codec_stream_format(HDACodecDevice *dev, uint32_t stnr,
+                                 bool output)
+{
+    HDACodecBus *bus = HDA_BUS(dev->qdev.parent_bus);
+
+    return bus->stream_format ? bus->stream_format(dev, stnr, output)
+                              : 0xffffffff;
+}
+
 HDACodecDevice *hda_codec_find(HDACodecBus *bus, uint32_t cad)
 {
     BusChild *kid;
@@ -113,6 +126,19 @@ bool hda_codec_xfer(HDACodecDevice *dev, uint32_t stnr, bool output,
 
 /* --------------------------------------------------------------------- */
 /* intel hda emulation                                                   */
+
+#define HDA_MAX_STREAMS 16
+
+/* Comet Lake PCH-H (400 series) HD Audio controller */
+#define HDA_CML_DEVICE_ID       0x06c8
+#define HDA_CML_LLCH            0x0014  /* linked list of capabilities */
+#define HDA_CML_ML              0x0c00  /* multilink capability */
+#define HDA_CML_ML_LCAP         0x0c40
+#define HDA_CML_ML_LCTL         0x0c44
+#define HDA_CML_ML_LCTL_SPA     (1u << 16)
+#define HDA_CML_ML_LCTL_CPA     (1u << 23)
+#define HDA_CML_DPIB            0x1084  /* SDnDPIB, every 0x20 bytes */
+#define HDA_CODEC_ENUM_NS       (521 * SCALE_US)  /* 25 link frames */
 
 typedef struct IntelHDAStream IntelHDAStream;
 typedef struct IntelHDAState IntelHDAState;
@@ -176,8 +202,15 @@ struct IntelHDAState {
     uint32_t irr;
     uint32_t ics;
 
-    /* streams */
-    IntelHDAStream st[8];
+    /* streams: the input ones first, then the output ones */
+    IntelHDAStream st[HDA_MAX_STREAMS];
+    uint32_t n_in, n_out;
+
+    /* Comet Lake PCH: multilink capability, codec enumeration */
+    bool pch;
+    uint32_t ml_lctl;
+    bool codecs_up;
+    QEMUTimer *enum_timer;
 
     /* state */
     MemoryRegion container;
@@ -197,6 +230,10 @@ struct IntelHDAState {
     uint32_t debug;
     OnOffAuto msi;
     bool old_msi_addr;
+    uint16_t device_id;
+    uint16_t subsystem_vendor_id;
+    uint16_t subsystem_device_id;
+    uint32_t revision;
 };
 
 #define TYPE_INTEL_HDA_GENERIC "intel-hda-generic"
@@ -241,7 +278,7 @@ static void intel_hda_update_int_sts(IntelHDAState *d)
     }
 
     /* update stream status */
-    for (i = 0; i < 8; i++) {
+    for (i = 0; i < HDA_MAX_STREAMS; i++) {
         /* buffer completion interrupt */
         if (d->st[i].ctl & (1 << 26)) {
             sts |= (1 << i);
@@ -293,6 +330,13 @@ static int intel_hda_send_command(IntelHDAState *d, uint32_t verb)
     nid = (verb >> 20) & 0x7f;
     data = verb & 0xfffff;
 
+    if (d->pch && !d->codecs_up) {
+        qemu_log_mask(LOG_GUEST_ERROR, "intel-hda: verb 0x%08x sent %s\n",
+                      verb, d->g_ctl & ICH6_GCTL_RESET ?
+                      "before the codecs are up (521 us after CRST)" :
+                      "with the link in reset");
+        return -1;
+    }
     codec = hda_codec_find(&d->codecs, cad);
     if (codec == NULL) {
         dprint(d, 1, "%s: addressed non-existing codec\n", __func__);
@@ -301,6 +345,12 @@ static int intel_hda_send_command(IntelHDAState *d, uint32_t verb)
     cdc = HDA_CODEC_DEVICE_GET_CLASS(codec);
     cdc->command(codec, nid, data);
     return 0;
+}
+
+/* RINTCNT: 0 stands for 256 responses */
+static uint32_t intel_hda_rirb_limit(IntelHDAState *d)
+{
+    return d->rirb_cnt ? d->rirb_cnt : 256;
 }
 
 static void intel_hda_corb_run(IntelHDAState *d)
@@ -324,7 +374,7 @@ static void intel_hda_corb_run(IntelHDAState *d)
             dprint(d, 2, "%s: corb ring empty\n", __func__);
             return;
         }
-        if (d->rirb_count == d->rirb_cnt) {
+        if (d->rirb_count >= intel_hda_rirb_limit(d)) {
             dprint(d, 2, "%s: rirb count reached\n", __func__);
             return;
         }
@@ -348,7 +398,11 @@ static void intel_hda_response(HDACodecDevice *dev, bool solicited, uint32_t res
     uint32_t wp, ex;
     MemTxResult res = MEMTX_OK;
 
-    if (d->ics & ICH6_IRS_BUSY) {
+    if (!solicited && !(d->g_ctl & ICH6_GCTL_UNSOL)) {
+        dprint(d, 1, "%s: unsolicited responses are off (GCTL)\n", __func__);
+        return;
+    }
+    if (solicited && (d->ics & ICH6_IRS_BUSY)) {
         dprint(d, 2, "%s: [irr] response 0x%x, cad 0x%x\n",
                __func__, response, dev->cad);
         d->irr = response;
@@ -377,7 +431,7 @@ static void intel_hda_response(HDACodecDevice *dev, bool solicited, uint32_t res
            __func__, wp, response, ex);
 
     d->rirb_count++;
-    if (d->rirb_count == d->rirb_cnt) {
+    if (d->rirb_count == intel_hda_rirb_limit(d)) {
         dprint(d, 2, "%s: rirb count reached (%d)\n", __func__, d->rirb_count);
         if (d->rirb_ctl & ICH6_RBCTL_IRQ_EN) {
             d->rirb_sts |= ICH6_RBSTS_IRQ;
@@ -393,6 +447,31 @@ static void intel_hda_response(HDACodecDevice *dev, bool solicited, uint32_t res
     }
 }
 
+static IntelHDAStream *intel_hda_find_stream(IntelHDAState *d, uint32_t stnr,
+                                             bool output)
+{
+    uint32_t s = output ? d->n_in : 0;
+    uint32_t end = output ? d->n_in + d->n_out : d->n_in;
+
+    for (; s < end; s++) {
+        /* a stopped descriptor may still hold the tag another one runs with */
+        if (stnr == ((d->st[s].ctl >> 20) & 0x0f) && (d->st[s].ctl & 0x02)) {
+            return &d->st[s];
+        }
+    }
+    return NULL;
+}
+
+static uint32_t intel_hda_stream_format(HDACodecDevice *dev, uint32_t stnr,
+                                        bool output)
+{
+    HDACodecBus *bus = HDA_BUS(dev->qdev.parent_bus);
+    IntelHDAState *d = container_of(bus, IntelHDAState, codecs);
+    IntelHDAStream *st = intel_hda_find_stream(d, stnr, output);
+
+    return st ? st->fmt : 0xffffffff;
+}
+
 static bool intel_hda_xfer(HDACodecDevice *dev, uint32_t stnr, bool output,
                            uint8_t *buf, uint32_t len)
 {
@@ -404,14 +483,8 @@ static bool intel_hda_xfer(HDACodecDevice *dev, uint32_t stnr, bool output,
     IntelHDAStream *st;
     bool irq = false;
 
-    st = output ? d->st + 4 : d->st;
-    for (s = 0; s < 4; s++) {
-        if (stnr == ((st[s].ctl >> 20) & 0x0f)) {
-            st = st + s;
-            break;
-        }
-    }
-    if (s == 4) {
+    st = intel_hda_find_stream(d, stnr, output);
+    if (st == NULL) {
         return false;
     }
     if (st->bpl == NULL) {
@@ -515,6 +588,48 @@ static void intel_hda_set_g_ctl(IntelHDAState *d, const IntelHDAReg *reg, uint32
 {
     if ((d->g_ctl & ICH6_GCTL_RESET) == 0) {
         device_cold_reset(DEVICE(d));
+    } else if (d->pch && !(old & ICH6_GCTL_RESET)) {
+        timer_mod(d->enum_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  HDA_CODEC_ENUM_NS);
+    }
+}
+
+static uint32_t intel_hda_codec_mask(IntelHDAState *d)
+{
+    uint32_t mask = 0;
+    BusChild *kid;
+
+    QTAILQ_FOREACH(kid, &d->codecs.qbus.children, sibling) {
+        mask |= 1 << HDA_CODEC_DEVICE(kid->child)->cad;
+    }
+    return mask;
+}
+
+/* the codecs have asked for their addresses, 25 frames after the link left reset */
+static void intel_hda_codecs_enumerated(void *opaque)
+{
+    IntelHDAState *d = opaque;
+
+    d->codecs_up = true;
+    d->state_sts |= intel_hda_codec_mask(d);
+    intel_hda_update_irq(d);
+}
+
+/* a read of a stream's position: the codecs move the streams in steps, so let them catch up with the clock first */
+static void intel_hda_get_lpib(IntelHDAState *d, const IntelHDAReg *reg)
+{
+    BusChild *kid;
+
+    if (!(d->st[reg->stream].ctl & 0x02)) {
+        return;
+    }
+    QTAILQ_FOREACH(kid, &d->codecs.qbus.children, sibling) {
+        HDACodecDevice *cdev = HDA_CODEC_DEVICE(kid->child);
+        HDACodecDeviceClass *cdc = HDA_CODEC_DEVICE_GET_CLASS(cdev);
+
+        if (cdc->sync) {
+            cdc->sync(cdev);
+        }
     }
 }
 
@@ -551,6 +666,14 @@ static void intel_hda_set_corb_ctl(IntelHDAState *d, const IntelHDAReg *reg, uin
     intel_hda_corb_run(d);
 }
 
+/* 256 entries are the only size there is */
+static void intel_hda_set_ring_size(IntelHDAState *d, const IntelHDAReg *reg,
+                                    uint32_t old)
+{
+    d->corb_size = 0x42;
+    d->rirb_size = 0x42;
+}
+
 static void intel_hda_set_rirb_wp(IntelHDAState *d, const IntelHDAReg *reg, uint32_t old)
 {
     if (d->rirb_wp & ICH6_RIRBWP_RST) {
@@ -578,7 +701,7 @@ static void intel_hda_set_ics(IntelHDAState *d, const IntelHDAReg *reg, uint32_t
 
 static void intel_hda_set_st_ctl(IntelHDAState *d, const IntelHDAReg *reg, uint32_t old)
 {
-    bool output = reg->stream >= 4;
+    bool output = reg->stream >= d->n_in;
     IntelHDAStream *st = d->st + reg->stream;
 
     if (st->ctl & 0x01) {
@@ -661,15 +784,15 @@ static const struct IntelHDAReg regtab[] = {
     [ ICH6_REG_INTCTL ] = {
         .name     = "INTCTL",
         .size     = 4,
-        .wmask    = 0xc00000ff,
+        .wmask    = 0xc000ffff,
         .offset   = offsetof(IntelHDAState, int_ctl),
         .whandler = intel_hda_set_int_ctl,
     },
     [ ICH6_REG_INTSTS ] = {
         .name     = "INTSTS",
         .size     = 4,
-        .wmask    = 0xc00000ff,
-        .wclear   = 0xc00000ff,
+        .wmask    = 0xc000ffff,
+        .wclear   = 0xc000ffff,
         .offset   = offsetof(IntelHDAState, int_sts),
     },
 
@@ -725,7 +848,9 @@ static const struct IntelHDAReg regtab[] = {
         .name     = "CORBSIZE",
         .size     = 1,
         .reset    = 0x42,
+        .wmask    = 0x03,
         .offset   = offsetof(IntelHDAState, corb_size),
+        .whandler = intel_hda_set_ring_size,
     },
     [ ICH6_REG_RIRBLBASE ] = {
         .name     = "RIRBLBASE",
@@ -770,7 +895,9 @@ static const struct IntelHDAReg regtab[] = {
         .name     = "RIRBSIZE",
         .size     = 1,
         .reset    = 0x42,
+        .wmask    = 0x03,
         .offset   = offsetof(IntelHDAState, rirb_size),
+        .whandler = intel_hda_set_ring_size,
     },
 
     [ ICH6_REG_DPLBASE ] = {
@@ -840,6 +967,7 @@ static const struct IntelHDAReg regtab[] = {
         .name     = _t stringify(_i) " LPIB",                         \
         .size     = 4,                                                \
         .offset   = offsetof(IntelHDAState, st[_i].lpib),             \
+        .rhandler = intel_hda_get_lpib,                               \
     },                                                                \
     [ ST_REG(_i, ICH6_REG_SD_CBL) ] = {                               \
         .stream   = _i,                                               \
@@ -893,6 +1021,16 @@ static const struct IntelHDAReg regtab[] = {
     HDA_STREAM("OUT", 6)
     HDA_STREAM("OUT", 7)
 
+    /* the PCH's: descriptors 0-6 are inputs there, 7-15 outputs */
+    HDA_STREAM("PCH", 8)
+    HDA_STREAM("PCH", 9)
+    HDA_STREAM("PCH", 10)
+    HDA_STREAM("PCH", 11)
+    HDA_STREAM("PCH", 12)
+    HDA_STREAM("PCH", 13)
+    HDA_STREAM("PCH", 14)
+    HDA_STREAM("PCH", 15)
+
 };
 
 static const IntelHDAReg *intel_hda_reg_find(IntelHDAState *d, hwaddr addr)
@@ -903,7 +1041,7 @@ static const IntelHDAReg *intel_hda_reg_find(IntelHDAState *d, hwaddr addr)
         goto noreg;
     }
     reg = regtab+addr;
-    if (reg->name == NULL) {
+    if (reg->name == NULL || reg->stream >= d->n_in + d->n_out) {
         goto noreg;
     }
     return reg;
@@ -992,6 +1130,9 @@ static uint32_t intel_hda_reg_read(IntelHDAState *d, const IntelHDAReg *reg,
     if (reg->offset == 0) {
         /* constant read-only register */
         ret = reg->reset;
+        if (d->pch && reg == regtab + ICH6_REG_GCAP) {
+            ret = d->n_out << 12 | d->n_in << 8 | 0x01;
+        }
     } else {
         addr = intel_hda_reg_addr(d, reg);
         ret = *addr;
@@ -1043,10 +1184,62 @@ static void intel_hda_regs_reset(IntelHDAState *d)
 
 /* --------------------------------------------------------------------- */
 
+/* the registers only the PCH's controller has */
+static bool intel_hda_pch_read(IntelHDAState *d, hwaddr addr, uint64_t *val)
+{
+    if (!d->pch) {
+        return false;
+    }
+    if (addr >= HDA_CML_DPIB && addr < HDA_CML_DPIB + 0x20 * HDA_MAX_STREAMS &&
+        (addr - HDA_CML_DPIB) % 0x20 == 0) {
+        uint32_t s = (addr - HDA_CML_DPIB) / 0x20;
+
+        *val = intel_hda_reg_read(d, regtab + ST_REG(s, ICH6_REG_SD_LPIB),
+                                  0xffffffff);
+        return true;
+    }
+    switch (addr) {
+    case HDA_CML_LLCH:
+        *val = HDA_CML_ML;
+        return true;
+    case HDA_CML_ML:            /* id 2, version 0, the last one */
+        *val = 2 << 16;
+        return true;
+    case HDA_CML_ML + 4:        /* MLCD: one link */
+        *val = 0;
+        return true;
+    case HDA_CML_ML_LCAP:       /* 6, 12 and 24 MHz */
+        *val = 0x7;
+        return true;
+    case HDA_CML_ML_LCTL:
+        *val = d->ml_lctl;
+        return true;
+    }
+    return false;
+}
+
+static bool intel_hda_pch_write(IntelHDAState *d, hwaddr addr, uint64_t val)
+{
+    if (!d->pch || addr != HDA_CML_ML_LCTL) {
+        return false;
+    }
+    /* the link's power follows the request at once */
+    d->ml_lctl = val & (HDA_CML_ML_LCTL_SPA | 0xf);
+    if (val & HDA_CML_ML_LCTL_SPA) {
+        d->ml_lctl |= HDA_CML_ML_LCTL_CPA;
+    }
+    return true;
+}
+
 static void intel_hda_mmio_write(void *opaque, hwaddr addr, uint64_t val,
                                  unsigned size)
 {
     IntelHDAState *d = opaque;
+
+    if (intel_hda_pch_write(d, addr, val)) {
+        return;
+    }
+
     const IntelHDAReg *reg = intel_hda_reg_find(d, addr);
 
     intel_hda_reg_write(d, reg, val, MAKE_64BIT_MASK(0, size * 8));
@@ -1055,8 +1248,13 @@ static void intel_hda_mmio_write(void *opaque, hwaddr addr, uint64_t val,
 static uint64_t intel_hda_mmio_read(void *opaque, hwaddr addr, unsigned size)
 {
     IntelHDAState *d = opaque;
-    const IntelHDAReg *reg = intel_hda_reg_find(d, addr);
+    const IntelHDAReg *reg;
+    uint64_t val;
 
+    if (intel_hda_pch_read(d, addr, &val)) {
+        return val & MAKE_64BIT_MASK(0, size * 8);
+    }
+    reg = intel_hda_reg_find(d, addr);
     return intel_hda_reg_read(d, reg, MAKE_64BIT_MASK(0, size * 8));
 }
 
@@ -1074,17 +1272,19 @@ static const MemoryRegionOps intel_hda_mmio_ops = {
 
 static void intel_hda_reset(DeviceState *dev)
 {
-    BusChild *kid;
     IntelHDAState *d = INTEL_HDA(dev);
-    HDACodecDevice *cdev;
 
     intel_hda_regs_reset(d);
     d->wall_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    d->rirb_count = 0;
 
-    QTAILQ_FOREACH(kid, &d->codecs.qbus.children, sibling) {
-        DeviceState *qdev = kid->child;
-        cdev = HDA_CODEC_DEVICE(qdev);
-        d->state_sts |= (1 << cdev->cad);
+    if (d->pch) {
+        /* STATESTS fills after the link has left reset */
+        timer_del(d->enum_timer);
+        d->codecs_up = false;
+        d->ml_lctl = HDA_CML_ML_LCTL_SPA | HDA_CML_ML_LCTL_CPA | 2;
+    } else {
+        d->state_sts |= intel_hda_codec_mask(d);
     }
     intel_hda_update_irq(d);
 }
@@ -1097,6 +1297,28 @@ static void intel_hda_realize(PCIDevice *pci, Error **errp)
     int ret;
 
     d->name = object_get_typename(OBJECT(d));
+
+    d->n_in = 4;
+    d->n_out = 4;
+    if (d->device_id) {
+        pci_config_set_device_id(conf, d->device_id);
+        if (d->device_id == HDA_CML_DEVICE_ID) {
+            d->pch = true;
+            d->n_in = 7;
+            d->n_out = 9;
+        }
+    }
+    if (d->revision != UINT32_MAX) {
+        pci_config_set_revision(conf, d->revision);
+    }
+    if (d->subsystem_vendor_id) {
+        pci_set_word(conf + PCI_SUBSYSTEM_VENDOR_ID, d->subsystem_vendor_id);
+    }
+    if (d->subsystem_device_id) {
+        pci_set_word(conf + PCI_SUBSYSTEM_ID, d->subsystem_device_id);
+    }
+    d->enum_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                 intel_hda_codecs_enumerated, d);
 
     pci_config_set_interrupt_pin(conf, 1);
 
@@ -1133,12 +1355,14 @@ static void intel_hda_realize(PCIDevice *pci, Error **errp)
 
     hda_codec_bus_init(DEVICE(pci), &d->codecs, sizeof(d->codecs),
                        intel_hda_response, intel_hda_xfer);
+    d->codecs.stream_format = intel_hda_stream_format;
 }
 
 static void intel_hda_exit(PCIDevice *pci)
 {
     IntelHDAState *d = INTEL_HDA(pci);
 
+    timer_free(d->enum_timer);
     msi_uninit(&d->pci);
 }
 
@@ -1168,6 +1392,27 @@ static const VMStateDescription vmstate_intel_hda_stream = {
         VMSTATE_UINT32(fmt, IntelHDAStream),
         VMSTATE_UINT32(bdlp_lbase, IntelHDAStream),
         VMSTATE_UINT32(bdlp_ubase, IntelHDAStream),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool intel_hda_pch_needed(void *opaque)
+{
+    IntelHDAState *d = opaque;
+
+    return d->pch;
+}
+
+static const VMStateDescription vmstate_intel_hda_pch = {
+    .name = "intel-hda/pch",
+    .version_id = 1,
+    .needed = intel_hda_pch_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_SUB_ARRAY(st, IntelHDAState, 8, 8, 0,
+                                 vmstate_intel_hda_stream, IntelHDAStream),
+        VMSTATE_UINT32(ml_lctl, IntelHDAState),
+        VMSTATE_BOOL(codecs_up, IntelHDAState),
+        VMSTATE_TIMER_PTR(enum_timer, IntelHDAState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -1205,15 +1450,19 @@ static const VMStateDescription vmstate_intel_hda = {
         VMSTATE_UINT32(icw, IntelHDAState),
         VMSTATE_UINT32(irr, IntelHDAState),
         VMSTATE_UINT32(ics, IntelHDAState),
-        VMSTATE_STRUCT_ARRAY(st, IntelHDAState, 8, 0,
-                             vmstate_intel_hda_stream,
-                             IntelHDAStream),
+        VMSTATE_STRUCT_SUB_ARRAY(st, IntelHDAState, 0, 8, 0,
+                                 vmstate_intel_hda_stream,
+                                 IntelHDAStream),
 
         /* additional state info */
         VMSTATE_UINT32(rirb_count, IntelHDAState),
         VMSTATE_INT64(wall_base_ns, IntelHDAState),
 
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_intel_hda_pch,
+        NULL
     }
 };
 
@@ -1221,6 +1470,13 @@ static const Property intel_hda_properties[] = {
     DEFINE_PROP_UINT32("debug", IntelHDAState, debug, 0),
     DEFINE_PROP_ON_OFF_AUTO("msi", IntelHDAState, msi, ON_OFF_AUTO_AUTO),
     DEFINE_PROP_BOOL("old_msi_addr", IntelHDAState, old_msi_addr, false),
+    /* 0x06c8: the Comet Lake PCH's controller, with its 7 + 9 streams */
+    DEFINE_PROP_UINT16("device-id", IntelHDAState, device_id, 0),
+    DEFINE_PROP_UINT32("revision", IntelHDAState, revision, UINT32_MAX),
+    DEFINE_PROP_UINT16("subsystem-vendor-id", IntelHDAState,
+                       subsystem_vendor_id, 0),
+    DEFINE_PROP_UINT16("subsystem-device-id", IntelHDAState,
+                       subsystem_device_id, 0),
 };
 
 static void intel_hda_class_init(ObjectClass *klass, const void *data)

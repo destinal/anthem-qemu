@@ -21,11 +21,15 @@ typedef bool (*hda_codec_xfer_func)(HDACodecDevice *dev,
                                     uint32_t stnr, bool output,
                                     uint8_t *buf, uint32_t len);
 
+typedef uint32_t (*hda_codec_stream_format_func)(HDACodecDevice *dev,
+                                                 uint32_t stnr, bool output);
+
 struct HDACodecBus {
     BusState qbus;
     uint32_t next_cad;
     hda_codec_response_func response;
     hda_codec_xfer_func xfer;
+    hda_codec_stream_format_func stream_format; /* optional */
 };
 
 struct HDACodecDeviceClass {
@@ -35,6 +39,8 @@ struct HDACodecDeviceClass {
     void (*exit)(HDACodecDevice *dev);
     void (*command)(HDACodecDevice *dev, uint32_t nid, uint32_t data);
     void (*stream)(HDACodecDevice *dev, uint32_t stnr, bool running, bool output);
+    /* optional: move the running streams up to the present */
+    void (*sync)(HDACodecDevice *dev);
 };
 
 struct HDACodecDevice {
@@ -50,6 +56,8 @@ HDACodecDevice *hda_codec_find(HDACodecBus *bus, uint32_t cad);
 void hda_codec_response(HDACodecDevice *dev, bool solicited, uint32_t response);
 bool hda_codec_xfer(HDACodecDevice *dev, uint32_t stnr, bool output,
                     uint8_t *buf, uint32_t len);
+uint32_t hda_codec_stream_format(HDACodecDevice *dev, uint32_t stnr,
+                                 bool output);
 
 /* --------------------------------------------------------------------- */
 
