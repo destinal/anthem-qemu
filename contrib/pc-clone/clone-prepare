@@ -147,7 +147,9 @@ def main():
     ap.add_argument("--c-states", action="store_true", help="keep the deep C-states in the tables")
     o = ap.parse_args()
     P, B = o.profile, o.bundle
-    iasl, acpiexec = os.environ.get("IASL", "iasl"), os.environ.get("ACPIEXEC", "acpiexec")
+    iasl, acpiexec = (shutil.which(os.environ.get(e, e.lower())) or die("%s of ACPICA is needed ($%s)" % (e.lower(), e))
+                      for e in ("IASL", "ACPIEXEC"))
+    iasl = os.path.abspath(iasl)
 
     if os.path.isdir(B):
         if os.listdir(B) and not os.path.exists(os.path.join(B, "clone.json")):
@@ -182,7 +184,8 @@ def main():
         open(aml, "wb").write(static[name])
     for name in [n for n in static if n.startswith(("DSDT", "SSDT"))]:
         aml = os.path.join(B, "dsl", name + ".aml")
-        r = subprocess.run([iasl, "-dl", aml], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        # iasl writes the path it is given into the file, and that has a user's name in it
+        r = subprocess.run([iasl, "-dl", name + ".aml"], cwd=os.path.join(B, "dsl"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         dsl = aml[:-4] + ".dsl"
         if not os.path.exists(dsl):
             die("iasl does not read %s:\n%s" % (name, r.stdout.decode("latin-1")[-600:]))
