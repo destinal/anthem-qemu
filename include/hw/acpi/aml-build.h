@@ -386,6 +386,8 @@ Aml *aml_dma(AmlDmaType typ, AmlDmaBusMaster bm, AmlTransferSize sz,
              uint8_t channel);
 Aml *aml_sleep(uint64_t msec);
 Aml *aml_i2c_serial_bus_device(uint16_t address, const char *resource_source);
+Aml *aml_i2c_serial_bus_device_speed(uint16_t address, uint32_t speed,
+                                     const char *resource_source);
 Aml *aml_error_device(void);
 
 /* Block AML object primitives */
