@@ -230,6 +230,12 @@ config IWL_9000
     depends on PCI
     select ANX_WIFI_AP
 
+config WCN6855
+    bool
+    default y if PCI_DEVICES
+    depends on PCI_EXPRESS && MSI_NONBROKEN
+    select ANX_WIFI_AP
+
 config YUKON_PCI_EXPRESS
     bool
     default y if PCI_DEVICES || PCIE_DEVICES
