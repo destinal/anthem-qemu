@@ -278,7 +278,7 @@ e1000e_cfg_support_virtio(bool support) "Virtio header supported: %d"
 # i219.c
 i219_phy_read(int addr, int page, int reg, uint16_t val) "PHY addr %d page %d reg %d -> 0x%04x"
 i219_phy_write(int addr, int page, int reg, uint16_t val) "PHY addr %d page %d reg %d <- 0x%04x"
-i219_mdic_error(int addr, int reg, bool powered, bool ulp, bool mac_smbus) "MDIC error: addr %d reg %d (PHY powered %d, ULP %d, MAC forced to SMBus %d)"
+i219_mdic_error(int addr, int reg, bool powered, bool ulp, bool mac_smbus) "MDIC error: addr %d reg %d (PHY powered %d, ULP or SMBus %d, MAC forced to SMBus %d)"
 i219_phy_reset(void) "PHY hardware reset"
 i219_lanphypc(bool high) "LANPHYPC %d"
 i219_ulp(bool on) "PHY ULP %d"

@@ -25,6 +25,16 @@
  * At reset the device is left as platform firmware leaves it: PHY powered,
  * configured and out of ULP, the interconnect in PCIe mode, link up.
  *
+ * The device-id also selects the two generations before Lynx Point, which
+ * have the same MAC and flash interface (BAR1) but their own PHYs and no ULP:
+ * the 82579LM/V (PCH2, Cougar/Panther Point, 0x1502/0x1503, "Lewisville"
+ * PHY) and the 82577LM/LC and 82578DM/DC (PCH, Ibex Peak, 0x10ea/0x10eb and
+ * 0x10ef/0x10f0). The 82577 and 82579 PHYs are register compatible with the
+ * I217's for what drivers use (EMI port, status 2 in register 26); the 82578
+ * is a Marvell-style PHY with its copper status in register 17. Without ULP,
+ * the only state in which their PHY ignores MDIO is the interconnect left in
+ * SMBus mode after Sx (`smbus=on`), which only a LANPHYPC power cycle clears.
+ *
  * Copyright (c) 2026 The Anathema authors
  *
  * Based on e1000e.c, which is
@@ -182,7 +192,28 @@ OBJECT_DECLARE_SIMPLE_TYPE(I219State, I219)
 #define I219_PHY_ID1        0x0154      /* the I217/I218/I219 PHY family */
 #define I219_PHY_ID2        0x00A0
 
-enum I219Gen { I219_LPT, I219_SPT };
+/* in order: code compares generations */
+enum I219Gen { I219_PCH, I219_PCH2, I219_LPT, I219_SPT };
+enum I219PhyType { I219_PHY_I217, I219_PHY_82577, I219_PHY_82578, I219_PHY_82579 };
+
+/* PHY identifiers (register 2, register 3 with the revision in bits 3:0) */
+#define I82577_PHY_ID1      0x0154
+#define I82577_PHY_ID2      0x0052      /* revision 2 */
+#define I82578_PHY_ID1      0x004D
+#define I82578_PHY_ID2      0xD041      /* revision 1 */
+#define I82579_PHY_ID1      0x0154
+#define I82579_PHY_ID2      0x0090
+
+/* 82578 (Marvell-style) copper registers at MDIO address 2 */
+#define I82578_PSSR         17          /* PHY specific status, BM_CS_STATUS */
+#define I82578_PSSR_FDX     0x2000
+#define I82578_PSSR_LINK    0x0400
+#define I82578_PSSR_RESOLVED 0x0800
+#define I82578_PSSR_1000    0x8000
+
+/* NVM word 0x19 bit 6: checksum valid (before Lynx Point; word 3 bit 0 after) */
+#define I219_NVM_INIT1_WORD 0x19
+#define I219_NVM_INIT1_VALID_CSUM 0x0040
 
 typedef struct I219Phy {
     uint16_t page;
@@ -196,6 +227,7 @@ typedef struct I219Phy {
     uint8_t emi_used;
     bool powered;                       /* LANPHYPC */
     bool ulp;
+    bool smbus;                         /* before LPT: interconnect left in SMBus mode */
 } I219Phy;
 
 struct I219State {
@@ -216,7 +248,9 @@ struct I219State {
     bool me;
     bool boot_ulp;
     bool flush_required;    /* test aid: report the SPT descriptor-ring hang */
+    bool boot_smbus;
     enum I219Gen gen;
+    enum I219PhyType phy_type;
 
     E1000ECore core;
     uint16_t phy0_defaults[E1000E_PHY_PAGE_SIZE];
@@ -260,7 +294,7 @@ static void i219_raise(I219State *s, uint32_t cause)
 
 static bool i219_phy_can_link(I219State *s)
 {
-    return s->phy.powered && !s->phy.ulp &&
+    return s->phy.powered && !s->phy.ulp && !s->phy.smbus &&
            !(s->core.phy[0][MII_BMCR] & MII_BMCR_PDOWN);
 }
 
@@ -339,6 +373,7 @@ static void i219_phy_defaults(I219State *s)
     *i219_hv(s, HV_PM_CTRL_PAGE, HV_PM_CTRL_REG) = HV_PM_CTRL_K1;
     *i219_hv(s, HV_PAGE_FIRST, 30) = 0x0b04;        /* HV_LED_CONFIG */
     p->ulp = false;
+    p->smbus = false;
 }
 
 static void i219_phy_hw_reset(I219State *s)
@@ -355,11 +390,19 @@ static bool i219_phy_in_smbus(I219State *s)
            (*i219_hv(s, CV_SMB_CTRL_PAGE, CV_SMB_CTRL_REG) & CV_SMB_FORCE_SMBUS);
 }
 
-/* MDIO only works when the MAC and PHY agree on the interconnect mode */
+/*
+ * MDIO only works when the MAC and PHY agree on the interconnect mode. Before
+ * Lynx Point the MAC cannot switch to SMBus (no CTRL_EXT.FORCE_SMBUS, no
+ * CV_SMB_CTRL in the PHY): a PHY left in SMBus mode is unreachable until
+ * LANPHYPC power cycles it.
+ */
 static bool i219_phy_reachable(I219State *s)
 {
     bool mac_smbus = s->core.mac[CTRL_EXT] & CTRL_EXT_FORCE_SMBUS;
 
+    if (s->gen < I219_LPT) {
+        return s->phy.powered && !s->phy.smbus;
+    }
     return s->phy.powered && mac_smbus == i219_phy_in_smbus(s);
 }
 
@@ -397,6 +440,32 @@ static uint16_t i219_phy_status2(I219State *s)
     return v;
 }
 
+/* the 82578's PHY specific status: link, speed and duplex resolved */
+static uint16_t i219_82578_pssr(I219State *s)
+{
+    if (!(s->core.phy[0][MII_BMSR] & MII_BMSR_LINK_ST)) {
+        return 0;
+    }
+    return I82578_PSSR_LINK | I82578_PSSR_RESOLVED | I82578_PSSR_1000 |
+           I82578_PSSR_FDX;
+}
+
+static uint16_t i219_phy_id(I219State *s, int reg)
+{
+    bool hi = reg == MII_PHYID1;
+
+    switch (s->phy_type) {
+    case I219_PHY_82577:
+        return hi ? I82577_PHY_ID1 : I82577_PHY_ID2;
+    case I219_PHY_82578:
+        return hi ? I82578_PHY_ID1 : I82578_PHY_ID2;
+    case I219_PHY_82579:
+        return hi ? I82579_PHY_ID1 : I82579_PHY_ID2;
+    default:
+        return hi ? I219_PHY_ID1 : I219_PHY_ID2;
+    }
+}
+
 static uint16_t i219_phy_read(I219State *s, int addr, int reg)
 {
     I219Phy *p = &s->phy;
@@ -406,14 +475,17 @@ static uint16_t i219_phy_read(I219State *s, int addr, int reg)
     if (reg < 16) {
         switch (reg) {
         case MII_PHYID1:
-            return I219_PHY_ID1;
         case MII_PHYID2:
-            return I219_PHY_ID2;
+            return i219_phy_id(s, reg);
         default:
             return s->core.phy[0][reg];
         }
     }
 
+    if (addr == PHY_ADDR_COPPER && s->phy_type == I219_PHY_82578) {
+        /* Marvell-style: 16 PSCR, 17 PSSR, 20 extended control, 29/30 debug port */
+        return reg == I82578_PSSR ? i219_82578_pssr(s) : p->copper[reg];
+    }
     if (addr == PHY_ADDR_COPPER) {
         switch (reg) {
         case EMI_DATA_REG:
@@ -499,6 +571,12 @@ static void i219_phy_write(I219State *s, int addr, int reg, uint16_t val)
         return;
     }
 
+    if (addr == PHY_ADDR_COPPER && s->phy_type == I219_PHY_82578) {
+        if (reg != I82578_PSSR) {
+            p->copper[reg] = val;
+        }
+        return;
+    }
     if (addr == PHY_ADDR_COPPER) {
         switch (reg) {
         case EMI_ADDR_REG:
@@ -542,7 +620,8 @@ static void i219_phy_write(I219State *s, int addr, int reg, uint16_t val)
         if (val & HV_OEM_RESTART_AN) {
             i219_restart_an(s);
         }
-    } else if (page == ULP_CONFIG1_PAGE && reg == ULP_CONFIG1_REG) {
+    } else if (page == ULP_CONFIG1_PAGE && reg == ULP_CONFIG1_REG &&
+               s->gen >= I219_LPT) {
         *r = val & ~ULP_START;
         if (val & ULP_START) {
             if (val & (ULP_STICKY | ULP_RESET_TO_SMBUS | ULP_INBAND_EXIT)) {
@@ -565,7 +644,8 @@ static void i219_set_mdic(I219State *s, uint32_t val)
               i219_phy_reachable(s);
 
     if (!ok) {
-        trace_i219_mdic_error(addr, reg, s->phy.powered, s->phy.ulp,
+        trace_i219_mdic_error(addr, reg, s->phy.powered,
+                              s->phy.ulp || s->phy.smbus,
                               !!(s->core.mac[CTRL_EXT] & CTRL_EXT_FORCE_SMBUS));
         val = (val & ~E1000_MDIC_DATA_MASK) | 0xffff | E1000_MDIC_ERROR;
     } else if (val & E1000_MDIC_OP_READ) {
@@ -589,7 +669,7 @@ static void i219_set_h2me(I219State *s, uint32_t val)
     uint32_t old = s->h2me;
 
     s->h2me = val;
-    if (!s->me) {
+    if (!s->me || s->gen < I219_LPT) {
         return;
     }
     if ((val & H2ME_ULP) && !(old & H2ME_ULP)) {
@@ -623,7 +703,7 @@ static void i219_set_kmrn(I219State *s, uint32_t val)
 
 static uint32_t i219_flash_region_base(I219State *s)
 {
-    return s->gen == I219_LPT ? (s->gfpreg & 0x1fff) << 12 : 0;
+    return s->gen < I219_SPT ? (s->gfpreg & 0x1fff) << 12 : 0;
 }
 
 static void i219_flash_cycle(I219State *s)
@@ -672,7 +752,7 @@ static uint32_t i219_flash_reg32(I219State *s, hwaddr off)
 {
     switch (off) {
     case FL_GFPREG:
-        return s->gen == I219_LPT ? s->gfpreg : 0;
+        return s->gen < I219_SPT ? s->gfpreg : 0;
     case FL_HSFSTS:
         return s->hsfsts | ((uint32_t)s->hsfctl << 16);
     case FL_FADDR:
@@ -750,6 +830,9 @@ static void i219_build_nvm(I219State *s, const uint8_t *macaddr)
     w[0x0d] = s->device_id;
     w[I219_NVM_SIG_WORD] = 0x8000 | 0x0045;     /* bank valid: bits 15:14 = 10b */
     w[0x1b] = 0x0001;           /* K1 enabled */
+    if (s->gen < I219_LPT) {
+        w[I219_NVM_INIT1_WORD] = I219_NVM_INIT1_VALID_CSUM;
+    }
     for (i = 0; i < I219_NVM_CSUM_WORD; i++) {
         sum += w[i];
     }
@@ -879,7 +962,7 @@ static void i219_set_ctrl(I219State *s, uint32_t val)
         trace_i219_lanphypc(true);
         s->phy.powered = true;
         i219_phy_defaults(s);
-        s->lpcd = true;
+        s->lpcd = s->gen >= I219_LPT;   /* drivers wait 50 ms on older parts */
         i219_restart_an(s);
     } else if ((val & E1000_CTRL_PHY_RST) && !(old & E1000_CTRL_PHY_RST)) {
         i219_phy_hw_reset(s);
@@ -1180,15 +1263,31 @@ static void i219_write_config(PCIDevice *pci_dev, uint32_t address,
     }
 }
 
-static bool i219_is_lpt(uint16_t id)
+static void i219_identify(I219State *s)
 {
-    switch (id) {
+    switch (s->device_id) {
+    case 0x10ea: case 0x10eb:                       /* 82577LM/LC */
+        s->gen = I219_PCH;
+        s->phy_type = I219_PHY_82577;
+        break;
+    case 0x10ef: case 0x10f0:                       /* 82578DM/DC */
+        s->gen = I219_PCH;
+        s->phy_type = I219_PHY_82578;
+        break;
+    case 0x1502: case 0x1503:                       /* 82579LM/V */
+        s->gen = I219_PCH2;
+        s->phy_type = I219_PHY_82579;
+        break;
     case 0x153a: case 0x153b:                       /* I217-LM/V */
     case 0x155a: case 0x1559:                       /* I218-LM/V */
     case 0x15a0: case 0x15a1: case 0x15a2: case 0x15a3:
-        return true;
+        s->gen = I219_LPT;
+        s->phy_type = I219_PHY_I217;
+        break;
     default:
-        return false;
+        s->gen = I219_SPT;
+        s->phy_type = I219_PHY_I217;
+        break;
     }
 }
 
@@ -1232,6 +1331,12 @@ static void i219_pch_reset(I219State *s)
         e1000x_update_regs_on_link_down(s->core.mac, s->core.phy[0]);
         s->core.phy[0][MII_BMSR] &= ~MII_BMSR_AN_COMP;
     }
+    if (s->boot_smbus) {
+        /* as after Sx on a part without ULP: the interconnect stayed in SMBus */
+        s->phy.smbus = true;
+        e1000x_update_regs_on_link_down(s->core.mac, s->core.phy[0]);
+        s->core.phy[0][MII_BMSR] &= ~MII_BMSR_AN_COMP;
+    }
 }
 
 static void i219_pci_realize(PCIDevice *pci_dev, Error **errp)
@@ -1243,7 +1348,17 @@ static void i219_pci_realize(PCIDevice *pci_dev, Error **errp)
     uint8_t *macaddr;
     int ret, i;
 
-    s->gen = i219_is_lpt(s->device_id) ? I219_LPT : I219_SPT;
+    i219_identify(s);
+    if (s->boot_ulp && s->gen < I219_LPT) {
+        error_setg(errp, "i219: ulp=on needs a Lynx Point or newer device-id; "
+                   "the 82577/82578/82579 have no ULP (see smbus=on)");
+        return;
+    }
+    if (s->boot_smbus && (s->gen >= I219_LPT || s->me)) {
+        error_setg(errp, "i219: smbus=on is for the 82577/82578/82579 with "
+                   "me=off (with an ME, firmware restores PCIe mode itself)");
+        return;
+    }
 
     pci_dev->config_write = i219_write_config;
     pci_dev->config_read = i219_read_config;
@@ -1258,7 +1373,7 @@ static void i219_pci_realize(PCIDevice *pci_dev, Error **errp)
                           "i219-mmio", I219_MMIO_SIZE);
     pci_register_bar(pci_dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
 
-    if (s->gen == I219_LPT) {
+    if (s->gen < I219_SPT) {
         memory_region_init_io(&s->flash_bar, OBJECT(s), &i219_flash_ops, s,
                               "i219-flash", I219_FLASH_SIZE);
         pci_register_bar(pci_dev, 1, PCI_BASE_ADDRESS_SPACE_MEMORY,
@@ -1384,8 +1499,8 @@ static const VMStateDescription i219_vmstate_intr_timer = {
 
 static const VMStateDescription i219_vmstate_phy = {
     .name = "i219-phy",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16(page, I219Phy),
         VMSTATE_UINT16_ARRAY(copper, I219Phy, 32),
@@ -1398,14 +1513,15 @@ static const VMStateDescription i219_vmstate_phy = {
         VMSTATE_UINT8(emi_used, I219Phy),
         VMSTATE_BOOL(powered, I219Phy),
         VMSTATE_BOOL(ulp, I219Phy),
+        VMSTATE_BOOL(smbus, I219Phy),
         VMSTATE_END_OF_LIST()
     }
 };
 
 static const VMStateDescription i219_vmstate = {
     .name = "i219",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .pre_save = i219_pre_save,
     .post_load = i219_post_load,
     .fields = (const VMStateField[]) {
@@ -1470,7 +1586,11 @@ static const VMStateDescription i219_vmstate = {
 
 static const Property i219_properties[] = {
     DEFINE_NIC_PROPERTIES(I219State, conf),
-    /* Cannon Point I219-LM; 0x156f (Sunrise Point), 0x153a (Lynx Point I217-LM) */
+    /*
+     * Cannon Point I219-LM; 0x156f (Sunrise Point), 0x153a (Lynx Point
+     * I217-LM), 0x1502/0x1503 (82579LM/V), 0x10ea/0x10eb (82577LM/LC),
+     * 0x10ef/0x10f0 (82578DM/DC)
+     */
     DEFINE_PROP_UINT16("device-id", I219State, device_id, 0x15bb),
     DEFINE_PROP_UINT8("revision", I219State, revision, 0x10),
     DEFINE_PROP_UINT16("subsys_ven", I219State, subsys_ven, PCI_VENDOR_ID_INTEL),
@@ -1480,6 +1600,8 @@ static const Property i219_properties[] = {
     /* start with the PHY in ULP, as after S5 with ULP armed */
     DEFINE_PROP_BOOL("ulp", I219State, boot_ulp, false),
     DEFINE_PROP_BOOL("x-flush-required", I219State, flush_required, false),
+    /* 82577/82578/82579, me=off: start with the interconnect in SMBus mode */
+    DEFINE_PROP_BOOL("smbus", I219State, boot_smbus, false),
 };
 
 static void i219_class_init(ObjectClass *class, const void *data)
@@ -1497,7 +1619,7 @@ static void i219_class_init(ObjectClass *class, const void *data)
 
     rc->phases.hold = i219_qdev_reset_hold;
 
-    dc->desc = "Intel I219-LM (PCH LAN)";
+    dc->desc = "Intel I219-LM (PCH LAN; I217/I218, 82579, 82577/82578 by device-id)";
     dc->vmsd = &i219_vmstate;
     device_class_set_props(dc, i219_properties);
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
