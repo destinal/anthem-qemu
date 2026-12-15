@@ -567,6 +567,17 @@ ethlite_pkt_lost(uint32_t rx_ctrl) "rx_ctrl:0x%" PRIx32
 ethlite_pkt_size_too_big(uint64_t size) "size:0x%" PRIx64
 ethlite_pkt_tx_size_too_big(uint64_t size) "size:0x%" PRIx64
 
+# yukon.c
+yukon_read(uint64_t addr, unsigned size, uint64_t val) "addr 0x%"PRIx64" size %u val 0x%"PRIx64
+yukon_write(uint64_t addr, unsigned size, uint64_t val) "addr 0x%"PRIx64" size %u val 0x%"PRIx64
+yukon_irq(uint32_t isr, uint32_t imsk, int masked, int level) "isr 0x%08x imsk 0x%08x masked %d level %d"
+yukon_link(int up, int speed, int fd) "up %d speed %d fd %d"
+yukon_phy_read(int page, int reg, uint16_t val) "page %d reg %d val 0x%04x"
+yukon_phy_write(int page, int reg, uint16_t val) "page %d reg %d val 0x%04x"
+yukon_status(uint32_t idx, uint32_t op, uint32_t status, uint32_t len) "idx %u op 0x%02x status 0x%08x len %u"
+yukon_tx_le(uint32_t idx, uint32_t op, uint32_t ctrl, uint32_t addr, uint32_t len) "idx %u op 0x%02x ctrl 0x%02x addr 0x%08x len %u"
+yukon_rx_le(uint32_t idx, uint32_t op, uint32_t addr, uint32_t len) "idx %u op 0x%02x addr 0x%08x len %u"
+
 # rtl8125.c
 rtl8125_mmio_read(uint64_t addr, unsigned size, uint64_t val) "addr 0x%"PRIx64" size %u val 0x%"PRIx64
 rtl8125_mmio_write(uint64_t addr, unsigned size, uint64_t val) "addr 0x%"PRIx64" size %u val 0x%"PRIx64

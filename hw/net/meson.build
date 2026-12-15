@@ -17,6 +17,7 @@ system_ss.add(when: 'CONFIG_IGB_PCI_EXPRESS', if_true: files('net_tx_pkt.c', 'ne
 system_ss.add(when: 'CONFIG_IGB_PCI_EXPRESS', if_true: files('igb.c', 'igbvf.c', 'igb_core.c'))
 system_ss.add(when: 'CONFIG_RTL8125_PCI_EXPRESS', if_true: files('rtl8125.c', 'net_tx_pkt.c'))
 system_ss.add(when: 'CONFIG_IGC_PCI_EXPRESS', if_true: files('igc.c', 'igc_core.c'))
+system_ss.add(when: 'CONFIG_YUKON_PCI_EXPRESS', if_true: files('yukon.c'))
 system_ss.add(when: 'CONFIG_I210_PCI_EXPRESS', if_true: files('i210.c'))
 system_ss.add(when: 'CONFIG_AQC107_PCI_EXPRESS', if_true: files('aqc107.c', 'net_tx_pkt.c', 'net_rx_pkt.c'))
 system_ss.add(when: 'CONFIG_BCM57766_PCI_EXPRESS', if_true: files('bcm57766.c'))

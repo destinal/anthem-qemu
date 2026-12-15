@@ -218,3 +218,8 @@ config IWL_AX200
     bool
     default y if PCI_DEVICES
     depends on PCI
+
+config YUKON_PCI_EXPRESS
+    bool
+    default y if PCI_DEVICES || PCIE_DEVICES
+    depends on PCI_EXPRESS && MSI_NONBROKEN
