@@ -9,6 +9,9 @@
  *   -audiodev wav,id=a0,path=out.wav
  *   -device intel-hda,id=hda,device-id=0x06c8 -device hda-alc1220,id=codec,bus=hda.0,audiodev=a0
  *
+ * The microphone and line jacks deliver nothing unless told to: input-rear-mic=host (or input-front-mic, input-line-in)
+ * records from the audiodev, so from the host's real microphone; tone: and file: are for tests.
+ *
  * What a listener at the plugged analog outputs hears goes to the audiodev.  tap=PREFIX also writes what leaves each
  * plugged output jack to PREFIX-<jack>.wav (32-bit float, at the converters' own rate), for measurements.
  *
@@ -2080,7 +2083,7 @@ static void alc_instance_init(Object *obj)
     for (int j = 0; j < N_JACKS; j++) {
         s->jack[j] = alc_jacks[j].plugged;
         if (j == J_REAR_MIC || j == J_FRONT_MIC || j == J_LINE_IN) {
-            alc_source_parse(&s->src[j], "host", &error_abort);
+            alc_source_parse(&s->src[j], "none", &error_abort);
         }
     }
 }
@@ -2180,7 +2183,7 @@ static void alc_class_init(ObjectClass *klass, const void *data)
             object_class_property_add(klass, in, "str", alc_input_get,
                                       alc_input_set, NULL, NULL);
             object_class_property_set_description(klass, in,
-                "none, host, tone:HZ[/HZ][@DBFS] or file:WAV");
+                "none (the default), host (the audiodev's microphone), tone:HZ[/HZ][@DBFS] or file:WAV");
         }
     }
     object_class_property_add_str(klass, "tap", alc_tap_get, alc_tap_set);
