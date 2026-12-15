@@ -35,6 +35,13 @@
 #define CSR_UCODE_DRV_GP2               0x060
 #define CSR_MBOX_SET_REG                0x088
 #define CSR_HW_RF_ID                    0x09c
+#define CSR_GIO_REG                     0x03c
+#define CSR_GIO_REG_VAL_L0S_DISABLED    BIT(1)
+#define CSR_GIO_CHICKEN_BITS            0x100
+#define CSR_GIO_CHICKEN_BITS_L1A_NO_L0S_RX BIT(23)
+#define CSR_DBG_HPET_MEM_REG            0x240
+#define CSR_DBG_HPET_MEM_REG_VAL        0xffff0000
+#define CSR_HW_IF_CONFIG_REG_HAP_WAKE   BIT(19)
 #define CSR_LTR_LONG_VAL_AD             0x0d4   /* discrete parts: the boot-time LTR; integrated ones use HPM_* */
 #define CSR_DBG_LINK_PWR_MGMT_REG       0x250
 #define CSR_MAC_ADDR0_OTP               0x380
@@ -67,6 +74,21 @@
 /* peripheral registers an integrated (CNVi) part's driver writes for the boot-time LTR (iwl-prph.h) */
 #define HPM_UMAC_LTR                    0xa03480
 #define HPM_MAC_LTR_CSR                 0xa0348c
+/* the 22000 driver masks peripheral addresses to 20 bits */
+#define PRPH(a)                         ((a) & 0xfffff)
+#define HPM_DEBUG                       0xa03440
+#define HPM_DEBUG_PERSISTENCE_BIT       BIT(12)
+#define PREG_PRPH_WPROT_22000           0xa04d00
+#define HPM_HIPM_GEN_CFG                0xa03458
+#define HPM_HIPM_GEN_CFG_CR_PG_EN       BIT(0)
+#define HPM_HIPM_GEN_CFG_CR_SLP_EN      BIT(1)
+#define HPM_HIPM_GEN_CFG_CR_FORCE_ACTIVE BIT(10)
+#define RFH_GEN_STATUS                  0xa09808
+#define RFH_GEN_STATUS_RXF_DMA_IDLE     0x80000000
+#define RFH_RXF_DMA_CFG                 0xa09820
+#define UREG_CHICK                      0xa05c00
+#define UREG_CHICK_MSIX_ENABLE          BIT(25)
+#define UREG_CPU_INIT_RUN               0xa05c44
 
 /* RX: free-buffer write index per queue */
 #define RFH_Q0_FRBDCB_WIDX_TRG          0x1c80
@@ -80,6 +102,9 @@
 #define CSR_MSIX_RX_IVAR(q)             (0x2880 + (q))
 #define CSR_MSIX_IVAR(i)                (0x2890 + (i))
 #define MSIX_HW_CAUSE_ALIVE             0
+#define MSIX_HW_CAUSE_CT_KILL           6
+#define MSIX_HW_CAUSE_RF_KILL           7
+#define MSIX_FH_CAUSE_FH_ERR            21
 #define MSIX_HW_CAUSE_SW_ERR            25      /* the firmware asserted (MSIX_HW_INT_CAUSES_REG_SW_ERR) */
 
 /* RX packets */
@@ -95,6 +120,7 @@
 /* context info control flags */
 #define CTXT_INFO_RB_CB_SIZE            0x00f0
 #define CTXT_INFO_RB_SIZE               0x1e00
+#define CTXT_INFO_TFD_FORMAT_LONG       0x0100
 
 /* command groups and ids */
 #define LEGACY_GROUP                    0x00
@@ -126,6 +152,8 @@
 #define SCD_QUEUE_CONFIG_CMD            0x17    /* DATA_PATH_GROUP */
 #define SEC_KEY_CMD                     0x18    /* DATA_PATH_GROUP */
 #define SESSION_PROTECTION_CMD          0x05    /* MAC_CONF_GROUP */
+#define MCC_CHUB_UPDATE_CMD             0xc9    /* the firmware learned the country */
+#define CT_KILL_NOTIFICATION            0xfe    /* PHY_OPS_GROUP */
 #define SOC_CONFIGURATION_CMD           0x01    /* SYSTEM_GROUP */
 #define SOC_CONFIG_CMD_FLAGS_DISCRETE   BIT(0)
 #define SOC_CONFIG_CMD_FLAGS_LOW_LATENCY BIT(1)
@@ -143,9 +171,11 @@
 #define TX_CMD_OFFLD_MH_SIZE_POS        8
 #define TX_CMD_OFFLD_MH_SIZE_MASK       0x1f
 #define TX_CMD_OFFLD_PAD                BIT(13)
+#define IWL_TX_FLAGS_CMD_RATE           BIT(0)
 #define IWL_TX_FLAGS_ENCRYPT_DIS        BIT(1)
 #define TX_STATUS_SUCCESS               0x01
 #define TX_STATUS_FAIL_LONG_LIMIT       0x83
+#define TX_STATUS_FAIL_DRAIN_FLOW       0x85
 #define IWL_MGMT_TID                    15
 #define ETH_TYPE_EAPOL                  0x888e
 #define FW_CTXT_ACTION_ADD              1
@@ -163,6 +193,7 @@
 
 /* SCAN_REQ_UMAC versions 14..17: uid, ooc priority, 36 bytes of general parameters, then the channel
  * parameters (flags, count, 2 bytes) and 8-byte channel entries (flags, channel number, ...) */
+#define SCAN_REQ_MAX_OUT_OFF            20      /* max_out_of_time[2], suspend_time[2] */
 #define SCAN_REQ_COUNT_OFF              45
 #define SCAN_REQ_CHANNELS_OFF           48
 #define SCAN_REQ_DIRECT_SSID_OFF        1132    /* probe_params.direct_scan[0] (v17 layout) */
