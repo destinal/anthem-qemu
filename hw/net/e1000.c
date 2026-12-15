@@ -38,6 +38,7 @@
 #include "qemu/iov.h"
 #include "qemu/module.h"
 #include "qemu/range.h"
+#include "qemu/log.h"
 
 #include "e1000_common.h"
 #include "e1000x_common.h"
@@ -88,6 +89,7 @@ struct E1000State_st {
     MemoryRegion io;
 
     uint32_t mac_reg[0x8000];
+    uint32_t ioaddr;    /* I/O BAR: the register IODATA reaches (not migrated) */
     uint16_t phy_reg[0x20];
     uint16_t eeprom_data[64];
 
@@ -1319,13 +1321,31 @@ static const MemoryRegionOps e1000_mmio_ops = {
     },
 };
 
+/*
+ * The I/O BAR is a window onto the registers: IOADDR (offset 0) holds a
+ * register offset, IODATA (offset 4) reads or writes that register. Drivers
+ * use it where a memory write cannot be acknowledged: Linux e1000 and OpenBSD
+ * em(4) issue the 82540/82541/82544/82545/82546 global reset (CTRL.RST)
+ * through it.
+ */
+#define E1000_IOADDR    0x00
+#define E1000_IODATA    0x04
+
 static uint64_t e1000_io_read(void *opaque, hwaddr addr,
                               unsigned size)
 {
     E1000State *s = opaque;
 
-    (void)s;
-    return 0;
+    switch (addr) {
+    case E1000_IOADDR:
+        return s->ioaddr;
+    case E1000_IODATA:
+        return e1000_mmio_read(s, s->ioaddr & 0x1fffc, 4);
+    default:
+        qemu_log_mask(LOG_GUEST_ERROR, "e1000: I/O read at reserved offset "
+                      "0x%" HWADDR_PRIx "\n", addr);
+        return 0;
+    }
 }
 
 static void e1000_io_write(void *opaque, hwaddr addr,
@@ -1333,13 +1353,28 @@ static void e1000_io_write(void *opaque, hwaddr addr,
 {
     E1000State *s = opaque;
 
-    (void)s;
+    switch (addr) {
+    case E1000_IOADDR:
+        s->ioaddr = val;
+        break;
+    case E1000_IODATA:
+        e1000_mmio_write(s, s->ioaddr & 0x1fffc, val, 4);
+        break;
+    default:
+        qemu_log_mask(LOG_GUEST_ERROR, "e1000: I/O write at reserved offset "
+                      "0x%" HWADDR_PRIx "\n", addr);
+        break;
+    }
 }
 
 static const MemoryRegionOps e1000_io_ops = {
     .read = e1000_io_read,
     .write = e1000_io_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
 };
 
 static bool is_version_1(void *opaque, int version_id)
