@@ -1529,9 +1529,11 @@ err:
 static void xhci_xfer_report(XHCITransfer *xfer)
 {
     uint32_t edtla = 0;
+    uint32_t td_residual = 0;
     unsigned int left;
     bool reported = 0;
     bool shortpkt = 0;
+    bool short_isp = 0;
     XHCIEvent event = {ER_TRANSFER, CC_SUCCESS};
     XHCIState *xhci = xfer->epctx->xhci;
     int i;
@@ -1541,6 +1543,7 @@ static void xhci_xfer_report(XHCITransfer *xfer)
     for (i = 0; i < xfer->trb_count; i++) {
         XHCITRB *trb = &xfer->trbs[i];
         unsigned int chunk = 0;
+        bool late_ioc;
 
         switch (TRB_TYPE(*trb)) {
         case TR_SETUP:
@@ -1561,19 +1564,41 @@ static void xhci_xfer_report(XHCITransfer *xfer)
             }
             left -= chunk;
             edtla += chunk;
+            if (shortpkt) {
+                td_residual += (trb->status & 0x1ffff) - chunk;
+            }
             break;
         case TR_STATUS:
             reported = 0;
             shortpkt = 0;
+            short_isp = 0;
             break;
         }
 
-        if (!reported && ((trb->control & TRB_TR_IOC) ||
-                          (shortpkt && (trb->control & TRB_TR_ISP)) ||
-                          (xfer->status != CC_SUCCESS && left == 0))) {
+        /*
+         * xHCI 1.0 (4.10.1.1): after a Short Packet event for a TRB with
+         * ISP, the TD's later IOC TRB still gets its own event. Linux takes
+         * the first event and drops this one (XHCI_SPURIOUS_SUCCESS, set for
+         * every 1.0 host); macOS waits for it and never completes the TD
+         * without it (bulk-in TDs of several TRBs, the first with ISP).
+         */
+        late_ioc = reported && short_isp && (trb->control & TRB_TR_IOC);
+
+        if (late_ioc ||
+            (!reported && ((trb->control & TRB_TR_IOC) ||
+                           (shortpkt && (trb->control & TRB_TR_ISP)) ||
+                           (xfer->status != CC_SUCCESS && left == 0)))) {
             event.slotid = xfer->epctx->slotid;
             event.epid = xfer->epctx->epid;
             event.length = (trb->status & 0x1ffff) - chunk;
+            if (late_ioc) {
+                /*
+                 * The residual of the whole TD: the bytes of the TRBs before
+                 * this one, plus this TRB's length, minus it, is what was
+                 * transferred.
+                 */
+                event.length = td_residual;
+            }
             event.flags = 0;
             event.ptr = trb->addr;
             if (xfer->status == CC_SUCCESS) {
@@ -1589,6 +1614,7 @@ static void xhci_xfer_report(XHCITransfer *xfer)
                 edtla = 0;
             }
             xhci_event(xhci, &event, TRB_INTR(*trb));
+            short_isp = !late_ioc && shortpkt && !(trb->control & TRB_TR_IOC);
             reported = 1;
             if (xfer->status != CC_SUCCESS) {
                 return;
@@ -1599,6 +1625,7 @@ static void xhci_xfer_report(XHCITransfer *xfer)
         case TR_SETUP:
             reported = 0;
             shortpkt = 0;
+            short_isp = 0;
             break;
         }
 
