@@ -214,10 +214,33 @@ config CAN_FLEXCAN
     depends on IMX
     select CAN_BUS
 
+# the simulated access points behind the Wi-Fi models (hw/net/anx_wifi_ap.c)
+config ANX_WIFI_AP
+    bool
+
 config IWL_AX200
     bool
     default y if PCI_DEVICES
     depends on PCI
+    select ANX_WIFI_AP
+
+config IWL_9000
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+    select ANX_WIFI_AP
+
+config WCN6855
+    bool
+    default y if PCI_DEVICES
+    depends on PCI_EXPRESS && MSI_NONBROKEN
+    select ANX_WIFI_AP
+
+config MT7921
+    bool
+    default y if PCI_DEVICES
+    depends on PCI && MSI_NONBROKEN
+    select ANX_WIFI_AP
 
 config YUKON_PCI_EXPRESS
     bool

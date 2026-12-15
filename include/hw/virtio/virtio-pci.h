@@ -39,6 +39,7 @@ enum {
     VIRTIO_PCI_FLAG_AER_BIT,
     VIRTIO_PCI_FLAG_ATS_PAGE_ALIGNED_BIT,
     VIRTIO_PCI_FLAG_PM_NO_SOFT_RESET_BIT,
+    VIRTIO_PCI_FLAG_KEEP_ON_WAKEUP_BIT,
 };
 
 /* Need to activate work-arounds for buggy guests at vmstate load. */
@@ -63,6 +64,9 @@ enum {
 /* Init The No_Soft_Reset bit of Power Management */
 #define VIRTIO_PCI_FLAG_PM_NO_SOFT_RESET \
   (1 << VIRTIO_PCI_FLAG_PM_NO_SOFT_RESET_BIT)
+
+/* Keep the device's state over S3 */
+#define VIRTIO_PCI_FLAG_KEEP_ON_WAKEUP (1 << VIRTIO_PCI_FLAG_KEEP_ON_WAKEUP_BIT)
 
 /* Init Function Level Reset capability */
 #define VIRTIO_PCI_FLAG_INIT_FLR (1 << VIRTIO_PCI_FLAG_INIT_FLR_BIT)

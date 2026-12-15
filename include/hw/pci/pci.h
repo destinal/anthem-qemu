@@ -231,6 +231,9 @@ enum {
     QEMU_PCI_CAP_PM = (1 << QEMU_PCI_CAP_PM_BITNR),
 #define QEMU_PCI_SKIP_RESET_ON_CPR_BITNR 15
     QEMU_PCI_SKIP_RESET_ON_CPR = (1 << QEMU_PCI_SKIP_RESET_ON_CPR_BITNR),
+    /* Not powered off in S3: the device and its configuration space keep their state */
+#define QEMU_PCI_KEEP_ON_WAKEUP_BITNR 16
+    QEMU_PCI_KEEP_ON_WAKEUP = (1 << QEMU_PCI_KEEP_ON_WAKEUP_BITNR),
 };
 
 typedef struct PCIINTxRoute {

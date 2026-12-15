@@ -617,6 +617,11 @@ static void pcibus_reset_hold(Object *obj, ResetType type)
 
     for (i = 0; i < ARRAY_SIZE(bus->devices); ++i) {
         if (bus->devices[i]) {
+            if (type == RESET_TYPE_WAKEUP &&
+                (bus->devices[i]->cap_present & QEMU_PCI_KEEP_ON_WAKEUP)) {
+                pci_device_deassert_intx(bus->devices[i]);
+                continue;
+            }
             pci_do_device_reset(bus->devices[i]);
         }
     }
