@@ -35,6 +35,18 @@
  * the only state in which their PHY ignores MDIO is the interconnect left in
  * SMBus mode after Sx (`smbus=on`), which only a LANPHYPC power cycle clears.
  *
+ * The device-id also selects the I219 generations after Cannon/Comet Point,
+ * which keep Sunrise Point's MAC, PHY and flash but need workaround bits
+ * that their drivers set (Linux e1000e's ich8lan.c, OpenBSD em(4)'s
+ * if_em_hw.c): Tiger Point (TGP) and later must not gate the DMA clock
+ * (FFLT_DBG bit 12, a packet-loss erratum); Meteor Point (MTP) and later move
+ * the Kumeran K1 power-down state to P1 (FEXTNVM12) and lengthen the PHY's K1
+ * exit timeout (PHY page 770 register 21); Panther Point (PTP) and later come
+ * out of reset with dynamic power gating on (CTRL_EXT.DPG_EN), which drivers
+ * turn off. The model does nothing with these bits, so it checks them
+ * instead: when a driver enables receive with a generation's bit not set, it
+ * says so as a guest error, once per MAC reset.
+ *
  * Copyright (c) 2026 The Anathema authors
  *
  * Based on e1000e.c, which is
@@ -103,6 +115,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(I219State, I219)
 #define I219_FEXTNVM11      0x05BBC
 #define I219_FEXTNVM12      0x05BC0
 #define I219_FFLT_DBG       0x05F04
+#define FFLT_DBG_DONT_GATE_WAKE_DMA_CLK  0x1000      /* TGP+ */
+#define FEXTNVM12_PHYPD_CTRL_MASK        0x00C00000  /* MTP+: K1 power-down state */
+#define FEXTNVM12_PHYPD_CTRL_P1          0x00800000
+#define PHY_TIMEOUTS_PAGE   770         /* MTP+: register 21, K1 exit timeout in bits 11:6 */
+#define PHY_TIMEOUTS_REG    21
+#define PHY_TIMEOUTS_K1_EXIT_MASK        0x0FC0
+#define PHY_TIMEOUTS_K1_EXIT_WANT        0x0F00
 #define I219_FCRTV_PCH      0x05F40
 #define I219_PCH_RAICC0     0x05F50
 #define I219_FLASH_BASE     0x0E000     /* SPT+: GbE flash registers in BAR0 */
@@ -114,6 +133,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(I219State, I219)
 #define CTRL_LANPHYPC_OVERRIDE  0x00010000
 #define CTRL_LANPHYPC_VALUE     0x00020000
 #define CTRL_EXT_LPCD           0x00000004
+#define CTRL_EXT_DPG_EN         0x00000008  /* PTP+: dynamic power gating, 1 at reset */
 #define CTRL_EXT_FORCE_SMBUS    0x00000800
 
 #define FWSM_RSPCIPHY       0x00000040
@@ -193,7 +213,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(I219State, I219)
 #define I219_PHY_ID2        0x00A0
 
 /* in order: code compares generations */
-enum I219Gen { I219_PCH, I219_PCH2, I219_LPT, I219_SPT };
+/* in order: comparisons like gen >= I219_SPT mean "Sunrise Point or later" */
+enum I219Gen { I219_PCH, I219_PCH2, I219_LPT, I219_SPT, I219_TGP, I219_ADP, I219_MTP, I219_PTP };
 enum I219PhyType { I219_PHY_I217, I219_PHY_82577, I219_PHY_82578, I219_PHY_82579 };
 
 /* PHY identifiers (register 2, register 3 with the revision in bits 3:0) */
@@ -259,6 +280,7 @@ struct I219State {
     uint32_t fextnvm[13];
     uint32_t phy_ctrl, iosfpc, ltrv, pbeccsts, kabgtxd, exfwsm;
     uint32_t fflt_dbg, fcrtv_pch, raicc;
+    bool gen_checked;                   /* the TGP+ workaround bits were looked at since the last MAC reset */
     uint32_t strap;
     uint32_t fwsm, h2me;
     uint32_t kmrn_latch;
@@ -894,7 +916,7 @@ static uint32_t i219_reg_read(I219State *s, hwaddr off)
 {
     uint32_t *p;
 
-    if (s->gen == I219_SPT && off >= I219_FLASH_BASE &&
+    if (s->gen >= I219_SPT && off >= I219_FLASH_BASE &&
         off < I219_FLASH_BASE + I219_FLASH_REGS) {
         return i219_flash_reg32(s, off - I219_FLASH_BASE);
     }
@@ -927,6 +949,56 @@ static uint32_t i219_reg_read(I219State *s, hwaddr off)
     }
 }
 
+/*
+ * The MAC's own reset value of CTRL_EXT, on top of the 82574's: Panther Point
+ * and later come out of reset with dynamic power gating on.
+ */
+static void i219_ctrl_ext_reset(I219State *s)
+{
+    if (s->gen >= I219_PTP) {
+        s->core.mac[CTRL_EXT] |= CTRL_EXT_DPG_EN;
+    }
+    s->gen_checked = false;
+}
+
+/*
+ * A driver enables receive: by then it should have set the workaround bits its
+ * generation needs (see the top of this file). Said once per MAC reset.
+ */
+static void i219_check_gen_bits(I219State *s)
+{
+    uint16_t timeouts;
+
+    if (s->gen_checked || s->gen < I219_TGP) {
+        return;
+    }
+    s->gen_checked = true;
+    if (!(s->fflt_dbg & FFLT_DBG_DONT_GATE_WAKE_DMA_CLK)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "i219: receive enabled with FFLT_DBG "
+                      "bit 12 clear: Tiger Point and later lose packets "
+                      "when the DMA clock is gated\n");
+    }
+    if (s->gen >= I219_MTP) {
+        if ((s->fextnvm[12] & FEXTNVM12_PHYPD_CTRL_MASK) !=
+            FEXTNVM12_PHYPD_CTRL_P1) {
+            qemu_log_mask(LOG_GUEST_ERROR, "i219: receive enabled with "
+                          "FEXTNVM12 K1 power-down state 0x%x, not P1\n",
+                          (s->fextnvm[12] & FEXTNVM12_PHYPD_CTRL_MASK) >> 22);
+        }
+        timeouts = s->phy.hv[PHY_TIMEOUTS_PAGE - HV_PAGE_FIRST][PHY_TIMEOUTS_REG];
+        if ((timeouts & PHY_TIMEOUTS_K1_EXIT_MASK) != PHY_TIMEOUTS_K1_EXIT_WANT) {
+            qemu_log_mask(LOG_GUEST_ERROR, "i219: receive enabled with the "
+                          "PHY's K1 exit timeout (770_21) 0x%x, not 0x%x\n",
+                          timeouts & PHY_TIMEOUTS_K1_EXIT_MASK,
+                          PHY_TIMEOUTS_K1_EXIT_WANT);
+        }
+    }
+    if (s->gen >= I219_PTP && (s->core.mac[CTRL_EXT] & CTRL_EXT_DPG_EN)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "i219: receive enabled with "
+                      "CTRL_EXT.DPG_EN still set (dynamic power gating)\n");
+    }
+}
+
 static void i219_set_ctrl(I219State *s, uint32_t val)
 {
     uint32_t old = s->core.mac[CTRL];
@@ -946,6 +1018,7 @@ static void i219_set_ctrl(I219State *s, uint32_t val)
         e1000e_core_write(&s->core, E1000_CTRL, val, 4);
         memcpy(s->core.phy[0], phy0, sizeof(phy0));
         memset(s->mta, 0, sizeof(s->mta));
+        i219_ctrl_ext_reset(s);
         s->lan_init_done = true;
         s->hang_reported = s->hang_flushed = false;
         old = 0;
@@ -1001,7 +1074,7 @@ static void i219_reg_write(I219State *s, hwaddr off, uint32_t val)
 {
     uint32_t *p;
 
-    if (s->gen == I219_SPT && off >= I219_FLASH_BASE &&
+    if (s->gen >= I219_SPT && off >= I219_FLASH_BASE &&
         off < I219_FLASH_BASE + I219_FLASH_REGS) {
         i219_flash_write(s, off - I219_FLASH_BASE, val, 4);
         return;
@@ -1039,6 +1112,12 @@ static void i219_reg_write(I219State *s, hwaddr off, uint32_t val)
     case E1000_IMS:
         i219_set_ims(s, val);
         break;
+    case E1000_RCTL:
+        if (val & E1000_RCTL_EN) {
+            i219_check_gen_bits(s);
+        }
+        e1000e_core_write(&s->core, off, val, 4);
+        break;
     case E1000_TDT:
         if (s->hang_reported) {
             s->hang_flushed = true;     /* the driver's flush descriptor */
@@ -1065,7 +1144,7 @@ static uint64_t i219_mmio_read(void *opaque, hwaddr addr, unsigned size)
     I219State *s = opaque;
     uint32_t v;
 
-    if (s->gen == I219_SPT && addr >= I219_FLASH_BASE &&
+    if (s->gen >= I219_SPT && addr >= I219_FLASH_BASE &&
         addr < I219_FLASH_BASE + I219_FLASH_REGS) {
         return i219_flash_read(s, addr - I219_FLASH_BASE, size);
     }
@@ -1083,7 +1162,7 @@ static void i219_mmio_write(void *opaque, hwaddr addr, uint64_t val,
     uint32_t mask;
     uint32_t *p;
 
-    if (s->gen == I219_SPT && addr >= I219_FLASH_BASE &&
+    if (s->gen >= I219_SPT && addr >= I219_FLASH_BASE &&
         addr < I219_FLASH_BASE + I219_FLASH_REGS) {
         i219_flash_write(s, addr - I219_FLASH_BASE, val, size);
         return;
@@ -1241,7 +1320,7 @@ static uint32_t i219_read_config(PCIDevice *pci_dev, uint32_t address, int len)
     I219State *s = I219(pci_dev);
     uint32_t val = pci_default_read_config(pci_dev, address, len);
 
-    if (s->flush_required && s->gen == I219_SPT &&
+    if (s->flush_required && s->gen >= I219_SPT &&
         ranges_overlap(address, len, I219_DESC_RING_STATUS + 1, 1) &&
         s->core.mac[TDLEN] && !s->hang_flushed) {
         s->hang_reported = true;
@@ -1284,12 +1363,35 @@ static void i219_identify(I219State *s)
         s->gen = I219_LPT;
         s->phy_type = I219_PHY_I217;
         break;
-    default:
+    case 0x15fb: case 0x15fc: case 0x15f9: case 0x15fa:  /* I219 (Tiger Point) */
+    case 0x15f4: case 0x15f5:
+        s->gen = I219_TGP;
+        s->phy_type = I219_PHY_I217;
+        break;
+    case 0x1a1e: case 0x1a1f: case 0x1a1c: case 0x1a1d:  /* I219 (Alder Point) */
+    case 0x0dc7: case 0x0dc8: case 0x0dc5: case 0x0dc6:  /* (Raptor Point) */
+    case 0x550c: case 0x550d:   /* Linux: Alder Point; OpenBSD em(4) counts them as Meteor Point */
+        s->gen = I219_ADP;
+        s->phy_type = I219_PHY_I217;
+        break;
+    case 0x550a: case 0x550b:                       /* I219 (Meteor Point) */
+    case 0x550e: case 0x550f: case 0x5510: case 0x5511:  /* (Lunar Lake) */
+    case 0x57a0: case 0x57a1:                       /* (Arrow Lake) */
+        s->gen = I219_MTP;
+        s->phy_type = I219_PHY_I217;
+        break;
+    case 0x57b3: case 0x57b4: case 0x57b7: case 0x57b8:  /* I219 (Panther Lake, Wildcat Lake) */
+    case 0x57b9: case 0x57ba:                       /* (Nova Lake) */
+        s->gen = I219_PTP;
+        s->phy_type = I219_PHY_I217;
+        break;
+    default:                    /* Sunrise Point, Cannon Point, Comet Point */
         s->gen = I219_SPT;
         s->phy_type = I219_PHY_I217;
         break;
     }
 }
+
 
 static void i219_pch_reset(I219State *s)
 {
@@ -1442,6 +1544,7 @@ static void i219_qdev_reset_hold(Object *obj, ResetType type)
     s->core.mac[VET] = ETH_P_VLAN;
     memcpy(s->phy0_defaults, s->core.phy[0], sizeof(s->phy0_defaults));
     i219_pch_reset(s);
+    i219_ctrl_ext_reset(s);
 }
 
 static int i219_pre_save(void *opaque)
@@ -1589,7 +1692,9 @@ static const Property i219_properties[] = {
     /*
      * Cannon Point I219-LM; 0x156f (Sunrise Point), 0x153a (Lynx Point
      * I217-LM), 0x1502/0x1503 (82579LM/V), 0x10ea/0x10eb (82577LM/LC),
-     * 0x10ef/0x10f0 (82578DM/DC)
+     * 0x10ef/0x10f0 (82578DM/DC); 0x15fb (Tiger Point), 0x1a1e (Alder
+     * Point), 0x550a (Meteor Point), 0x57b3 (Panther Point) and the rest of
+     * their IDs (i219_identify)
      */
     DEFINE_PROP_UINT16("device-id", I219State, device_id, 0x15bb),
     DEFINE_PROP_UINT8("revision", I219State, revision, 0x10),
@@ -1619,7 +1724,7 @@ static void i219_class_init(ObjectClass *class, const void *data)
 
     rc->phases.hold = i219_qdev_reset_hold;
 
-    dc->desc = "Intel I219-LM (PCH LAN; I217/I218, 82579, 82577/82578 by device-id)";
+    dc->desc = "Intel I219-LM (PCH LAN; I217/I218, 82579, 82577/82578, I219 up to Panther Point by device-id)";
     dc->vmsd = &i219_vmstate;
     device_class_set_props(dc, i219_properties);
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
