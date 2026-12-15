@@ -2387,6 +2387,16 @@ static void virtio_pci_bus_reset_hold(Object *obj, ResetType type)
         return;
     }
 
+    /*
+     * A guest whose driver does not set its device up again after S3 (macOS's
+     * AppleVirtIO: a Mac never powers a virtual device off) can be given
+     * devices that are not powered off either.
+     */
+    if (type == RESET_TYPE_WAKEUP &&
+        (dev->cap_present & QEMU_PCI_KEEP_ON_WAKEUP)) {
+        return;
+    }
+
     virtio_pci_reset(qdev);
 
     if (pci_is_express(dev)) {
@@ -2413,6 +2423,8 @@ static const Property virtio_pci_properties[] = {
                     VIRTIO_PCI_FLAG_PM_NO_SOFT_RESET_BIT, false),
     DEFINE_PROP_BIT("x-pcie-flr-init", VirtIOPCIProxy, flags,
                     VIRTIO_PCI_FLAG_INIT_FLR_BIT, true),
+    DEFINE_PROP_BIT("keep-on-wakeup", VirtIOPCIProxy, flags,
+                    VIRTIO_PCI_FLAG_KEEP_ON_WAKEUP_BIT, false),
     DEFINE_PROP_BIT("aer", VirtIOPCIProxy, flags,
                     VIRTIO_PCI_FLAG_AER_BIT, false),
 };
@@ -2425,6 +2437,9 @@ static void virtio_pci_dc_realize(DeviceState *qdev, Error **errp)
 
     if (virtio_pci_modern(proxy)) {
         pci_dev->cap_present |= QEMU_PCI_CAP_EXPRESS;
+    }
+    if (proxy->flags & VIRTIO_PCI_FLAG_KEEP_ON_WAKEUP) {
+        pci_dev->cap_present |= QEMU_PCI_KEEP_ON_WAKEUP;
     }
 
     vpciklass->parent_dc_realize(qdev, errp);
