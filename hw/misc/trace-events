@@ -442,3 +442,7 @@ iommu_testdev_dma_read(uint64_t gva, uint32_t len) "gva=0x%" PRIx64 " len=%u"
 iommu_testdev_dma_verify(uint32_t expected, uint32_t actual) "expected=0x%x actual=0x%x"
 iommu_testdev_dma_result(uint32_t result) "DMA completed result=0x%x"
 iommu_testdev_dma_armed(bool armed) "armed=%d"
+
+# pci-recorded-stub.c
+pci_recorded_stub_read(unsigned dev, unsigned fn, int bar, uint64_t addr, unsigned size, uint64_t val) "%02x.%x BAR%d +0x%" PRIx64 " size %u -> 0x%" PRIx64
+pci_recorded_stub_write(unsigned dev, unsigned fn, int bar, uint64_t addr, unsigned size, uint64_t val) "%02x.%x BAR%d +0x%" PRIx64 " size %u <- 0x%" PRIx64

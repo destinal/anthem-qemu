@@ -165,6 +165,14 @@ static void pc_q35_init(MachineState *machine)
         lowmem = 0xb0000000;
     }
 
+    /*
+     * A limit between the two is kept exactly: pc-clone needs the low RAM to
+     * end where the cloned machine's does.
+     */
+    if (pcms->max_ram_below_4g > 0x80000000 && pcms->max_ram_below_4g < 0xb0000000) {
+        lowmem = pcms->max_ram_below_4g;
+    }
+
     /* Handle the machine opt max-ram-below-4g.  It is basically doing
      * min(qemu limit, user limit).
      */

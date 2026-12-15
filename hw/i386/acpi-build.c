@@ -62,6 +62,8 @@
 #include "hw/acpi/pcihp.h"
 #include "hw/i386/fw_cfg.h"
 #include "hw/i386/pc.h"
+#include "hw/i386/pc-clone.h"
+#include "hw/pci/pci_identity.h"
 #include "hw/pci/pci_bus.h"
 #include "hw/pci-host/i440fx.h"
 #include "hw/pci-host/q35.h"
@@ -2027,6 +2029,7 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
     GArray *tables_blob = tables->table_data;
     AcpiSlicOem slic_oem = { .id = NULL, .table_id = NULL };
     Object *vmgenid_dev, *vmclock_dev;
+    PCCloneState *clone;
     char *oem_id;
     char *oem_table_id;
 
@@ -2055,6 +2058,12 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
                              ACPI_BUILD_TABLE_FILE, tables_blob,
                              64 /* Ensure FACS is aligned */,
                              false /* high memory */);
+
+    /* a cloned machine shows its own tables, none of ours */
+    clone = pc_clone_find();
+    if (clone && pc_clone_build_acpi(clone, table_offsets, tables_blob, tables->linker)) {
+        goto user_tables;
+    }
 
     /*
      * FACS is pointed to by FADT.
@@ -2178,6 +2187,7 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
                         x86ms->oem_table_id, pm.tco_io_base);
     }
 
+user_tables:
     /* Add tables supplied by user (if any) */
     for (u = acpi_table_first(); u; u = acpi_table_next(u)) {
         unsigned len = acpi_table_len(u);
@@ -2236,6 +2246,9 @@ static void acpi_build_update(void *build_opaque)
 {
     AcpiBuildState *build_state = build_opaque;
     AcpiBuildTables tables;
+
+    /* the firmware reads the tables: devices with a late identity show it */
+    pci_identity_firmware_done();
 
     /* No state to update or already patched? Nothing to do. */
     if (!build_state || build_state->patched) {

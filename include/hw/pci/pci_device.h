@@ -187,6 +187,10 @@ struct PCIDevice {
     uint32_t max_bounce_buffer_size;
 
     char *sriov_pf;
+
+    /* config space dump whose identity the device answers with, and whether only after the firmware (pci_identity.h) */
+    char *identity;
+    bool identity_late;
 };
 
 static inline int pci_intx(PCIDevice *pci_dev)

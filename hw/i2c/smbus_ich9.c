@@ -127,10 +127,9 @@ static void ich9_smb_class_init(ObjectClass *klass, const void *data)
     k->realize = ich9_smbus_realize;
     k->config_write = ich9_smbus_write_config;
     /*
-     * Reason: part of ICH9 southbridge, needs to be wired up by
-     * pc_q35_init()
+     * pc_q35_init() makes one at the ICH9's address (smbus=on); a newer
+     * chipset has it elsewhere, so -device can too.
      */
-    dc->user_creatable = false;
     adevc->build_dev_aml = build_ich9_smb_aml;
 }
 

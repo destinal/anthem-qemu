@@ -28,6 +28,7 @@
 #include "hw/core/irq.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_bridge.h"
+#include "hw/pci/pci_identity.h"
 #include "hw/pci/pci_bus.h"
 #include "hw/pci/pci_host.h"
 #include "hw/core/qdev-properties.h"
@@ -104,6 +105,8 @@ static const Property pci_props[] = {
     DEFINE_PROP_STRING("sriov-pf", PCIDevice, sriov_pf),
     DEFINE_PROP_BIT("x-pcie-ext-tag", PCIDevice, cap_present,
                     QEMU_PCIE_EXT_TAG_BITNR, true),
+    DEFINE_PROP_STRING("x-identity", PCIDevice, identity),
+    DEFINE_PROP_BOOL("x-identity-late", PCIDevice, identity_late, false),
     { .name = "busnr", .info = &prop_pci_busnr },
 };
 
@@ -2399,6 +2402,12 @@ static void pci_qdev_realize(DeviceState *qdev, Error **errp)
      */
     if (!qdev->hotplugged && pcie_has_upstream_port(pci_dev)) {
         pcie_cap_link_up(pci_bridge_get_device(pci_get_bus(pci_dev)));
+    }
+
+    if (pci_dev->identity &&
+        !pci_identity_apply(pci_dev, pci_dev->identity, pci_dev->identity_late, errp)) {
+        pci_qdev_unrealize(DEVICE(pci_dev));
+        return;
     }
 
     pci_set_power(pci_dev, true);

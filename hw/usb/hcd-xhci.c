@@ -551,6 +551,17 @@ static bool xhci_read_dcbaa(XHCIState *xhci, unsigned int slotid,
     return true;
 }
 
+/* index of the first port of each kind */
+static unsigned xhci_first_usb2(XHCIState *xhci)
+{
+    return xhci->usb2_first ? 0 : xhci->numports_3;
+}
+
+static unsigned xhci_first_usb3(XHCIState *xhci)
+{
+    return xhci->usb2_first ? xhci->numports_2 : 0;
+}
+
 static XHCIPort *xhci_lookup_port(XHCIState *xhci, struct USBPort *uport)
 {
     int index;
@@ -562,10 +573,10 @@ static XHCIPort *xhci_lookup_port(XHCIState *xhci, struct USBPort *uport)
     case USB_SPEED_LOW:
     case USB_SPEED_FULL:
     case USB_SPEED_HIGH:
-        index = uport->index + xhci->numports_3;
+        index = uport->index + xhci_first_usb2(xhci);
         break;
     case USB_SPEED_SUPER:
-        index = uport->index;
+        index = uport->index + xhci_first_usb3(xhci);
         break;
     default:
         return NULL;
@@ -2830,7 +2841,7 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
         ret = 0x20425355; /* "USB " */
         break;
     case 0x28: /* Supported Protocol:08 */
-        ret = (xhci->numports_2 << 8) | (xhci->numports_3 + 1);
+        ret = (xhci->numports_2 << 8) | (xhci_first_usb2(xhci) + 1);
         break;
     case 0x2c: /* Supported Protocol:0c */
         ret = 0x00000000; /* reserved */
@@ -2842,7 +2853,7 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
         ret = 0x20425355; /* "USB " */
         break;
     case 0x38: /* Supported Protocol:08 */
-        ret = (xhci->numports_3 << 8) | 1;
+        ret = (xhci->numports_3 << 8) | (xhci_first_usb3(xhci) + 1);
         break;
     case 0x3c: /* Supported Protocol:0c */
         ret = 0x00000000; /* reserved */
@@ -3451,8 +3462,8 @@ static void usb_xhci_init(XHCIState *xhci)
     for (i = 0; i < usbports; i++) {
         speedmask = 0;
         if (i < xhci->numports_2) {
-            port = &xhci->ports[i + xhci->numports_3];
-            port->portnr = i + 1 + xhci->numports_3;
+            port = &xhci->ports[i + xhci_first_usb2(xhci)];
+            port->portnr = i + 1 + xhci_first_usb2(xhci);
             port->uport = &xhci->uports[i];
             port->speedmask =
                 USB_SPEED_MASK_LOW  |
@@ -3463,8 +3474,8 @@ static void usb_xhci_init(XHCIState *xhci)
             speedmask |= port->speedmask;
         }
         if (i < xhci->numports_3) {
-            port = &xhci->ports[i];
-            port->portnr = i + 1;
+            port = &xhci->ports[i + xhci_first_usb3(xhci)];
+            port->portnr = i + 1 + xhci_first_usb3(xhci);
             port->uport = &xhci->uports[i];
             port->speedmask = USB_SPEED_MASK_SUPER;
             assert(i < XHCI_MAXPORTS);
@@ -3725,6 +3736,7 @@ static const Property xhci_properties[] = {
                     XHCI_FLAG_ENABLE_STREAMS, true),
     DEFINE_PROP_UINT32("p2",    XHCIState, numports_2, 4),
     DEFINE_PROP_UINT32("p3",    XHCIState, numports_3, 4),
+    DEFINE_PROP_BOOL("usb2-first", XHCIState, usb2_first, false),
     DEFINE_PROP_LINK("host",    XHCIState, hostOpaque, TYPE_DEVICE,
                      DeviceState *),
 };
