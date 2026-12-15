@@ -28,6 +28,7 @@ typedef struct AnxAPOptions {
     bool long_beacon;       /* ap-long-beacon: 600 bytes of vendor elements before the RSN one, so that it ends past 512 */
     bool no_low_rates;      /* ap-no-low-rates: 12 Mb/s is the lowest basic rate; what comes slower is not heard */
     bool wmm;               /* ap-wmm: the WMM parameter element; QoS data to a client that asks for it (on) */
+    bool protect;           /* ap-protection: 802.11b stations about, so 802.11g frames need protection (ERP element) */
     bool echo;              /* ap-echo: a client's broadcast goes out again to everyone, the client too (on) */
     uint32_t lose_answers;  /* ap-lose-answers: the client's first N answers to each message of the key agreement are
                              * lost on the air, so the access point says it again (0; it gives up at 4) */
@@ -38,6 +39,7 @@ typedef struct AnxAPOptions {
     DEFINE_PROP_BOOL("ap-long-beacon", _state, _field.long_beacon, false),                  \
     DEFINE_PROP_BOOL("ap-no-low-rates", _state, _field.no_low_rates, false),                \
     DEFINE_PROP_BOOL("ap-wmm", _state, _field.wmm, true),                                   \
+    DEFINE_PROP_BOOL("ap-protection", _state, _field.protect, false),                       \
     DEFINE_PROP_BOOL("ap-echo", _state, _field.echo, true),                                 \
     DEFINE_PROP_UINT32("ap-lose-answers", _state, _field.lose_answers, 0),                  \
     DEFINE_PROP_UINT32("ap-retry-every", _state, _field.retry_every, 64)
@@ -58,6 +60,7 @@ typedef struct AnxAPLink {
     void (*send)(void *opaque, const uint8_t *eapol, size_t len);
     void *opaque;
     uint64_t pn[2];                 /* packet numbers of protected frames sent: to the client alone, to all */
+    uint64_t pn_next;               /* where the group key being handed out starts (state 4) */
     bool rekey;                     /* a new 4-way handshake while the port is open (states 1, 2): data still
                                      * goes under ptk_old until the client's fourth message */
     uint8_t ptk_old[48];
@@ -127,6 +130,9 @@ uint16_t anx_ap_assoc_request(const AnxAP *ap, const uint8_t *frame, size_t len)
 /* whether the access point hears a frame sent at RATE (units of 500 kb/s): its supported rates, and nothing below the
  * lowest basic one */
 bool anx_ap_hears_rate(const AnxAP *ap, unsigned rate);
+/* whether RATE is one of the network's basic rates; whether it asks for 802.11g protection */
+bool anx_ap_is_basic(const AnxAP *ap, unsigned rate);
+bool anx_ap_protection(const AnxAP *ap);
 /*
  * After a frame from the access point was handed to the chip: whether it comes a second time (ap-retry-every).  If so
  * the Retry bit is set in FRAME, which goes out again as it is: same sequence number, same packet number.

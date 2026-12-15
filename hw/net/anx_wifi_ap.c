@@ -204,6 +204,15 @@ static const uint8_t *ap_rates(const AnxAP *ap, const uint8_t **ext)
     return rates;
 }
 
+/* a group key has been in use for a while when a client gets it: its packet numbers are past 16 bits */
+static uint64_t group_key_age(void)
+{
+    uint16_t r;
+
+    qemu_guest_getrandom_nofail(&r, sizeof(r));
+    return 0x12340000ULL + r;
+}
+
 static uint8_t *put(uint8_t *p, const uint8_t *ie)
 {
     memcpy(p, ie, 2 + ie[1]);
@@ -229,7 +238,7 @@ static size_t ap_ies(const AnxAP *ap, uint8_t *out, bool hide)
         *p++ = 37; *p++ = 3; *p++ = 1; *p++ = ap_state[ap_index(ap)].switch_to; *p++ = ap_state[ap_index(ap)].switch_in;
     }
     if (ap->channel <= 14) {
-        *p++ = 42; *p++ = 1; *p++ = 0;                  /* ERP: no 802.11b station here */
+        *p++ = 42; *p++ = 1; *p++ = opt.protect ? 3 : 0;        /* ERP: whether 802.11b stations are here */
     }
     if (ext) {
         p = put(p, ext);
@@ -272,6 +281,18 @@ bool anx_ap_hears_rate(const AnxAP *ap, unsigned rate)
         }
     }
     return known && rate >= lowest;
+}
+
+bool anx_ap_is_basic(const AnxAP *ap, unsigned rate)
+{
+    const uint8_t *ext, *rates = ap_rates(ap, &ext);
+
+    return memchr(rates + 2, rate | 0x80, rates[1]) != NULL;    /* (the second element has none) */
+}
+
+bool anx_ap_protection(const AnxAP *ap)
+{
+    return opt.protect && ap->channel <= 14;
 }
 
 bool anx_ap_retry(uint8_t *frame)
@@ -333,7 +354,7 @@ static size_t ap_beacon(const AnxAP *ap, uint8_t *out, bool hide)
 #define KEY_INFO_ENCRYPTED  0x1000
 
 /* the packet: 4 bytes of 802.1X header, then the key descriptor */
-enum { E_TYPE = 4, E_INFO = 5, E_KEYLEN = 7, E_REPLAY = 9, E_NONCE = 17, E_MIC = 81, E_DATALEN = 97, E_DATA = 99 };
+enum { E_TYPE = 4, E_INFO = 5, E_KEYLEN = 7, E_REPLAY = 9, E_NONCE = 17, E_RSC = 65, E_MIC = 81, E_DATALEN = 97, E_DATA = 99 };
 
 /* PRF-384: the pairwise keys from the master key, both addresses and both nonces */
 static void ptk_derive(AnxAPLink *l, const uint8_t *snonce)
@@ -409,6 +430,10 @@ static void eapol_say(AnxAPLink *l)
     stw_be_p(p + E_KEYLEN, (l->msg_info & KEY_INFO_PAIRWISE) ? 16 : 0); /* reserved in the group key messages */
     stq_be_p(p + E_REPLAY, ++l->replay);
     memcpy(p + E_NONCE, l->anonce, 32);
+    if (l->msg_info & KEY_INFO_ENCRYPTED) {
+        /* the group key goes with the number its last frame had (RSC, little-endian): the client takes none up to it */
+        stq_le_p(p + E_RSC, l->state == 4 ? l->pn_next : l->pn[1]);
+    }
     stw_be_p(p + E_DATALEN, l->msg_len);
     memcpy(p + E_DATA, l->msg_data, l->msg_len);
     if (l->msg_info & KEY_INFO_MIC) {
@@ -527,6 +552,7 @@ void anx_ap_link_start(AnxAPLink *l, const AnxAP *ap, const uint8_t *sta,
     qemu_guest_getrandom_nofail(l->anonce, 32);
     qemu_guest_getrandom_nofail(l->gtk, 16);
     l->gtk_idx = 1;
+    l->pn[1] = group_key_age();
     l->state = 1;
     eapol_send(l, KEY_INFO_V2 | KEY_INFO_PAIRWISE | KEY_INFO_ACK, NULL, 0);
 }
@@ -553,7 +579,7 @@ int anx_ap_eapol(AnxAPLink *l, const uint8_t *eapol, size_t len)
         }
         memcpy(l->gtk, l->gtk_next, 16);
         l->gtk_idx = l->gtk_idx == 1 ? 2 : 1;
-        l->pn[1] = 0;
+        l->pn[1] = l->pn_next;
         l->state = 3;
         return 2;
     }
@@ -634,7 +660,8 @@ bool anx_ap_group_rekey(AnxAPLink *l)
         return false;
     }
     qemu_guest_getrandom_nofail(l->gtk_next, 16);
-    /* the GTK KDE alone, with the other key number; the receive counter (RSC) of the new key is 0 */
+    l->pn_next = group_key_age();
+    /* the GTK KDE alone, with the other key number */
     *d++ = 0xdd; *d++ = 22; *d++ = 0x00; *d++ = 0x0f; *d++ = 0xac; *d++ = 1;
     *d++ = l->gtk_idx == 1 ? 2 : 1;
     *d++ = 0;
