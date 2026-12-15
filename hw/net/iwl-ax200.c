@@ -1,0 +1,1763 @@
+/*
+ * Intel Wi-Fi 6 AX200 (8086:2723), modelled at the level its driver talks to it.
+ *
+ * Not a radio and not Intel's firmware: the firmware runs on the card's own CPUs and cannot run here, so this
+ * device answers the way the firmware does at the host interface the driver sees (PCIe registers, the context
+ * info boot, the RX/TX rings in host memory, commands and notifications). What the driver expects was read from
+ * the Linux driver (drivers/net/wireless/intel/iwlwifi); no code was taken from it.
+ *
+ * Stages: (1) registers and the NIC handshake, (2) context info boot and ALIVE, (3) commands and NVM,
+ * (4) scan, (5) data queues and association, (6) WPA2 with the keys in the "firmware", (7) data to a QEMU netdev.
+ * docs/MODEL.md has where each stands.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "qemu/units.h"
+#include "qemu/timer.h"
+#include "qemu/main-loop.h"
+#include "qemu/module.h"
+#include "qapi/error.h"
+#include "hw/pci/pci_device.h"
+#include "hw/pci/msix.h"
+#include "hw/pci/pcie.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "net/net.h"
+#include "net/checksum.h"
+#include "qom/object.h"
+#include "iwl-ax200.h"
+#include "anx_wifi_ap.h"
+
+#define TYPE_IWL_AX200 "iwl-ax200"
+OBJECT_DECLARE_SIMPLE_TYPE(IwlState, IWL_AX200)
+
+#define BAR0_SIZE           (16 * KiB)
+#define MSIX_VECTORS        16
+#define MSIX_TABLE_OFF      0x2000
+#define MSIX_PBA_OFF        0x3000
+#define NUM_RXQ             16
+#define NUM_TXQ             512
+#define NUM_KEYS            8
+
+typedef struct RxQ {
+    bool valid;
+    uint64_t free_ba;       /* free RBDs: le64 (buffer address | 12-bit vid) */
+    uint64_t used_ba;       /* used RBDs: le32 vid */
+    uint64_t stts_ba;       /* struct rb_status, closed_rb_num first */
+    uint32_t size;          /* entries, power of two */
+    uint32_t idx;           /* 12-bit running count of RBs handed back */
+    uint32_t widx;          /* driver's write index: free RBDs up to here */
+    GQueue pending;         /* GByteArray packets waiting for a free RB */
+} RxQ;
+
+typedef struct TxQ {
+    bool valid;
+    uint64_t tfd_ba;
+    uint64_t bc_ba;
+    uint32_t size;
+    uint32_t rd;
+    uint32_t wr;
+    uint32_t sta_mask;      /* data queues: whose frames (one bit per firmware station) and which TID */
+    uint8_t tid;
+    uint16_t next_seq;      /* the firmware numbers QoS data frames itself */
+} TxQ;
+
+/* a key the driver installed: the firmware encrypts and decrypts with it */
+typedef struct IwlKey {
+    bool valid;
+    uint32_t sta_mask;
+    uint32_t id;
+    uint32_t flags;
+    uint8_t key[32];
+    uint64_t tx_pn;
+} IwlKey;
+
+struct IwlState {
+    PCIDevice parent_obj;
+    MemoryRegion bar0;
+    uint8_t regs[BAR0_SIZE];
+    GHashTable *prph;
+    GHashTable *sram;
+    uint32_t prph_raddr, prph_waddr, mem_raddr, mem_waddr;
+
+    enum { FW_OFF, FW_BOOTING, FW_ALIVE } fw;
+    uint32_t rb_bytes;
+    uint32_t cmd_queue;
+    RxQ rxq[NUM_RXQ];
+    TxQ txq[NUM_TXQ];
+    QEMUTimer *boot_timer;
+    QEMUBH *bh;
+
+    /* scan in progress: the channels asked for, answered when scan_timer fires */
+    QEMUTimer *scan_timer;
+    bool scanning;
+    uint32_t scan_uid;
+    uint8_t scan_channels[SCAN_MAX_CHANNELS];
+    int scan_n;
+
+    /* session protection: the firmware stays on the channel for an association */
+    QEMUTimer *session_timer;
+    IwlSessionProtNotif session;
+
+    /* the access point the client authenticated with, and how far it got */
+    const AnxAP *bss;
+    bool associated;
+    AnxAPLink link;
+    uint16_t ap_seq;
+    QEMUTimer *beacon_timer;
+    QEMUTimer *link_timer;
+    IwlKey keys[NUM_KEYS];
+
+    /* the network behind the access points */
+    NICState *nic;
+    NICConf conf;
+
+    uint32_t lmac_err_table;
+    uint32_t umac_err_table;
+    bool debug;
+    /* test aid, settable at run time (qom-set DEV aps-off MASK): bit n switches simulated access point n off, so
+     * it sends nothing (no beacons, scan answers, responses or data) and acknowledges nothing, as if it had gone
+     * out of range; clearing the bit brings it back */
+    uint32_t aps_off;
+    uint32_t eapol_delay;
+    bool roam_ap;
+    bool lar;
+    bool ap5;
+    bool hidden_ap;                 /* an open network that hides its name, "anathema-hidden" on channel 6 */
+    uint8_t scan_ssid[32];          /* the scan's direct_scan[0], and whether its channels ask for it (bit 0) */
+    uint8_t scan_ssid_len;
+    bool scan_chan_probe[SCAN_MAX_CHANNELS];                       /* an open 5 GHz network, "anathema-5g" on channel 36 */
+    bool tx_hold;                   /* test aid: data queues are not served (a busy medium) */                       /* NVM says LAR: the driver must ask MCC_UPDATE for the channel map */                   /* a second BSS of "anathema" (channel 1, -60 dBm, 02:61:6e:61:74:04) */           /* ms from the association response to message 1 of the 4-way handshake */
+};
+
+#define DBG(s, fmt, ...) do { \
+    if ((s)->debug) { \
+        qemu_log("iwl-ax200: " fmt "\n", ## __VA_ARGS__); \
+    } \
+} while (0)
+
+/* ---- register file --------------------------------------------------------------------------------------- */
+
+static uint32_t reg32(IwlState *s, hwaddr a)
+{
+    return ldl_le_p(&s->regs[a]);
+}
+
+static void set_reg32(IwlState *s, hwaddr a, uint32_t v)
+{
+    stl_le_p(&s->regs[a], v);
+}
+
+/* ---- interrupts (MSI-X) ---------------------------------------------------------------------------------- */
+
+/* the vector a cause goes to: RX queues have their own IVAR bytes, the other FH causes (bits 16..31) and the HW
+ * causes share one table, FH first */
+static int cause_vector(IwlState *s, bool hw, int bit)
+{
+    uint8_t v;
+
+    if (!hw && bit < 16) {
+        v = s->regs[CSR_MSIX_RX_IVAR(bit)];
+    } else {
+        v = s->regs[CSR_MSIX_IVAR(hw ? bit + 16 : bit - 16)];
+    }
+    return v & 0x0f;
+}
+
+static void raise_cause(IwlState *s, bool hw, int bit)
+{
+    hwaddr causes = hw ? CSR_MSIX_HW_INT_CAUSES_AD : CSR_MSIX_FH_INT_CAUSES_AD;
+    hwaddr mask = hw ? CSR_MSIX_HW_INT_MASK_AD : CSR_MSIX_FH_INT_MASK_AD;
+    PCIDevice *pd = PCI_DEVICE(s);
+    int vec;
+
+    set_reg32(s, causes, reg32(s, causes) | BIT(bit));
+    if (reg32(s, mask) & BIT(bit)) {
+        DBG(s, "%s cause %d masked", hw ? "hw" : "fh", bit);
+        return;
+    }
+    if (!msix_enabled(pd)) {
+        qemu_log_mask(LOG_UNIMP, "iwl-ax200: interrupt with MSI-X off (MSI/INTx and the ICT are not modelled)\n");
+        return;
+    }
+    vec = cause_vector(s, hw, bit);
+    DBG(s, "%s cause %d -> vector %d", hw ? "hw" : "fh", bit, vec);
+    msix_notify(pd, vec);
+}
+
+/* ---- RX: packets from the "firmware" to the host ------------------------------------------------------- */
+
+static bool rxq_has_free(RxQ *q)
+{
+    return q->valid && (q->idx & (q->size - 1)) != (q->widx & (q->size - 1));
+}
+
+/* puts as many waiting packets as fit into the next free RB, ends it with the invalid-frame marker, hands it
+ * back (used RBD + rb_status) and interrupts */
+static void rxq_flush(IwlState *s, int qid)
+{
+    RxQ *q = &s->rxq[qid];
+    PCIDevice *pd = PCI_DEVICE(s);
+
+    while (!g_queue_is_empty(&q->pending) && rxq_has_free(q)) {
+        uint32_t slot = q->idx & (q->size - 1);
+        uint64_t bd = 0;
+        uint64_t buf;
+        uint32_t vid, off = 0;
+        uint8_t le[8];
+
+        pci_dma_read(pd, q->free_ba + slot * 8, &bd, 8);
+        bd = le64_to_cpu(bd);
+        buf = bd & ~0xfffULL;
+        vid = bd & 0xfff;
+
+        while (!g_queue_is_empty(&q->pending)) {
+            GByteArray *pkt = g_queue_peek_head(&q->pending);
+            uint32_t need = ROUND_UP(pkt->len, FH_RSCSR_FRAME_ALIGN);
+
+            if (off + need > s->rb_bytes) {
+                if (off == 0) {
+                    qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: packet of %u bytes does not fit an RB of %u\n",
+                                  pkt->len, s->rb_bytes);
+                    g_byte_array_free(g_queue_pop_head(&q->pending), true);
+                    continue;
+                }
+                break;
+            }
+            pci_dma_write(pd, buf + off, pkt->data, pkt->len);
+            off += need;
+            g_byte_array_free(g_queue_pop_head(&q->pending), true);
+        }
+        if (off + 4 <= s->rb_bytes) {
+            stl_le_p(le, FH_RSCSR_FRAME_INVALID);
+            pci_dma_write(pd, buf + off, le, 4);
+        }
+        stl_le_p(le, vid);
+        pci_dma_write(pd, q->used_ba + slot * 4, le, 4);
+        q->idx = (q->idx + 1) & 0xfff;
+        stw_le_p(le, q->idx);           /* closed_rb_num */
+        stw_le_p(le + 2, q->idx);       /* closed_fr_num */
+        pci_dma_write(pd, q->stts_ba, le, 4);
+        DBG(s, "rxq %d: rb vid %u, %u bytes, closed %u", qid, vid, off, q->idx);
+        raise_cause(s, false, qid);
+    }
+}
+
+/* a packet as the driver reads it: le32 len_n_flags (length of header + payload, queue in bits 16..),
+ * then the 4-byte command header (cmd, group, sequence) and the payload */
+static void rx_packet(IwlState *s, int qid, uint8_t group, uint8_t cmd, uint16_t seq, const void *data,
+                      size_t len)
+{
+    GByteArray *pkt = g_byte_array_sized_new(8 + len);
+    uint8_t hdr[8];
+
+    stl_le_p(hdr, (4 + len) | ((uint32_t)qid << FH_RSCSR_RXQ_POS));
+    hdr[4] = cmd;
+    hdr[5] = group;
+    stw_le_p(hdr + 6, seq);
+    g_byte_array_append(pkt, hdr, 8);
+    if (len) {
+        g_byte_array_append(pkt, data, len);
+    }
+    g_queue_push_tail(&s->rxq[qid].pending, pkt);
+    rxq_flush(s, qid);
+}
+
+static void notify(IwlState *s, uint8_t group, uint8_t cmd, const void *data, size_t len)
+{
+    DBG(s, "notif %02x.%02x len %zu", group, cmd, len);
+    rx_packet(s, 0, group, cmd, SEQ_RX_FRAME, data, len);
+}
+
+/* ---- firmware boot (context info) ------------------------------------------------------------------------ */
+
+static void fw_reset(IwlState *s)
+{
+    int i;
+
+    timer_del(s->boot_timer);
+    timer_del(s->scan_timer);
+    timer_del(s->session_timer);
+    timer_del(s->beacon_timer);
+    timer_del(s->link_timer);
+    s->scanning = false;
+    s->bss = NULL;
+    s->associated = false;
+    memset(&s->link, 0, sizeof(s->link));
+    memset(s->keys, 0, sizeof(s->keys));
+    s->fw = FW_OFF;
+    for (i = 0; i < NUM_RXQ; i++) {
+        RxQ *q = &s->rxq[i];
+
+        while (!g_queue_is_empty(&q->pending)) {
+            g_byte_array_free(g_queue_pop_head(&q->pending), true);
+        }
+        q->valid = false;
+        q->idx = q->widx = 0;
+    }
+    for (i = 0; i < NUM_TXQ; i++) {
+        s->txq[i] = (TxQ){};
+    }
+}
+
+static void ctxt_info_kick(IwlState *s, uint64_t ba)
+{
+    PCIDevice *pd = PCI_DEVICE(s);
+    IwlCtxtInfo ci;
+    uint32_t flags, cb, rbsz;
+
+    fw_reset(s);
+    pci_dma_read(pd, ba, &ci, sizeof(ci));
+    flags = le32_to_cpu(ci.control_flags);
+    cb = (flags & CTXT_INFO_RB_CB_SIZE) >> 4;
+    rbsz = (flags & CTXT_INFO_RB_SIZE) >> 9;
+    switch (rbsz) {
+    case 0x2: s->rb_bytes = 2 * KiB; break;
+    case 0x4: s->rb_bytes = 4 * KiB; break;
+    case 0x8: s->rb_bytes = 8 * KiB; break;
+    case 0xa: s->rb_bytes = 16 * KiB; break;
+    default:
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: context info RB size code 0x%x\n", rbsz);
+        s->rb_bytes = 4 * KiB;
+    }
+    s->rxq[0] = (RxQ){
+        .valid = true,
+        .free_ba = le64_to_cpu(ci.free_rbd_addr),
+        .used_ba = le64_to_cpu(ci.used_rbd_addr),
+        .stts_ba = le64_to_cpu(ci.status_wr_ptr),
+        .size = 1u << cb,
+    };
+    g_queue_init(&s->rxq[0].pending);
+    s->cmd_queue = 0;
+    s->txq[0] = (TxQ){
+        .valid = true,
+        .tfd_ba = le64_to_cpu(ci.cmd_queue_addr),
+        .size = 1u << (ci.cmd_queue_size + 3),
+    };
+    DBG(s, "context info at 0x%" PRIx64 ": mac_id 0x%x, flags 0x%x, rxq0 %u x %u bytes, cmd queue %u, "
+        "umac img0 0x%" PRIx64, ba, le16_to_cpu(ci.mac_id), flags, s->rxq[0].size, s->rb_bytes,
+        s->txq[0].size, le64_to_cpu(ci.umac_img[0]));
+    if (!ci.umac_img[0] || !ci.lmac_img[0]) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: context info without firmware sections\n");
+        return;
+    }
+    s->fw = FW_BOOTING;
+    /* the firmware takes a few milliseconds to come up on the real card */
+    timer_mod(s->boot_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 5);
+}
+
+static void fw_booted(void *opaque)
+{
+    IwlState *s = opaque;
+    IwlAliveNtfV6 alive = {};
+
+    s->fw = FW_ALIVE;
+    alive.status = cpu_to_le16(IWL_ALIVE_STATUS_OK);
+    alive.lmac[0].ucode_major = cpu_to_le32(77);
+    alive.lmac[0].ver_type = 0;
+    alive.lmac[0].ver_subtype = 0;
+    /* must match the firmware file's debug-address TLVs, which the driver checks the ALIVE against */
+    alive.lmac[0].error_event_table_ptr = cpu_to_le32(s->lmac_err_table);
+    alive.umac.umac_major = cpu_to_le32(77);
+    alive.umac.error_info_addr = cpu_to_le32(s->umac_err_table);
+    /* the RFH is "configured" now: the driver restocks the RX queue on this interrupt */
+    raise_cause(s, true, MSIX_HW_CAUSE_ALIVE);
+    notify(s, LEGACY_GROUP, UCODE_ALIVE_NTFY, &alive, sizeof(alive));
+}
+
+/* ---- commands --------------------------------------------------------------------------------------------- */
+
+static void respond(IwlState *s, const IwlHcmd *c, const void *data, size_t len)
+{
+    rx_packet(s, 0, c->group, c->cmd, c->seq, data, len);
+}
+
+static void respond_status(IwlState *s, const IwlHcmd *c, uint32_t status)
+{
+    uint32_t st = cpu_to_le32(status);
+
+    respond(s, c, &st, 4);
+}
+
+/* ---- frames from the air ---------------------------------------------------------------------------------- */
+
+/* 1 Mb/s CCK on 2.4 GHz, 6 Mb/s OFDM on 5 GHz, antenna A: every frame is "sent" at the basic rate */
+static uint32_t legacy_rate(int channel)
+{
+    return (channel <= 14 ? RATE_MCS_MOD_TYPE_CCK : RATE_MCS_MOD_TYPE_LEGACY_OFDM) | (1u << RATE_MCS_ANT_POS);
+}
+
+/* an 802.11 frame (no FCS) as the firmware hands it to the host: REPLY_RX_MPDU_CMD with the 48-byte
+ * descriptor ("v1" layout, rates in the version-2 format) */
+static void rx_mpdu(IwlState *s, const uint8_t *frame, size_t len, int channel, int rssi, uint32_t extra_status)
+{
+    g_autofree uint8_t *p = g_malloc0(IWL_RX_DESC_SIZE_V1 + len);
+    IwlRxMpduDesc *d = (IwlRxMpduDesc *)p;
+    bool g24 = channel <= 14;
+    unsigned hdrlen = 24;
+
+    if ((frame[0] & 0x0c) == 0x08) {            /* data: QoS data has 2 more bytes of header */
+        hdrlen = (frame[0] & 0x80) ? 26 : 24;
+    }
+    d->mpdu_len = cpu_to_le16(len);
+    d->mac_flags2 = (hdrlen / 2) & IWL_RX_MPDU_MFLG2_HDR_LEN_MASK;
+    d->mac_phy_band = (g24 ? PHY_BAND_24 : PHY_BAND_5) << 6;
+    d->status = cpu_to_le32(IWL_RX_MPDU_STATUS_CRC_OK | IWL_RX_MPDU_STATUS_OVERRUN_OK | extra_status);
+    /* not part of a block-ack session */
+    d->reorder_data = cpu_to_le32(IWL_RX_REORDER_DATA_INVALID_BAID << 24);
+    d->rate_n_flags = cpu_to_le32(legacy_rate(channel));
+    d->energy_a = -rssi;
+    d->energy_b = -rssi;
+    d->channel = channel;
+    d->gp2_on_air_rise = cpu_to_le32(qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
+    d->tsf_on_air_rise = cpu_to_le64(qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
+    memcpy(p + IWL_RX_DESC_SIZE_V1, frame, len);
+    rx_packet(s, 0, LEGACY_GROUP, REPLY_RX_MPDU_CMD, SEQ_RX_FRAME, p, IWL_RX_DESC_SIZE_V1 + len);
+}
+
+/* ---- the air: the access point at the other end ------------------------------------------------------------ */
+
+/* the key the firmware would use: the pairwise one of a station for TX, by number for group frames received */
+static IwlKey *key_find(IwlState *s, bool group, uint32_t sta_mask, uint32_t id)
+{
+    int i;
+
+    for (i = 0; i < NUM_KEYS; i++) {
+        IwlKey *k = &s->keys[i];
+
+        if (!k->valid || (k->flags & IWL_SEC_KEY_FLAG_CIPHER_MASK) != IWL_SEC_KEY_FLAG_CIPHER_CCMP ||
+            !!(k->flags & IWL_SEC_KEY_FLAG_MCAST_KEY) != group) {
+            continue;
+        }
+        if (group ? k->id == id : (k->sta_mask & sta_mask) != 0) {
+            return k;
+        }
+    }
+    return NULL;
+}
+
+static bool ap_is_off(IwlState *s, const AnxAP *ap)
+{
+    int n;
+
+    for (n = 0; ap && n < ANX_AP_COUNT && n < 32; n++) {
+        if (anx_ap(n) == ap) {
+            if ((n == 2 && !s->roam_ap) || (n == 3 && !s->ap5) || (n == 4 && !s->hidden_ap)) {
+                return true;                    /* the extra access points exist only when asked for */
+            }
+            return s->aps_off & (1u << n);
+        }
+    }
+    return false;
+}
+
+/* a frame from the access point the client is with, as the firmware would pass it up */
+static void ap_send(IwlState *s, uint8_t *frame, size_t len, uint32_t extra_status)
+{
+    if (ap_is_off(s, s->bss)) {
+        return;
+    }
+    /* the access point numbers its frames (the simulator leaves that to the sender) */
+    stw_le_p(frame + 22, (s->ap_seq++ & 0xfff) << 4);
+    rx_mpdu(s, frame, len, s->bss->channel, s->bss->rssi, extra_status);
+}
+
+static void ap_beacon(void *opaque)
+{
+    IwlState *s = opaque;
+    uint8_t frame[ANX_AP_MGMT_MAX];
+
+    if (!s->bss) {
+        return;
+    }
+    /* the firmware only passes beacons up while a station context sits on the channel, so only the access
+     * point the client is with sends them: mac80211 takes the DTIM period and its "AP alive" from them */
+    ap_send(s, frame, anx_ap_beacon(s->bss, frame), 0);
+    timer_mod(s->beacon_timer, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 102400);
+}
+
+static void ap_send_packet(IwlState *s, const uint8_t *eth, size_t len);
+
+/* EAPOL from the access point's side of the key agreement, as an unprotected data frame; once the keys are
+ * agreed (a group key handshake) it goes protected with the pairwise key, as any other packet to the client */
+static void ap_send_eapol(void *opaque, const uint8_t *eapol, size_t len)
+{
+    IwlState *s = opaque;
+    g_autofree uint8_t *eth = g_malloc(14 + len);
+    g_autofree uint8_t *frame = g_malloc(14 + len + ANX_AP_DATA_ROOM);
+    size_t n;
+
+    memcpy(eth, s->link.sta, 6);
+    memcpy(eth + 6, s->bss->bssid, 6);
+    stw_be_p(eth + 12, ETH_TYPE_EAPOL);
+    memcpy(eth + 14, eapol, len);
+    if (anx_ap_port_open(&s->link)) {
+        DBG(s, "ap: eapol %zu bytes to the client, protected", len);
+        ap_send_packet(s, eth, 14 + len);
+        return;
+    }
+    n = anx_ap_data_frame(&s->link, eth, 14 + len, false, false, frame);
+    DBG(s, "ap: eapol %zu bytes to the client", len);
+    ap_send(s, frame, n, 0);
+}
+
+/*
+ * A network packet from the access point to the client.  On a protected network the firmware decrypts it with the
+ * key the driver installed, and hands it up with the CCMP header still there, the MIC gone and the status saying
+ * so; a key that is missing or not the access point's means the frame never makes it to the host.
+ */
+static void ap_send_packet(IwlState *s, const uint8_t *eth, size_t len)
+{
+    g_autofree uint8_t *frame = g_malloc(len + ANX_AP_DATA_ROOM);
+    bool protect = s->bss->password != NULL;
+    bool group = eth[0] & 1;
+    uint32_t status = 0;
+    size_t n;
+
+    if (!s->associated || !anx_ap_port_open(&s->link)) {
+        return;                                 /* the port opens once the keys are agreed */
+    }
+    n = anx_ap_data_frame(&s->link, eth, len, protect, true, frame);
+    if (!n) {
+        return;
+    }
+    if (protect) {
+        IwlKey *k = key_find(s, group, ~0u, frame[24 + 3] >> 6);
+        const uint8_t *tk = group ? s->link.gtk : anx_ap_tk(&s->link);
+
+        if (!k || memcmp(k->key, tk, 16)) {
+            DBG(s, "rx: %s frame dropped, %s", group ? "group" : "unicast", k ? "MIC failure" : "no key");
+            return;
+        }
+        n -= IEEE80211_CCMP_MIC_LEN;
+        status = IWL_RX_MPDU_STATUS_SEC_CCM | IWL_RX_MPDU_STATUS_DECRYPTED | IWL_RX_MPDU_STATUS_MIC_OK;
+    }
+    DBG(s, "ap: %zu-byte %s packet to the client, type 0x%04x%s%s", len, group ? "group" : "unicast",
+        lduw_be_p(eth + 12), protect ? ", decrypted with the installed key" : "",
+        protect && group ? (s->link.gtk_idx == 2 ? " 2" : " 1") : "");
+    ap_send(s, frame, n, status);
+}
+
+/* a moment after the association response, the way an access point starts the key agreement: the client has
+ * to have taken the response in first */
+static void ap_link_start(void *opaque)
+{
+    IwlState *s = opaque;
+
+    uint8_t sta[6];
+
+    if (s->associated) {
+        /* the link is cleared before the address is taken in: pass a copy */
+        memcpy(sta, s->link.sta, 6);
+        anx_ap_link_start(&s->link, s->bss, sta, ap_send_eapol, s);
+    }
+}
+
+static void ap_leave(IwlState *s)
+{
+    timer_del(s->beacon_timer);
+    timer_del(s->link_timer);
+    s->bss = NULL;
+    s->associated = false;
+    memset(&s->link, 0, sizeof(s->link));
+}
+
+/* a management frame the client sent: the access point it is for answers (open-system authentication only) */
+static void ap_rx_mgmt(IwlState *s, const uint8_t *f, size_t len)
+{
+    const AnxAP *ap = anx_ap_by_bssid(f + 4);
+    const uint8_t *sta = f + 10;
+    uint8_t out[ANX_AP_MGMT_MAX];
+    uint16_t alg;
+    size_t n;
+    int i;
+
+    switch (f[0] & 0xfc) {
+    case 0x40:                                  /* probe request: every access point whose name it asks for */
+        for (i = 0; i < ANX_AP_COUNT; i++) {
+            const AnxAP *a = anx_ap(i);
+            const uint8_t *ie = f + 24;
+
+            if ((ap && ap != a) || ap_is_off(s, a)) {
+                continue;                       /* not asked, or switched off (aps-off, roam-ap) */
+            }
+            if (a->hidden && (len < 26 || ie[0] != 0 || !ie[1])) {
+                continue;                       /* a hidden network answers only probes that name it */
+            }
+            if (len >= 26 && ie[0] == 0 && ie[1] &&
+                (ie[1] != strlen(a->ssid) || memcmp(ie + 2, a->ssid, ie[1]))) {
+                continue;
+            }
+            n = anx_ap_probe_response(a, sta, out);
+            rx_mpdu(s, out, n, a->channel, a->rssi, 0);
+        }
+        break;
+    case 0xb0:                                  /* authentication: open system only */
+        if (!ap || len < 30 || lduw_le_p(f + 26) != 1) {
+            break;
+        }
+        alg = lduw_le_p(f + 24);
+        if (s->bss != ap || memcmp(s->link.sta, sta, 6)) {
+            /* a new access point, or the same one from another station address (the driver changed its MAC
+             * address): a new link */
+            ap_leave(s);
+            s->bss = ap;
+            memcpy(s->link.sta, sta, 6);
+            ap_beacon(s);
+        }
+        DBG(s, "ap %s: authentication (algorithm %u) from %02x:%02x:%02x:%02x:%02x:%02x", ap->ssid, alg,
+            sta[0], sta[1], sta[2], sta[3], sta[4], sta[5]);
+        n = anx_ap_auth_response(ap, sta, alg, alg == 0 ? 0 : 13 /* algorithm not supported */, out);
+        ap_send(s, out, n, 0);
+        break;
+    case 0x00:                                  /* (re)association request */
+    case 0x20:
+        if (!ap || ap != s->bss) {
+            break;
+        }
+        DBG(s, "ap %s: association", ap->ssid);
+        n = anx_ap_assoc_response(ap, sta, (f[0] & 0xfc) == 0x20, 0, out);
+        s->associated = true;
+        ap_send(s, out, n, 0);
+        timer_mod(s->link_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->eapol_delay);
+        break;
+    case 0xa0:                                  /* disassociation, deauthentication */
+    case 0xc0:
+        if (ap && ap == s->bss) {
+            DBG(s, "ap %s: the client left (reason %u)", ap->ssid, len >= 26 ? lduw_le_p(f + 24) : 0);
+            ap_leave(s);
+        }
+        break;
+    }
+}
+
+/* the TCP or UDP checksum, which the driver leaves to the firmware when it sets L4_EN (it zeroes the field) */
+static void l4_checksum(uint8_t *eth, size_t len)
+{
+    uint8_t *ip = eth + 14, *l4;
+    size_t l4len;
+    uint32_t sum;
+    uint16_t csum;
+    uint8_t proto;
+    unsigned off;
+
+    if (len < 14 + 20) {
+        return;
+    }
+    switch (lduw_be_p(eth + 12)) {
+    case 0x0800:
+        proto = ip[9];
+        l4 = ip + (ip[0] & 0xf) * 4;
+        l4len = lduw_be_p(ip + 2) - (ip[0] & 0xf) * 4;
+        sum = net_checksum_add(8, ip + 12);
+        break;
+    case 0x86dd:
+        if (len < 14 + 40) {
+            return;
+        }
+        proto = ip[6];
+        l4 = ip + 40;
+        l4len = lduw_be_p(ip + 4);
+        sum = net_checksum_add(32, ip + 8);
+        /* the extension headers the driver lets through to here: hop-by-hop, routing, destination options */
+        while ((proto == 0 || proto == 43 || proto == 60) && l4 + 8 <= eth + len) {
+            size_t hl = (l4[1] + 1) * 8;
+
+            if (hl > l4len) {
+                return;
+            }
+            proto = l4[0];
+            l4 += hl;
+            l4len -= hl;
+        }
+        break;
+    default:
+        return;
+    }
+    off = proto == 6 ? 16 : proto == 17 ? 6 : 0;
+    if (!off || l4 + l4len > eth + len || l4len < off + 2) {
+        return;
+    }
+    stw_be_p(l4 + off, 0);
+    sum += proto + l4len + net_checksum_add(l4len, l4);
+    csum = net_checksum_finish(sum);
+    stw_be_p(l4 + off, (proto == 17 && !csum) ? 0xffff : csum);
+}
+
+/* a data frame the client sent, as it went on the air */
+static void ap_rx_data(IwlState *s, const uint8_t *f, size_t len, const IwlKey *key, bool csum)
+{
+    g_autofree uint8_t *eth = g_malloc(len);
+    size_t n;
+
+    if (!s->associated || s->link.state < 0) {
+        return;
+    }
+    if ((f[1] & 0x40) && (!key || (s->link.state < 2 && !s->link.rekey) ||
+                          memcmp(key->key, anx_ap_tk(&s->link), 16))) {
+        DBG(s, "ap: protected frame it cannot decrypt (the client's key is not the agreed one)");
+        return;
+    }
+    n = anx_ap_data_to_eth(&s->link, f, len, false, eth);
+    if (n < 14) {
+        return;                                 /* null data and such: nothing for the network */
+    }
+    if (lduw_be_p(eth + 12) == ETH_TYPE_EAPOL) {
+        int r = anx_ap_eapol(&s->link, eth + 14, n - 14);
+
+        DBG(s, "ap: eapol %zu bytes from the client: %s", n - 14,
+            r == 3 ? "new pairwise key in use" : r == 2 ? "new group key in use" : r > 0 ? "keys agreed" :
+            r < 0 ? "refused" : "go on");
+        return;
+    }
+    if (!anx_ap_port_open(&s->link)) {
+        return;                                 /* the port is closed until the keys are agreed */
+    }
+    if (csum) {
+        l4_checksum(eth, n);
+    }
+    DBG(s, "ap: %zu-byte packet from the client, type 0x%04x%s%s", n, lduw_be_p(eth + 12),
+        (f[1] & 0x40) ? ", encrypted by the firmware" : "", csum ? ", L4 checksum filled in" : "");
+    qemu_send_packet(qemu_get_queue(s->nic), eth, n);
+}
+
+/* whether the frame reached someone who acknowledges it (or needs no acknowledgement) */
+static bool ap_acks(IwlState *s, const uint8_t *f)
+{
+    const AnxAP *ap = anx_ap_by_bssid(f + 4);
+
+    return (f[4] & 1) || (ap && !ap_is_off(s, ap));
+}
+
+/* a frame the client sent, as it went on the air; KEY: what the firmware encrypted it with; CSUM: the firmware
+ * was to fill in the TCP/UDP checksum */
+static void ap_rx(IwlState *s, const uint8_t *f, size_t len, const IwlKey *key, bool csum)
+{
+    /* a switched-off access point hears nothing; the others still do (a client that lost its AP may go to
+     * another one; probe requests are answered per access point in ap_rx_mgmt) */
+    if (ap_is_off(s, anx_ap_by_bssid(f + 4))) {
+        return;
+    }
+    switch (f[0] & 0x0c) {
+    case 0x00:
+        ap_rx_mgmt(s, f, len);
+        break;
+    case 0x08:
+        ap_rx_data(s, f, len, key, csum);
+        break;
+    }
+}
+
+/* ---- scan -------------------------------------------------------------------------------------------------- */
+
+static void scan_done(void *opaque)
+{
+    IwlState *s = opaque;
+    IwlUmacScanComplete c = {};
+    int i, n;
+
+    if (!s->scanning) {
+        return;
+    }
+    /* every access point on a channel that was asked for answers: its beacon (the probe response would
+     * carry the same elements) */
+    for (n = 0; n < ANX_AP_COUNT; n++) {
+        const AnxAP *ap = anx_ap(n);
+        uint8_t frame[256];
+        size_t len;
+
+        for (i = 0; i < s->scan_n; i++) {
+            if (s->scan_channels[i] == ap->channel) {
+                break;
+            }
+        }
+        if (i == s->scan_n) {
+            continue;
+        }
+        if (ap_is_off(s, ap)) {
+            DBG(s, "scan: %s is switched off", ap->ssid);
+            continue;
+        }
+        if (ap->hidden && s->scan_chan_probe[i] && s->scan_ssid_len == strlen(ap->ssid) &&
+            !memcmp(s->scan_ssid, ap->ssid, s->scan_ssid_len)) {
+            /* the firmware probed for it by name on this channel: the probe response names it */
+            len = anx_ap_probe_response(ap, s->link.sta[0] ? s->link.sta : s->conf.macaddr.a, frame);
+            DBG(s, "scan: %s on channel %d answers the directed probe", ap->ssid, ap->channel);
+        } else {
+            len = anx_ap_beacon(ap, frame);
+            DBG(s, "scan: %s on channel %d%s", ap->ssid, ap->channel, ap->hidden ? " (beacon without its name)" : "");
+        }
+        rx_mpdu(s, frame, len, ap->channel, ap->rssi, 0);
+    }
+    s->scanning = false;
+    c.uid = cpu_to_le32(s->scan_uid);
+    c.last_schedule = 1;
+    c.last_iter = 1;
+    c.status = IWL_SCAN_OFFLOAD_COMPLETED;
+    notify(s, LEGACY_GROUP, SCAN_COMPLETE_UMAC, &c, sizeof(c));
+}
+
+static void cmd_scan_req(IwlState *s, const IwlHcmd *c)
+{
+    int i, n;
+
+    if (c->len < SCAN_REQ_CHANNELS_OFF) {
+        respond_status(s, c, 1);
+        return;
+    }
+    s->scan_uid = ldl_le_p(c->data);
+    n = c->data[SCAN_REQ_COUNT_OFF];
+    s->scan_n = 0;
+    for (i = 0; i < n && s->scan_n < SCAN_MAX_CHANNELS; i++) {
+        uint32_t off = SCAN_REQ_CHANNELS_OFF + i * 8;
+
+        if (off + 8 > c->len) {
+            break;
+        }
+        s->scan_chan_probe[s->scan_n] = ldl_le_p(c->data + off) & 1;   /* SSID bitmap: direct_scan[0] */
+        s->scan_channels[s->scan_n++] = c->data[off + 4];
+    }
+    /* probe_params.direct_scan[0] of iwl_scan_req_umac_v17 (id, len, ssid[32]) */
+    s->scan_ssid_len = 0;
+    if (c->len >= SCAN_REQ_DIRECT_SSID_OFF + 34 && c->data[SCAN_REQ_DIRECT_SSID_OFF] == 0 &&
+        c->data[SCAN_REQ_DIRECT_SSID_OFF + 1] <= 32) {
+        s->scan_ssid_len = c->data[SCAN_REQ_DIRECT_SSID_OFF + 1];
+        memcpy(s->scan_ssid, c->data + SCAN_REQ_DIRECT_SSID_OFF + 2, s->scan_ssid_len);
+    }
+    DBG(s, "scan uid %u: %d channels", s->scan_uid, s->scan_n);
+    s->scanning = true;
+    respond_status(s, c, 0);
+    /* a real scan dwells on each channel; a short while for all of them is enough here */
+    timer_mod(s->scan_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 20 + s->scan_n);
+}
+
+static void cmd_scan_abort(IwlState *s, const IwlHcmd *c)
+{
+    respond_status(s, c, 0);
+    if (s->scanning) {
+        IwlUmacScanComplete n = {};
+
+        timer_del(s->scan_timer);
+        s->scanning = false;
+        n.uid = cpu_to_le32(s->scan_uid);
+        n.status = IWL_SCAN_OFFLOAD_ABORTED;
+        notify(s, LEGACY_GROUP, SCAN_COMPLETE_UMAC, &n, sizeof(n));
+    }
+}
+
+/* 2.4 GHz 1..14, then 5 GHz 36..181 in steps of 4: the "extended" NVM channel list (51 entries) */
+static uint32_t nvm_channel_flags(int idx)
+{
+    const uint32_t base = NVM_CHANNEL_VALID | NVM_CHANNEL_IBSS | NVM_CHANNEL_ACTIVE | NVM_CHANNEL_20MHZ |
+                          NVM_CHANNEL_40MHZ;
+    int ch;
+
+    if (idx < 14) {
+        return idx == 13 ? 0 : base;            /* channel 14 is Japan-only 802.11b: off */
+    }
+    ch = 36 + (idx - 14) * 4;
+    if ((ch >= 36 && ch <= 64) || (ch >= 100 && ch <= 144) || (ch >= 149 && ch <= 165)) {
+        uint32_t f = base | NVM_CHANNEL_80MHZ | NVM_CHANNEL_160MHZ;
+
+        if (ch >= 52 && ch <= 144) {
+            f |= NVM_CHANNEL_RADAR;
+        }
+        if (ch >= 149) {
+            f &= ~NVM_CHANNEL_160MHZ;
+        }
+        return f;
+    }
+    return 0;
+}
+
+static void cmd_nvm_get_info(IwlState *s, const IwlHcmd *c)
+{
+    IwlNvmGetInfoRspV4 r = {};
+    int i;
+
+    r.nvm_version = cpu_to_le16(0x0a1d);
+    r.n_hw_addrs = 1;
+    r.mac_sku_flags = cpu_to_le32(NVM_MAC_SKU_FLAGS_BAND_2_4_ENABLED | NVM_MAC_SKU_FLAGS_BAND_5_2_ENABLED |
+                                  NVM_MAC_SKU_FLAGS_802_11N_ENABLED | NVM_MAC_SKU_FLAGS_802_11AC_ENABLED |
+                                  NVM_MAC_SKU_FLAGS_802_11AX_ENABLED);
+    r.tx_chains = cpu_to_le32(0x3);
+    r.rx_chains = cpu_to_le32(0x3);
+    /* without lar=on, no LAR: the channel list below is the regulatory answer, no MCC exchange. With it (as on
+     * most real cards), the driver asks MCC_UPDATE for the channel map */
+    r.lar_enabled = cpu_to_le32(s->lar ? 1 : 0);
+    r.n_channels = cpu_to_le32(IWL_NVM_NUM_CHANNELS_EXT);
+    for (i = 0; i < IWL_NVM_NUM_CHANNELS_EXT; i++) {
+        r.channel_profile[i] = cpu_to_le32(nvm_channel_flags(i));
+    }
+    respond(s, c, &r, sizeof(r));
+}
+
+/* data queues live in host memory like the command queue; the firmware picks their numbers */
+static void cmd_scd_queue_cfg(IwlState *s, const IwlHcmd *c)
+{
+    IwlScdQueueCfgCmd q = {};
+    IwlTxQueueCfgRsp r = {};
+    uint32_t op;
+    int i;
+
+    memcpy(&q, c->data, MIN(c->len, sizeof(q)));
+    op = le32_to_cpu(q.operation);
+    switch (op) {
+    case IWL_SCD_QUEUE_ADD:
+        for (i = 1; i < NUM_TXQ && s->txq[i].valid; i++) {
+        }
+        if (i == NUM_TXQ || le32_to_cpu(q.u.add.cb_size) > 12) {
+            r.flags = cpu_to_le16(1);
+            respond(s, c, &r, sizeof(r));
+            return;
+        }
+        s->txq[i] = (TxQ){
+            .valid = true,
+            .tfd_ba = le64_to_cpu(q.u.add.tfdq_dram_addr),
+            .bc_ba = le64_to_cpu(q.u.add.bc_dram_addr),
+            .size = 1u << (le32_to_cpu(q.u.add.cb_size) + 3),
+            .sta_mask = le32_to_cpu(q.u.add.sta_mask),
+            .tid = q.u.add.tid,
+        };
+        DBG(s, "txq %d: sta mask 0x%x tid %u, %u TFDs at 0x%" PRIx64, i, s->txq[i].sta_mask, s->txq[i].tid,
+            s->txq[i].size, s->txq[i].tfd_ba);
+        r.queue_number = cpu_to_le16(i);
+        respond(s, c, &r, sizeof(r));
+        return;
+    case IWL_SCD_QUEUE_REMOVE:
+    case IWL_SCD_QUEUE_MODIFY:
+        for (i = 1; i < NUM_TXQ; i++) {
+            TxQ *t = &s->txq[i];
+
+            if (!t->valid || t->sta_mask != le32_to_cpu(q.u.remove.sta_mask) ||
+                t->tid != le32_to_cpu(q.u.remove.tid)) {
+                continue;
+            }
+            if (op == IWL_SCD_QUEUE_REMOVE) {
+                DBG(s, "txq %d removed", i);
+                *t = (TxQ){};
+            } else {
+                t->sta_mask = le32_to_cpu(q.u.modify.new_sta_mask);
+            }
+            r.queue_number = cpu_to_le16(i);
+            break;
+        }
+        respond(s, c, &r, sizeof(r));
+        return;
+    }
+    respond_status(s, c, 1);
+}
+
+static void cmd_sec_key(IwlState *s, const IwlHcmd *c)
+{
+    IwlSecKeyCmd k = {};
+    uint32_t action, mcast;
+    int i, free = -1;
+
+    memcpy(&k, c->data, MIN(c->len, sizeof(k)));
+    action = le32_to_cpu(k.action);
+    respond_status(s, c, 0);
+    for (i = 0; i < NUM_KEYS; i++) {
+        IwlKey *key = &s->keys[i];
+
+        if (!key->valid) {
+            free = free < 0 ? i : free;
+            continue;
+        }
+        switch (action) {
+        case FW_CTXT_ACTION_ADD:
+            mcast = le32_to_cpu(k.u.add.key_flags) & IWL_SEC_KEY_FLAG_MCAST_KEY;
+            if (key->id == le32_to_cpu(k.u.add.key_id) && (key->flags & IWL_SEC_KEY_FLAG_MCAST_KEY) == mcast &&
+                (key->sta_mask & le32_to_cpu(k.u.add.sta_mask))) {
+                key->valid = false;             /* replaced */
+                free = free < 0 ? i : free;
+            }
+            break;
+        case FW_CTXT_ACTION_MODIFY:
+            if (key->id == le32_to_cpu(k.u.modify.key_id) && key->sta_mask == le32_to_cpu(k.u.modify.old_sta_mask)) {
+                key->sta_mask = le32_to_cpu(k.u.modify.new_sta_mask);
+            }
+            break;
+        case FW_CTXT_ACTION_REMOVE:
+            mcast = le32_to_cpu(k.u.remove.key_flags) & IWL_SEC_KEY_FLAG_MCAST_KEY;
+            if (key->id == le32_to_cpu(k.u.remove.key_id) && (key->flags & IWL_SEC_KEY_FLAG_MCAST_KEY) == mcast &&
+                (key->sta_mask & le32_to_cpu(k.u.remove.sta_mask))) {
+                DBG(s, "key %u (%s) removed", key->id, mcast ? "group" : "pairwise");
+                key->valid = false;
+            }
+            break;
+        }
+    }
+    if (action != FW_CTXT_ACTION_ADD) {
+        return;
+    }
+    if (free < 0) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: no room for another key\n");
+        return;
+    }
+    s->keys[free] = (IwlKey){
+        .valid = true,
+        .sta_mask = le32_to_cpu(k.u.add.sta_mask),
+        .id = le32_to_cpu(k.u.add.key_id),
+        .flags = le32_to_cpu(k.u.add.key_flags),
+        .tx_pn = le64_to_cpu(k.u.add.tx_seq),
+    };
+    memcpy(s->keys[free].key, k.u.add.key, sizeof(k.u.add.key));
+    DBG(s, "key %u (%s, flags 0x%x) for sta mask 0x%x", s->keys[free].id,
+        (s->keys[free].flags & IWL_SEC_KEY_FLAG_MCAST_KEY) ? "group" : "pairwise", s->keys[free].flags,
+        s->keys[free].sta_mask);
+}
+
+/* every frame is answered as soon as it is queued, so there is never anything left to flush: the answer only
+ * says which queues the station has and where they stand */
+static void cmd_txpath_flush(IwlState *s, const IwlHcmd *c)
+{
+    IwlTxPathFlushCmd f = {};
+    IwlTxPathFlushRsp r = {};
+    uint32_t sta;
+    int i, n = 0;
+
+    memcpy(&f, c->data, MIN(c->len, sizeof(f)));
+    sta = le32_to_cpu(f.sta_id);
+    for (i = 1; i < NUM_TXQ && n < IWL_TX_FLUSH_QUEUE_RSP && sta < 32; i++) {
+        TxQ *q = &s->txq[i];
+
+        if (!q->valid || !(q->sta_mask & BIT(sta)) || !(le16_to_cpu(f.tid_mask) & BIT(q->tid))) {
+            continue;
+        }
+        r.queues[n].tid = cpu_to_le16(q->tid);
+        r.queues[n].queue_num = cpu_to_le16(i);
+        r.queues[n].read_before_flush = cpu_to_le16(q->rd & (q->size - 1));
+        r.queues[n].read_after_flush = r.queues[n].read_before_flush;
+        n++;
+    }
+    r.sta_id = cpu_to_le16(sta);
+    r.num_flushed_queues = cpu_to_le16(n);
+    respond(s, c, &r, sizeof(r));
+}
+
+/* numbers that keep the driver content: the signal of the access point, nothing measured */
+static void cmd_statistics(IwlState *s, const IwlHcmd *c)
+{
+    IwlStatsOperNtfyV15 n = {};
+    uint32_t energy = s->bss ? -s->bss->rssi : 0;
+    int i;
+
+    respond(s, c, NULL, 0);
+    n.type = FW_STATISTICS_OPERATIONAL;
+    n.version = 15;
+    n.size = cpu_to_le16(sizeof(n));
+    if (c->len >= 4 && (ldl_le_p(c->data) & IWL_STATISTICS_FLG_CLEAR)) {
+        n.flags = cpu_to_le32(IWL_STATISTICS_FLG_CLEAR);
+    }
+    for (i = 0; i < IWL_STATS_MAC_COUNT; i++) {
+        n.per_mac[i].beacon_filter_average_energy = cpu_to_le32(energy);
+        n.per_mac[i].beacon_average_energy = cpu_to_le32(energy);
+    }
+    for (i = 0; i < IWL_STATS_STA_COUNT; i++) {
+        n.per_sta_average_energy[i] = cpu_to_le32(energy);
+    }
+    notify(s, LEGACY_GROUP, STATISTICS_NOTIFICATION, &n, sizeof(n));
+}
+
+static void session_end(void *opaque)
+{
+    IwlState *s = opaque;
+
+    s->session.start = 0;
+    notify(s, MAC_CONF_GROUP, SESSION_PROTECTION_NOTIF, &s->session, sizeof(s->session));
+}
+
+/* the firmware is always free to sit on the channel, so a session starts at once and ends when its time is up;
+ * mac80211 waits for the start before it sends the authentication */
+static void cmd_session_protection(IwlState *s, const IwlHcmd *c)
+{
+    IwlSessionProtCmd p = {};
+
+    memcpy(&p, c->data, MIN(c->len, sizeof(p)));
+    respond_status(s, c, 0);
+    if (le32_to_cpu(p.action) == FW_CTXT_ACTION_REMOVE) {
+        /* the driver forgets the session when it removes it: no end notification */
+        timer_del(s->session_timer);
+        return;
+    }
+    if (le32_to_cpu(p.action) != FW_CTXT_ACTION_ADD) {
+        return;
+    }
+    s->session = (IwlSessionProtNotif){
+        .mac_link_id = cpu_to_le32(le32_to_cpu(p.id_and_color) & 0xff),
+        .status = cpu_to_le32(1),
+        .start = cpu_to_le32(1),
+        .conf_id = p.conf_id,
+    };
+    notify(s, MAC_CONF_GROUP, SESSION_PROTECTION_NOTIF, &s->session, sizeof(s->session));
+    timer_mod(s->session_timer, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + le32_to_cpu(p.duration_tu) * 1024ULL);
+}
+
+/* MCC_UPDATE_CMD (LAR): the answer is the "world" domain ("ZZ") whatever was asked, with the NVM's channel
+ * flags as the map. Layout: iwl_mcc_update_resp_v4 (notification version 5 for this firmware, below 8) */
+static void cmd_mcc_update(IwlState *s, const IwlHcmd *c)
+{
+    struct QEMU_PACKED {
+        uint32_t status;
+        uint16_t mcc, cap, time, geo_info;
+        uint8_t source_id, reserved[3];
+        uint32_t n_channels;
+        uint32_t channels[IWL_NVM_NUM_CHANNELS_EXT];
+    } r = {};
+    int i;
+
+    r.status = cpu_to_le32(0);                  /* MCC_RESP_NEW_CHAN_PROFILE */
+    r.mcc = cpu_to_le16('Z' << 8 | 'Z');
+    r.source_id = c->len >= 3 ? c->data[2] : 0;
+    r.n_channels = cpu_to_le32(IWL_NVM_NUM_CHANNELS_EXT);
+    for (i = 0; i < IWL_NVM_NUM_CHANNELS_EXT; i++) {
+        r.channels[i] = cpu_to_le32(nvm_channel_flags(i) & 0xffff);
+    }
+    DBG(s, "MCC update: answered \"ZZ\", %d channels", IWL_NVM_NUM_CHANNELS_EXT);
+    respond(s, c, &r, sizeof(r));
+}
+
+static void handle_cmd(IwlState *s, const IwlHcmd *c)
+{
+    uint16_t id = (c->group << 8) | c->cmd;
+    uint32_t zero = 0;
+
+    DBG(s, "cmd %02x.%02x v%u seq 0x%04x len %u", c->group, c->cmd, c->version, c->seq, c->len);
+    switch (id) {
+    case WIDE(REGULATORY_AND_NVM_GROUP, NVM_ACCESS_COMPLETE):
+        respond_status(s, c, 0);
+        /* a unified image finishes its init once the NVM is settled */
+        notify(s, LEGACY_GROUP, INIT_COMPLETE_NOTIF, &zero, 4);
+        break;
+    case WIDE(LONG_GROUP, 0xc8):                /* MCC_UPDATE_CMD */
+        if (s->lar) {
+            cmd_mcc_update(s, c);
+            break;
+        }
+        respond_status(s, c, 0);
+        break;
+    case WIDE(REGULATORY_AND_NVM_GROUP, NVM_GET_INFO):
+        cmd_nvm_get_info(s, c);
+        break;
+    case WIDE(LONG_GROUP, SCAN_REQ_UMAC):
+        cmd_scan_req(s, c);
+        break;
+    case WIDE(LONG_GROUP, SCAN_ABORT_UMAC):
+        cmd_scan_abort(s, c);
+        break;
+    case WIDE(DATA_PATH_GROUP, SCD_QUEUE_CONFIG_CMD):
+        cmd_scd_queue_cfg(s, c);
+        break;
+    case WIDE(LONG_GROUP, TXPATH_FLUSH):
+        cmd_txpath_flush(s, c);
+        break;
+    case WIDE(LONG_GROUP, STATISTICS_CMD):
+        cmd_statistics(s, c);
+        break;
+    case WIDE(DATA_PATH_GROUP, SEC_KEY_CMD):
+        cmd_sec_key(s, c);
+        break;
+    case WIDE(MAC_CONF_GROUP, SESSION_PROTECTION_CMD):
+        cmd_session_protection(s, c);
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "iwl-ax200: command %02x.%02x (v%u, %u bytes) answered with status 0\n",
+                      c->group, c->cmd, c->version, c->len);
+        respond_status(s, c, 0);
+        break;
+    }
+}
+
+/* reads one TFD and the buffers it points to, and hands the host command in them to handle_cmd */
+static void tfd_gather(IwlState *s, TxQ *q, uint32_t slot, GByteArray *buf)
+{
+    PCIDevice *pd = PCI_DEVICE(s);
+    uint8_t tfd[IWL_TFD_SIZE];
+    unsigned ntbs, i;
+
+    pci_dma_read(pd, q->tfd_ba + (uint64_t)slot * IWL_TFD_SIZE, tfd, sizeof(tfd));
+    ntbs = lduw_le_p(tfd) & 0x1f;
+    for (i = 0; i < ntbs && i < IWL_TFH_NUM_TBS; i++) {
+        uint16_t len = lduw_le_p(tfd + 2 + i * 10);
+        uint64_t addr = ldq_le_p(tfd + 2 + i * 10 + 2);
+        uint8_t *p;
+
+        if (!len) {
+            continue;
+        }
+        g_byte_array_set_size(buf, buf->len + len);
+        p = buf->data + buf->len - len;
+        pci_dma_read(pd, addr, p, len);
+    }
+}
+
+static void txq_process_cmd(IwlState *s, TxQ *q, uint32_t slot)
+{
+    g_autoptr(GByteArray) buf = g_byte_array_new();
+    IwlHcmd c = {};
+
+    tfd_gather(s, q, slot, buf);
+    if (buf->len < 4) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: command TFD %u with %u bytes\n", slot, buf->len);
+        return;
+    }
+    c.cmd = buf->data[0];
+    c.group = buf->data[1];
+    c.seq = lduw_le_p(buf->data + 2);
+    if (c.group) {
+        /* wide header: cmd, group, sequence, length, reserved, version */
+        if (buf->len < 8) {
+            return;
+        }
+        c.len = lduw_le_p(buf->data + 4);
+        c.version = buf->data[7];
+        c.data = buf->data + 8;
+        if (c.len > buf->len - 8) {
+            c.len = buf->len - 8;
+        }
+    } else {
+        c.data = buf->data + 4;
+        c.len = buf->len - 4;
+    }
+    handle_cmd(s, &c);
+}
+
+/*
+ * A frame on a data queue.  The TBs hold, back to back: the 4-byte command header, the TX command, the MAC header
+ * (2 bytes of padding after it when its length is not a multiple of 4), then the payload.  The firmware sends it
+ * and answers with a TX_CMD response; here "sending" is handing it to the access point.
+ */
+static void txq_process_frame(IwlState *s, int qid, TxQ *q, uint32_t slot)
+{
+    g_autoptr(GByteArray) buf = g_byte_array_new();
+    const size_t cmd_end = 4 + sizeof(IwlTxCmdGen2);
+    IwlTxCmdGen2 tx;
+    IwlTxResp r = {};
+    IwlKey *key = NULL;
+    g_autofree uint8_t *frame = NULL;
+    unsigned hdrlen, pad, flen, sta;
+    uint16_t seq, offload;
+
+    tfd_gather(s, q, slot, buf);
+    if (buf->len < cmd_end) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: txq %d: TFD %u with %u bytes\n", qid, slot, buf->len);
+        return;
+    }
+    seq = lduw_le_p(buf->data + 2);
+    memcpy(&tx, buf->data + 4, sizeof(tx));
+    offload = le16_to_cpu(tx.offload_assist);
+    hdrlen = ((offload >> TX_CMD_OFFLD_MH_SIZE_POS) & TX_CMD_OFFLD_MH_SIZE_MASK) * 2;
+    pad = (offload & TX_CMD_OFFLD_PAD) ? 2 : 0;
+    flen = le16_to_cpu(tx.len);
+    if (hdrlen < 10 || flen < hdrlen || cmd_end + pad + flen > buf->len) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: txq %d: bad TX command (header %u, frame %u, TBs %u)\n",
+                      qid, hdrlen, flen, buf->len);
+        return;
+    }
+    frame = g_malloc(flen + IEEE80211_CCMP_HDR_LEN);
+    memcpy(frame, buf->data + cmd_end, hdrlen);
+    memcpy(frame + hdrlen, buf->data + cmd_end + hdrlen + pad, flen - hdrlen);
+    if ((frame[0] & 0x8c) == 0x88 && hdrlen >= 26) {
+        /* QoS data: sequence numbers are the firmware's job in this API */
+        stw_le_p(frame + 22, (q->next_seq << 4) | (lduw_le_p(frame + 22) & 0xf));
+        q->next_seq = (q->next_seq + 1) & 0xfff;
+    }
+    if ((frame[0] & 0x0c) == 0x08 && !(le32_to_cpu(tx.flags) & IWL_TX_FLAGS_ENCRYPT_DIS)) {
+        /* the firmware encrypts: it puts in the CCMP header with the key's next packet number; the payload stays
+         * in clear here, the access point side takes it that way (and checks the key was the agreed one) */
+        key = key_find(s, false, q->sta_mask, 0);
+        if (key && !(key->flags & IWL_SEC_KEY_FLAG_NO_TX)) {
+            uint64_t pn = ++key->tx_pn;
+            uint8_t *ch = frame + hdrlen;
+
+            memmove(ch + IEEE80211_CCMP_HDR_LEN, ch, flen - hdrlen);
+            ch[0] = pn;
+            ch[1] = pn >> 8;
+            ch[2] = 0;
+            ch[3] = 0x20 | (key->id << 6);
+            ch[4] = pn >> 16;
+            ch[5] = pn >> 24;
+            ch[6] = pn >> 32;
+            ch[7] = pn >> 40;
+            frame[1] |= 0x40;
+            flen += IEEE80211_CCMP_HDR_LEN;
+        } else {
+            qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: txq %d: frame to encrypt but no key for the station\n",
+                          qid);
+            key = NULL;
+        }
+    }
+    DBG(s, "txq %d: frame fc 0x%04x, %u bytes to %02x:%02x:%02x:%02x:%02x:%02x, flags 0x%x", qid,
+        lduw_le_p(frame), flen, frame[4], frame[5], frame[6], frame[7], frame[8], frame[9], le32_to_cpu(tx.flags));
+
+    sta = q->sta_mask ? ctz32(q->sta_mask) : 0;
+    r.frame_count = 1;
+    r.initial_rate = cpu_to_le32(legacy_rate(s->bss ? s->bss->channel : 1));
+    r.seq_ctl = cpu_to_le16(lduw_le_p(frame + 22));
+    r.byte_cnt = tx.len;
+    r.ra_tid = (sta << 4) | (q->tid & 0xf);
+    r.frame_ctrl = cpu_to_le16(lduw_le_p(frame));
+    r.tx_queue = cpu_to_le16(qid);
+    r.status = cpu_to_le16(ap_acks(s, frame) ? TX_STATUS_SUCCESS : TX_STATUS_FAIL_LONG_LIMIT);
+    r.sequence = r.seq_ctl;
+    r.scd_ssn = cpu_to_le32((slot + 1) & (q->size - 1));
+    rx_packet(s, 0, LEGACY_GROUP, TX_CMD, seq, &r, sizeof(r));
+
+    ap_rx(s, frame, flen, key, offload & TX_CMD_OFFLD_L4_EN);
+}
+
+static void txq_kick(IwlState *s, int qid)
+{
+    TxQ *q = &s->txq[qid];
+
+    if (!q->valid) {
+        qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: write pointer for unknown queue %d\n", qid);
+        return;
+    }
+    while ((q->rd & (q->size - 1)) != (q->wr & (q->size - 1))) {
+        uint32_t slot = q->rd & (q->size - 1);
+
+        if (qid == (int)s->cmd_queue) {
+            txq_process_cmd(s, q, slot);
+        } else {
+            txq_process_frame(s, qid, q, slot);
+        }
+        q->rd++;
+    }
+}
+
+static void iwl_bh(void *opaque)
+{
+    IwlState *s = opaque;
+    int i;
+
+    if (s->fw != FW_ALIVE) {
+        return;
+    }
+    for (i = 0; i < NUM_TXQ; i++) {
+        if (i > 0 && s->tx_hold) {
+            break;                              /* tx-hold: data queues wait (the command queue, 0, goes on) */
+        }
+        if (s->txq[i].valid && s->txq[i].rd != s->txq[i].wr) {
+            txq_kick(s, i);
+        }
+    }
+}
+
+/* ---- peripheral registers and device memory (through HBUS) ---------------------------------------------- */
+
+static uint32_t prph_read(IwlState *s, uint32_t addr)
+{
+    gpointer v;
+
+    addr &= 0x00ffffff;
+    v = g_hash_table_lookup(s->prph, GUINT_TO_POINTER(addr));
+    return GPOINTER_TO_UINT(v);
+}
+
+static void prph_write(IwlState *s, uint32_t addr, uint32_t val)
+{
+    addr &= 0x00ffffff;
+    g_hash_table_insert(s->prph, GUINT_TO_POINTER(addr), GUINT_TO_POINTER(val));
+}
+
+static uint32_t sram_read(IwlState *s, uint32_t addr)
+{
+    return GPOINTER_TO_UINT(g_hash_table_lookup(s->sram, GUINT_TO_POINTER(addr)));
+}
+
+static void sram_write(IwlState *s, uint32_t addr, uint32_t val)
+{
+    g_hash_table_insert(s->sram, GUINT_TO_POINTER(addr), GUINT_TO_POINTER(val));
+}
+
+/* ---- BAR0 ------------------------------------------------------------------------------------------------ */
+
+static uint64_t iwl_read(void *opaque, hwaddr a, unsigned size)
+{
+    IwlState *s = opaque;
+    uint32_t v;
+
+    switch (a) {
+    case HBUS_TARG_PRPH_RDAT:
+        v = prph_read(s, s->prph_raddr);
+        DBG(s, "prph read 0x%06x = 0x%08x", s->prph_raddr & 0xffffff, v);
+        return v;
+    case HBUS_TARG_MEM_RDAT:
+        v = sram_read(s, s->mem_raddr);
+        s->mem_raddr += 4;
+        return v;
+    }
+    switch (size) {
+    case 1:
+        return s->regs[a];
+    case 2:
+        return lduw_le_p(&s->regs[a]);
+    default:
+        return reg32(s, a);
+    }
+}
+
+static void iwl_write(void *opaque, hwaddr a, uint64_t val, unsigned size)
+{
+    IwlState *s = opaque;
+    uint32_t v = val;
+
+    if (size == 1) {
+        s->regs[a] = v;
+        return;
+    }
+    if (size == 2) {
+        stw_le_p(&s->regs[a], v);
+        return;
+    }
+    if (a >= RFH_Q0_FRBDCB_WIDX_TRG && a < RFH_Q0_FRBDCB_WIDX_TRG + 4 * NUM_RXQ) {
+        int q = (a - RFH_Q0_FRBDCB_WIDX_TRG) / 4;
+
+        s->rxq[q].widx = v;
+        DBG(s, "rxq %d widx %u", q, v);
+        rxq_flush(s, q);
+        return;
+    }
+    switch (a) {
+    case CSR_HW_IF_CONFIG_REG:
+        /* the card always lets the driver own it (no CSME here) */
+        set_reg32(s, a, v);
+        return;
+    case CSR_RESET:
+        if (v & CSR_RESET_REG_FLAG_SW_RESET) {
+            DBG(s, "sw reset");
+            fw_reset(s);
+            set_reg32(s, CSR_MSIX_FH_INT_CAUSES_AD, 0);
+            set_reg32(s, CSR_MSIX_HW_INT_CAUSES_AD, 0);
+        }
+        if (v & CSR_RESET_REG_FLAG_FORCE_NMI) {
+            qemu_log_mask(LOG_GUEST_ERROR, "iwl-ax200: driver forced an NMI (it thinks the firmware hung)\n");
+        }
+        v &= ~(CSR_RESET_REG_FLAG_SW_RESET | CSR_RESET_REG_FLAG_FORCE_NMI);
+        if (v & CSR_RESET_REG_FLAG_STOP_MASTER) {
+            v |= CSR_RESET_REG_FLAG_MASTER_DISABLED;
+        } else {
+            v &= ~CSR_RESET_REG_FLAG_MASTER_DISABLED;
+        }
+        set_reg32(s, a, v);
+        return;
+    case CSR_GP_CNTRL:
+        /* the MAC clock runs while the driver asks for access or has set INIT_DONE; never going to sleep;
+         * the RF-kill switch reads "radio on" */
+        v &= ~(CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY | CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP);
+        if (v & (CSR_GP_CNTRL_REG_FLAG_INIT_DONE | CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ)) {
+            v |= CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY;
+        }
+        v |= CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW;
+        set_reg32(s, a, v);
+        return;
+    case CSR_HW_REV:
+    case CSR_HW_RF_ID:
+        return;                                 /* read-only */
+    case CSR_UCODE_DRV_GP1_SET:
+        set_reg32(s, CSR_UCODE_DRV_GP1, reg32(s, CSR_UCODE_DRV_GP1) | v);
+        return;
+    case CSR_UCODE_DRV_GP1_CLEAR:
+        set_reg32(s, CSR_UCODE_DRV_GP1, reg32(s, CSR_UCODE_DRV_GP1) & ~v);
+        return;
+    case CSR_CTXT_INFO_BA + 4:
+        set_reg32(s, a, v);
+        ctxt_info_kick(s, ((uint64_t)v << 32) | reg32(s, CSR_CTXT_INFO_BA));
+        return;
+    case CSR_MSIX_FH_INT_CAUSES_AD:
+    case CSR_MSIX_HW_INT_CAUSES_AD:
+        set_reg32(s, a, reg32(s, a) & ~v);     /* write 1 to clear */
+        return;
+    case HBUS_TARG_PRPH_WADDR:
+        s->prph_waddr = v;
+        return;
+    case HBUS_TARG_PRPH_RADDR:
+        s->prph_raddr = v;
+        return;
+    case HBUS_TARG_PRPH_WDAT:
+        DBG(s, "prph write 0x%06x = 0x%08x", s->prph_waddr & 0xffffff, v);
+        prph_write(s, s->prph_waddr, v);
+        return;
+    case HBUS_TARG_MEM_RADDR:
+        s->mem_raddr = v;
+        return;
+    case HBUS_TARG_MEM_WADDR:
+        s->mem_waddr = v;
+        return;
+    case HBUS_TARG_MEM_WDAT:
+        sram_write(s, s->mem_waddr, v);
+        s->mem_waddr += 4;
+        return;
+    case HBUS_TARG_WRPTR: {
+        int q = (v >> 16) & 0x1ff;
+
+        if (q < NUM_TXQ) {
+            s->txq[q].wr = v & 0xffff;
+            qemu_bh_schedule(s->bh);
+        }
+        return;
+    }
+    }
+    set_reg32(s, a, v);
+}
+
+static const MemoryRegionOps iwl_ops = {
+    .read = iwl_read,
+    .write = iwl_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/* ---- the network behind the access points ------------------------------------------------------------------ */
+
+/* a packet from the network: the access point passes on what is for its client, or for everyone */
+static ssize_t iwl_net_receive(NetClientState *nc, const uint8_t *buf, size_t size)
+{
+    IwlState *s = qemu_get_nic_opaque(nc);
+
+    if (s->fw == FW_ALIVE && s->bss && size >= 14 && ((buf[0] & 1) || !memcmp(buf, s->link.sta, 6))) {
+        ap_send_packet(s, buf, size);
+    }
+    return size;
+}
+
+static NetClientInfo iwl_net_info = {
+    .type = NET_CLIENT_DRIVER_NIC,
+    .size = sizeof(NICState),
+    .receive = iwl_net_receive,
+};
+
+/* ---- device ---------------------------------------------------------------------------------------------- */
+
+static void iwl_reset_regs(IwlState *s)
+{
+    const uint8_t *mac = s->conf.macaddr.a;
+    int i;
+
+    memset(s->regs, 0, sizeof(s->regs));
+    set_reg32(s, CSR_HW_REV, IWL_AX200_HW_REV);
+    set_reg32(s, CSR_HW_RF_ID, IWL_AX200_RF_ID);
+    set_reg32(s, CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW);
+    /* everything masked until the driver opens it */
+    set_reg32(s, CSR_MSIX_FH_INT_MASK_AD, 0xffffffff);
+    set_reg32(s, CSR_MSIX_HW_INT_MASK_AD, 0xffffffff);
+    /* the MAC address, the way the card's OTP shows it in CSR (bytes 3..0 in the first word, 5..4 in the
+     * second; the driver flips them back) */
+    set_reg32(s, CSR_MAC_ADDR0_OTP, mac[3] | mac[2] << 8 | mac[1] << 16 | (uint32_t)mac[0] << 24);
+    set_reg32(s, CSR_MAC_ADDR1_OTP, mac[5] | mac[4] << 8);
+    g_hash_table_remove_all(s->prph);
+    g_hash_table_remove_all(s->sram);
+    for (i = 0; i < NUM_RXQ; i++) {
+        g_queue_init(&s->rxq[i].pending);
+    }
+}
+
+static void iwl_reset(DeviceState *dev)
+{
+    IwlState *s = IWL_AX200(dev);
+
+    fw_reset(s);
+    iwl_reset_regs(s);
+}
+
+static void iwl_realize(PCIDevice *pd, Error **errp)
+{
+    IwlState *s = IWL_AX200(pd);
+    int i;
+
+    pd->config[PCI_INTERRUPT_PIN] = 1;
+    memory_region_init_io(&s->bar0, OBJECT(s), &iwl_ops, s, "iwl-ax200-bar0", BAR0_SIZE);
+    pci_register_bar(pd, 0, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64, &s->bar0);
+    if (pcie_endpoint_cap_init(pd, 0x40) < 0) {
+        error_setg(errp, "iwl-ax200: PCIe capability");
+        return;
+    }
+    if (pci_pm_init(pd, 0xc8, errp) < 0) {
+        return;
+    }
+    if (msix_init(pd, MSIX_VECTORS, &s->bar0, 0, MSIX_TABLE_OFF, &s->bar0, 0, MSIX_PBA_OFF, 0xb0, errp) < 0) {
+        return;
+    }
+    for (i = 0; i < MSIX_VECTORS; i++) {
+        msix_vector_use(pd, i);
+    }
+    s->prph = g_hash_table_new(g_direct_hash, g_direct_equal);
+    s->sram = g_hash_table_new(g_direct_hash, g_direct_equal);
+    s->boot_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, fw_booted, s);
+    s->scan_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, scan_done, s);
+    s->session_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, session_end, s);
+    s->beacon_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, ap_beacon, s);
+    s->link_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, ap_link_start, s);
+    s->bh = qemu_bh_new_guarded(iwl_bh, s, &DEVICE(pd)->mem_reentrancy_guard);
+    qemu_macaddr_default_if_unset(&s->conf.macaddr);
+    s->nic = qemu_new_nic(&iwl_net_info, &s->conf, object_get_typename(OBJECT(s)), DEVICE(pd)->id,
+                          &DEVICE(pd)->mem_reentrancy_guard, s);
+    iwl_reset_regs(s);
+}
+
+static void iwl_exit(PCIDevice *pd)
+{
+    IwlState *s = IWL_AX200(pd);
+
+    fw_reset(s);
+    timer_free(s->boot_timer);
+    timer_free(s->scan_timer);
+    timer_free(s->session_timer);
+    timer_free(s->beacon_timer);
+    timer_free(s->link_timer);
+    qemu_bh_delete(s->bh);
+    msix_uninit(pd, &s->bar0, &s->bar0);
+    qemu_del_nic(s->nic);
+    g_hash_table_destroy(s->prph);
+    g_hash_table_destroy(s->sram);
+}
+
+static const Property iwl_props[] = {
+    DEFINE_NIC_PROPERTIES(IwlState, conf),
+    DEFINE_PROP_BOOL("debug", IwlState, debug, false),
+    /* the error-table addresses of iwlwifi-cc-a0-77.ucode (its debug-address TLVs 55 and 54); another
+     * firmware file has its own (tools/ucode-info.py --tlvs) */
+    DEFINE_PROP_UINT32("lmac-err-table", IwlState, lmac_err_table, 0x004dff20),
+    /* how soon the access point starts the key agreement after its association response (real ones: at
+     * once); 0 makes message 1 race the driver's own post-association set-up */
+    DEFINE_PROP_UINT32("eapol-delay", IwlState, eapol_delay, 20),
+    DEFINE_PROP_BOOL("roam-ap", IwlState, roam_ap, false),
+    DEFINE_PROP_BOOL("lar", IwlState, lar, false),
+    DEFINE_PROP_BOOL("ap5", IwlState, ap5, false),
+    DEFINE_PROP_BOOL("hidden-ap", IwlState, hidden_ap, false),
+    DEFINE_PROP_UINT32("umac-err-table", IwlState, umac_err_table, 0x00880128),
+};
+
+static void iwl_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+
+    k->realize = iwl_realize;
+    k->exit = iwl_exit;
+    k->vendor_id = PCI_VENDOR_ID_INTEL;
+    k->device_id = 0x2723;
+    k->subsystem_vendor_id = PCI_VENDOR_ID_INTEL;
+    k->subsystem_id = 0x0084;           /* the retail AX200NGW */
+    k->revision = 0x1a;
+    k->class_id = PCI_CLASS_NETWORK_OTHER;
+    device_class_set_legacy_reset(dc, iwl_reset);
+    device_class_set_props(dc, iwl_props);
+    dc->desc = "Intel Wi-Fi 6 AX200 (modelled at the driver interface)";
+    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
+}
+
+/* test aid (qom-set DEV fw-crash on): the running firmware "asserts": it stops (as after a reset, so nothing more
+ * is answered until the driver reloads it) and raises the SW_ERR interrupt cause, as a real firmware assert does */
+static bool iwl_get_fw_crash(Object *obj, Error **errp)
+{
+    return false;
+}
+
+static void iwl_set_fw_crash(Object *obj, bool value, Error **errp)
+{
+    IwlState *s = IWL_AX200(obj);
+
+    if (!value || s->fw != FW_ALIVE) {
+        return;
+    }
+    DBG(s, "firmware crash (fw-crash)");
+    fw_reset(s);
+    /* the error logs a real firmware leaves at the addresses its ALIVE gave (fw/dump.c's iwl_error_event_table
+     * and iwl_umac_error_event_table): valid, error_id, and a recognisable data1 ("MODL"); the rest zero */
+    for (int i = 0; i < 40; i++) {
+        sram_write(s, s->lmac_err_table + 4 * i, 0);
+    }
+    for (int i = 0; i < 15; i++) {
+        sram_write(s, s->umac_err_table + 4 * i, 0);
+    }
+    sram_write(s, s->lmac_err_table, 1);                    /* valid */
+    sram_write(s, s->lmac_err_table + 4, 0x00000035);       /* error_id: SYSASSERT */
+    sram_write(s, s->lmac_err_table + 4 * 7, 0x4d4f444c);   /* data1 */
+    sram_write(s, s->umac_err_table, 1);
+    sram_write(s, s->umac_err_table + 4, 0x20000035);
+    sram_write(s, s->umac_err_table + 4 * 6, 0x4d4f444c);
+    raise_cause(s, true, MSIX_HW_CAUSE_SW_ERR);
+}
+
+/* test aid (qom-set DEV gtk-rekey on): the access point starts a group key handshake with the client, as real
+ * ones do every so often; its group frames switch to the new key once the client has answered */
+static bool iwl_get_gtk_rekey(Object *obj, Error **errp)
+{
+    return false;
+}
+
+static void iwl_set_gtk_rekey(Object *obj, bool value, Error **errp)
+{
+    IwlState *s = IWL_AX200(obj);
+
+    if (value && s->associated) {
+        DBG(s, "ap: group key handshake %s", anx_ap_group_rekey(&s->link) ? "started" : "not possible now");
+    }
+}
+
+/* test aid (qom-set DEV ptk-rekey on): the access point starts a new 4-way handshake on the open link (a
+ * pairwise rekey, as APs with a PTK lifetime do); data keeps the old key until the client's fourth message */
+static bool iwl_get_ptk_rekey(Object *obj, Error **errp)
+{
+    return false;
+}
+
+static void iwl_set_ptk_rekey(Object *obj, bool value, Error **errp)
+{
+    IwlState *s = IWL_AX200(obj);
+
+    if (value && s->associated) {
+        DBG(s, "ap: pairwise rekey %s", anx_ap_pairwise_rekey(&s->link) ? "started" : "not possible now");
+    }
+}
+
+/* test aid (qom-set DEV tx-hold on|off): while on, frames on the data queues are not sent and not answered,
+ * so the driver's TX ring fills up as on a congested channel; off sends everything that waited */
+static bool iwl_get_tx_hold(Object *obj, Error **errp)
+{
+    return IWL_AX200(obj)->tx_hold;
+}
+
+static void iwl_set_tx_hold(Object *obj, bool value, Error **errp)
+{
+    IwlState *s = IWL_AX200(obj);
+
+    s->tx_hold = value;
+    DBG(s, "tx-hold %s", value ? "on" : "off");
+    if (!value) {
+        qemu_bh_schedule(s->bh);
+    }
+}
+
+static void iwl_instance_init(Object *obj)
+{
+    IwlState *s = IWL_AX200(obj);
+
+    object_property_add_uint32_ptr(obj, "aps-off", &s->aps_off, OBJ_PROP_FLAG_READWRITE);
+    object_property_add_bool(obj, "fw-crash", iwl_get_fw_crash, iwl_set_fw_crash);
+    object_property_add_bool(obj, "gtk-rekey", iwl_get_gtk_rekey, iwl_set_gtk_rekey);
+    object_property_add_bool(obj, "ptk-rekey", iwl_get_ptk_rekey, iwl_set_ptk_rekey);
+    object_property_add_bool(obj, "tx-hold", iwl_get_tx_hold, iwl_set_tx_hold);
+}
+
+static const TypeInfo iwl_types[] = {
+    {
+        .name = TYPE_IWL_AX200,
+        .parent = TYPE_PCI_DEVICE,
+        .instance_size = sizeof(IwlState),
+        .instance_init = iwl_instance_init,
+        .class_init = iwl_class_init,
+        .interfaces = (const InterfaceInfo[]) {
+            { INTERFACE_PCIE_DEVICE },
+            { },
+        },
+    },
+};
+
+DEFINE_TYPES(iwl_types)

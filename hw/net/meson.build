@@ -70,3 +70,4 @@ stub_ss.add(files('rocker/rocker-stubs.c'))
 system_ss.add(files('rocker/rocker-hmp-cmds.c'))
 
 subdir('can')
+system_ss.add(when: 'CONFIG_IWL_AX200', if_true: files('iwl-ax200.c', 'anx_wifi_ap.c'))
