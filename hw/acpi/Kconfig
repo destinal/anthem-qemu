@@ -70,6 +70,10 @@ config ACPI_VMCLOCK
     default y
     depends on PC
 
+config ACPI_LAPTOP
+    bool
+    depends on ACPI && ISA_BUS && PCI
+
 config ACPI_VIOT
     bool
     depends on ACPI

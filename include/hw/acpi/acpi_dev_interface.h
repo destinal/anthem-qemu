@@ -14,6 +14,11 @@ typedef enum {
     ACPI_VMGENID_CHANGE_STATUS = 32,
     ACPI_POWER_DOWN_STATUS = 64,
     ACPI_GENERIC_ERROR = 128,
+    ACPI_BATTERY_STATUS = 0x100,        /* _GPE._E08 */
+    ACPI_AC_ADAPTER_STATUS = 0x200,     /* _GPE._E09 */
+    ACPI_LID_STATUS = 0x400,            /* _GPE._E0A */
+    ACPI_SLEEP_BUTTON_STATUS = 0x800,   /* _GPE._E0B */
+    ACPI_BACKLIGHT_STATUS = 0x1000,     /* _GPE._E0C */
 } AcpiEventStatusBits;
 
 #define TYPE_ACPI_DEVICE_IF "acpi-device-interface"
