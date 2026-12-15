@@ -2698,10 +2698,28 @@ int pci_add_capability(PCIDevice *pdev, uint8_t cap_id,
         }
     }
 
-    config = pdev->config + offset;
-    config[PCI_CAP_LIST_ID] = cap_id;
-    config[PCI_CAP_LIST_NEXT] = pdev->config[PCI_CAPABILITY_LIST];
-    pdev->config[PCI_CAPABILITY_LIST] = offset;
+    /*
+     * Link the capability in ascending offset order, as hardware lays the
+     * list out, instead of at the head. Offsets are handed out upwards, so
+     * linking at the head gives a list that runs from the highest offset
+     * down, and macOS's IOPCIFamily cannot walk that: its cached lookup
+     * returns the next capability above an offset while its fallback follows
+     * the links, and a driver asking for each vendor capability in turn
+     * (AppleVirtIOPCITransport) goes round between two of them for ever.
+     */
+    {
+        uint8_t prev = PCI_CAPABILITY_LIST;
+        uint8_t next = pdev->config[PCI_CAPABILITY_LIST];
+
+        while (next && next < offset) {
+            prev = next + PCI_CAP_LIST_NEXT;
+            next = pdev->config[prev];
+        }
+        config = pdev->config + offset;
+        config[PCI_CAP_LIST_ID] = cap_id;
+        config[PCI_CAP_LIST_NEXT] = next;
+        pdev->config[prev] = offset;
+    }
     pdev->config[PCI_STATUS] |= PCI_STATUS_CAP_LIST;
     memset(pdev->used + offset, 0xFF, QEMU_ALIGN_UP(size, 4));
     /* Make capability read-only by default */
