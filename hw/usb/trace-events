@@ -380,6 +380,18 @@ canokey_handle_data_in(uint8_t ep_in, uint32_t in_len) "ep %d len %d"
 canokey_realize(void)
 canokey_unrealize(void)
 
+# dev-ax88179.c
+usb_ax88179_reset(void) ""
+usb_ax88179_link(bool up) "link %d"
+usb_ax88179_ctrl(int req, int value, int index, int len, unsigned data) "req 0x%04x value 0x%04x index 0x%04x len %d data 0x%04x"
+usb_ax88179_unknown_req(int req, int value, int index, int len) "req 0x%04x value 0x%04x index 0x%04x len %d"
+usb_ax88179_rx(size_t size, uint32_t hdr, uint32_t queued) "size %zu hdr 0x%08x queued %u"
+usb_ax88179_rx_filtered(size_t size) "size %zu"
+usb_ax88179_bulk_in(uint32_t frames, size_t len, size_t max) "frames %u len %zu of %zu"
+usb_ax88179_tx(uint32_t len, uint32_t w2) "len %u hdr2 0x%08x"
+usb_ax88179_data(int pid, int ep, size_t size, int status, int actual) "pid 0x%x ep %d size %zu status %d actual %d"
+usb_ax88179_tx_overflow(uint32_t have, size_t add) "have %u add %zu"
+
 # dev-rtl8153.c
 usb_rtl8153_reset(void) ""
 usb_rtl8153_link(int up) "link %d"

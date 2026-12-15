@@ -115,6 +115,11 @@ config USB_RTL8153
     default y
     depends on USB
 
+config USB_AX88179
+    bool
+    default y
+    depends on USB
+
 config USB_SMARTCARD
     bool
     default y
