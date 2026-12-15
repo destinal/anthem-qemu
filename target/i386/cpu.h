@@ -2335,6 +2335,15 @@ struct ArchCPU {
     CPUState parent_obj;
 
     CPUX86State env;
+
+    /* CPUID leaves 0x15 and 0x16, as another processor has them; 0: not reported */
+    uint32_t tsc_ratio_den;
+    uint32_t tsc_ratio_num;
+    uint32_t tsc_crystal_hz;
+    uint32_t freq_base_mhz;
+    uint32_t freq_max_mhz;
+    uint32_t freq_bus_mhz;
+
     VMChangeStateEntry *vmsentry;
 
     uint64_t ucode_rev;

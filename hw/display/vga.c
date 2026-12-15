@@ -725,6 +725,8 @@ void vbe_ioport_write_index(void *opaque, uint32_t addr, uint32_t val)
     s->vbe_index = val;
 }
 
+void (*vga_mode_set_hook)(void);
+
 void vbe_ioport_write_data(void *opaque, uint32_t addr, uint32_t val)
 {
     VGACommonState *s = opaque;
@@ -762,6 +764,9 @@ void vbe_ioport_write_data(void *opaque, uint32_t addr, uint32_t val)
             if ((val & VBE_DISPI_ENABLED) &&
                 !(s->vbe_regs[VBE_DISPI_INDEX_ENABLE] & VBE_DISPI_ENABLED)) {
 
+                if (vga_mode_set_hook) {
+                    vga_mode_set_hook();
+                }
                 s->vbe_regs[VBE_DISPI_INDEX_VIRT_WIDTH] = 0;
                 s->vbe_regs[VBE_DISPI_INDEX_X_OFFSET] = 0;
                 s->vbe_regs[VBE_DISPI_INDEX_Y_OFFSET] = 0;

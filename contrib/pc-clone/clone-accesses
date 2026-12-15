@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""The accesses nothing answered, from pc-clone's trace, with the names the machine's firmware has for them.
+
+    clone-accesses [--all] BUNDLE TRACE...      a table (several traces: side by side)
+
+Accesses to the registers of PCI functions without a model are one line for each function; --all lists them.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+"""
+import glob
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from aslfields import Asl  # noqa: E402
+
+# PCH private registers: port ID -> what is behind it (Intel 300/400 series)
+PORTS = {0x6A: "GPIO community 4", 0x6B: "GPIO community 3", 0x6C: "GPIO community 2 (deep sleep well)",
+         0x6D: "GPIO community 1", 0x6E: "GPIO community 0", 0x88: "DMI", 0xAD: "clocks (ICC)", 0xC2: "DCI?",
+         0xC3: "RTC", 0xC4: "interrupt routing (ITSS)", 0xC5: "PMC sideband", 0xC7: "LPC/eSPI", 0xCA: "SerialIO",
+         0xBA: "PSF1", 0xBB: "PSF2", 0xBC: "PSF3", 0xBD: "PSF4", 0xE5: "xDCI"}
+KNOWN = {("io", 0x80): "POST code", ("io", 0x2FF): "COM2 (probe)", ("io", 0x2F9): "COM2 (probe)",
+         ("io", 0x3E9): "COM3 (probe)", ("io", 0x2E9): "COM4 (probe)", ("mem", 0xFED40000): "TPM (probe)",
+         ("io", 0x1830): "SMI_EN", ("io", 0x1834): "SMI_STS", ("io", 0x1850): "PM2_CNT", ("io", 0x1814): "C3 entry",
+         ("mem", 0xFE03401C): "LPSS UART (macOS's kernel looks for one)",
+         ("mem", 0xFE03601C): "LPSS UART (macOS's kernel looks for one)", ("mem", 0xFE001800): "PWRM +0x1800",
+         ("io", 0x4E): "a second Super I/O (probe)", ("io", 0x4F): "a second Super I/O (probe)",
+         ("io", 0x1815): "C6 entry", ("io", 0x1816): "C7 entry"}
+
+
+def main():
+    every = "--all" in sys.argv
+    sys.argv = [a for a in sys.argv if a != "--all"]
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    B = sys.argv[1]
+    asl = Asl()
+    for f in sorted(glob.glob(os.path.join(B, "dsl", "*.dsl"))):
+        asl.add(os.path.basename(f)[:-4], open(f, encoding="latin-1").read())
+    sbrg = json.load(open(os.path.join(B, "values.json"))).get("SBRG", 0xFD000000)
+    spans = []
+    for name, space, *_ in asl.regions:
+        at = asl.at(name)
+        if at and at[0] in ("SystemMemory", "SystemIO"):
+            spans.append(("io" if at[0] == "SystemIO" else "mem", at[1], at[2], name))
+
+    def name(space, addr, n, where):
+        out = []
+        if (space, addr) in KNOWN:
+            out.append(KNOWN[space, addr])
+        if space == "mem" and sbrg <= addr < sbrg + 0x1000000:
+            port, off = addr - sbrg >> 16, addr & 0xFFFF
+            out.append("port %02X (%s) +0x%x" % (port, PORTS.get(port, "?"), off))
+        if space == "pci":
+            return where.replace("PCI-", "").replace("-", " ") + " +0x%x" % (addr & 0xFFFFFFFF)
+        if where == "EC RAM":
+            return "EC RAM 0x%02x" % (addr - 0x6200)
+        if where == "Super I/O":
+            return "Super I/O device %d register 0x%02x" % (addr >> 8, addr & 255)
+        for sp, base, length, region in spans:
+            if sp == space and base <= addr < base + length:
+                bit = 8 * (addr - base)
+                f = [x[0] for x in asl.fields.get(region, []) if x[1] < bit + 8 * n and x[1] + x[2] > bit]
+                out.append(region + ("." + "/".join(f[:3]) if f else ""))
+        return "; ".join(dict.fromkeys(out))
+
+    rows, order = {}, []
+    for k, f in enumerate(sys.argv[2:]):
+        first = {}
+        for l in open(f):
+            w = l.split()
+            if w[0] == "first":
+                key = (w[2], int(w[4], 16), int(w[5]), w[3])
+                first[key] = (int(w[1]), w[6], " ".join(w[7:]))
+                if key not in rows:
+                    rows[key] = [None] * (len(sys.argv) - 2)
+                    order.append(key)
+                rows[key][k] = [1, w[6], " ".join(w[7:]), int(w[1])]
+            elif w[0] == "total":
+                key = (w[2], int(w[4], 16), int(w[5]), w[3])
+                if key in rows and rows[key][k]:
+                    rows[key][k][0] = int(w[1])
+    print("| space | address | size | | %s | value | what |" % " | ".join(os.path.basename(os.path.dirname(os.path.abspath(f)))
+                                                                        for f in sys.argv[2:]))
+    print("|---" * (6 + len(sys.argv) - 2) + "|")
+    stubs = {}
+    for key in list(order):
+        if key[0] == "pci" and not every:
+            x = next(x for x in rows[key] if x)
+            g = stubs.setdefault(x[2], [[0] * len(rows[key]), set()])
+            g[1].add((key[1] & 0xFFFFFFFF, key[3]))
+            for k, c in enumerate(rows[key]):
+                g[0][k] += c[0] if c else 0
+            order.remove(key)
+    for where, (counts, regs) in sorted(stubs.items()):
+        offs = sorted({a for a, _ in regs})
+        print("| pci | %s | | %s | %s | | %d registers: %s |" % (
+            where[4:].replace("-", " "), "/".join(sorted({"read" if w == "read" else "write" for _, w in regs})),
+            " | ".join(str(c or "") for c in counts), len(offs),
+            " ".join("+%x" % a for a in offs[:6]) + (" .." if len(offs) > 6 else "")))
+    for key in sorted(order, key=lambda q: (q[0], q[1], q[3])):
+        r = rows[key]
+        any_ = next(x for x in r if x)
+        print("| %s | 0x%x | %d | %s | %s | %s | %s |" % (
+            key[0], key[1] & 0xFFFFFFFF if key[0] == "pci" else key[1], key[2], key[3],
+            " | ".join(str(x[0]) if x else "" for x in r), any_[1], name(key[0], key[1], key[2], any_[2])))
+
+
+if __name__ == "__main__":
+    main()

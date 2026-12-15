@@ -6,7 +6,7 @@
 #define TYPE_QEMU_XHCI "qemu-xhci"
 #define TYPE_XHCI_SYSBUS "sysbus-xhci"
 
-#define XHCI_MAXPORTS_2 15
+#define XHCI_MAXPORTS_2 16
 #define XHCI_MAXPORTS_3 15
 
 #define XHCI_MAXPORTS (XHCI_MAXPORTS_2 + XHCI_MAXPORTS_3)

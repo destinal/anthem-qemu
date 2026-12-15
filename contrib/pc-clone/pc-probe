@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""Records a PC's hardware and firmware tables, for a virtual machine that looks like it (PROFILE-FORMAT.md).
+
+    sudo ./pc-probe [FOLDER]            FOLDER: where to (default: ./pc-profile-BOARD); it must not exist yet
+    sudo ./pc-probe --check FILE...     searches files or folders for this computer's identifiers, and changes nothing
+
+It only reads. It leaves out or blanks what identifies this one computer: serial numbers, asset tags, UUIDs, MAC
+addresses, monitor serials, Windows product keys. At the end it searches everything it wrote for this computer's own
+identifiers, and deletes the result if it finds one. What is left is the firmware's code (its makers' copyright:
+give a profile only to people you would give a BIOS image), and which parts are in the computer.
+
+Needs root, Linux and Python 3.6; nothing else has to be installed. Best run soon after a start: the kernel's own
+messages from the start are then still there, and go in too (filtered).
+
+SPDX-License-Identifier: GPL-2.0-or-later
+"""
+import ctypes
+import glob
+import json
+import mmap
+import os
+import platform
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+FORMAT = 1
+# MSDM: the Windows key. WPBT: a program of the maker's that Windows runs. SLIC: the licence marker.
+NO_TABLES = ("MSDM", "WPBT", "SLIC")
+# SMBIOS structures that say what hardware there is; makers' own ones (128 and up) can hold anything
+SMBIOS_KEPT = {0, 1, 2, 3, 4, 7, 8, 9, 16, 17, 19, 20, 22, 26, 27, 28, 29, 32, 41, 127}
+# type -> offsets of string numbers that identify one computer
+SMBIOS_STRINGS = {1: (0x07, 0x19), 2: (0x07, 0x08), 3: (0x07, 0x08), 4: (0x20, 0x21), 17: (0x18, 0x19),
+                  22: (0x07, 0x11), 27: (), 39: (0x08, 0x09, 0x0A)}
+PLACEHOLDERS = re.compile(r"^(default string|to be filled.*|none|n/?a|unknown|not (specified|available|provided).*|"
+                          r"system serial number|chassis serial number|base board serial number|serial ?number|"
+                          r"asset.*|sku|no asset.*|o\.?e\.?m\.?|invalid|empty|[0x .\-_]+|1?2345678\d*|f+)$", re.I)
+
+
+def read(path, mode="b"):
+    try:
+        with open(path, "rb") as f:
+            d = f.read()
+    except OSError:
+        return None
+    return d if mode == "b" else d.decode("utf-8", "replace").strip("\0\n ")
+
+
+def txt(path):
+    return read(path, "t") or ""
+
+
+class Profile:
+    def __init__(self, folder):
+        self.folder, self.left_out = folder, []
+
+    def put(self, name, data):
+        if data is None or len(data) == 0:
+            return
+        path = os.path.join(self.folder, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data if isinstance(data, (bytes, bytearray)) else data.encode())
+
+
+# ---- what identifies this computer ----
+
+class Identifiers:
+    """kind -> values; text is looked for in any case and as UTF-16, bytes in both orders"""
+
+    def __init__(self):
+        self.text, self.raw = {}, {}
+
+    def add(self, kind, value):
+        value = (value or "").strip()
+        # an empty value, of a network tunnel for one, is found in every file
+        if len(value) >= 4 and not PLACEHOLDERS.match(value):
+            self.text.setdefault(value.lower(), kind)
+
+    def add_raw(self, kind, value):
+        if len(value) >= 4 and len(set(value)) > 2:
+            self.raw.setdefault(bytes(value), kind)
+
+    def add_mac(self, kind, value):
+        h = re.sub(r"[^0-9a-f]", "", (value or "").lower())
+        if len(h) != 12 or len(set(h)) <= 2:
+            return
+        b = bytes.fromhex(h)
+        for sep in (":", "-", "", "."):
+            self.add(kind, sep.join(h[i:i + 2] for i in range(0, 12, 2)))
+        for v in (b, b[::-1], b[:3] + b"\xff\xff" + b[3:], (b[:3] + b"\xff\xff" + b[3:])[::-1],
+                  bytes([b[0] ^ 2]) + b[1:3] + b"\xff\xfe" + b[3:]):
+            self.add_raw(kind, v)
+
+    def add_uuid(self, kind, value):
+        h = re.sub(r"[^0-9a-f]", "", (value or "").lower())
+        if len(h) == 32 and len(set(h)) > 2:
+            b = bytes.fromhex(h)
+            self.add(kind, value)
+            self.add(kind, h)
+            self.add_raw(kind, b)
+            self.add_raw(kind, b[3::-1] + b[5:3:-1] + b[7:5:-1] + b[8:])
+
+    def collect(self, dmi):
+        for f in glob.glob("/sys/class/dmi/id/*serial") + glob.glob("/sys/class/dmi/id/*asset_tag"):
+            self.add("SMBIOS " + os.path.basename(f), txt(f))
+        self.add_uuid("system UUID", txt("/sys/class/dmi/id/product_uuid"))
+        for t, data, strings in dmi:
+            for off in SMBIOS_STRINGS.get(t, ()):
+                if off < len(data) and 0 < data[off] <= len(strings):
+                    self.add("SMBIOS type %d" % t, strings[data[off] - 1].decode("latin-1"))
+        for f in glob.glob("/sys/class/net/*/address") + glob.glob("/sys/class/bluetooth/*/address") + \
+                glob.glob("/sys/class/ieee80211/*/macaddress"):
+            self.add_mac("MAC address", txt(f))
+        for f in glob.glob("/sys/class/block/*/device/serial") + glob.glob("/sys/class/nvme/*/serial") + \
+                glob.glob("/sys/class/block/*/serial"):
+            self.add("disk serial", txt(f))
+        for f in glob.glob("/sys/class/block/*/wwid") + glob.glob("/sys/class/block/*/device/wwid"):
+            for w in re.split(r"[ _]+", txt(f)):
+                self.add("disk id", re.sub(r"^(eui|naa|nvme|t10)\.", "", w) if len(w) > 11 else "")
+        for f in glob.glob("/sys/bus/usb/devices/*/serial"):
+            # devices that all have the same "serial", such as a driver's version or a bus address
+            s = txt(f)
+            if len(s) >= 6 and not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]", s):
+                self.add("USB serial", s)
+        for f in glob.glob("/sys/class/power_supply/*/serial_number"):
+            self.add("battery serial", txt(f))
+        for d in ("by-uuid", "by-partuuid"):
+            for f in glob.glob("/dev/disk/%s/*" % d):
+                self.add("file system UUID", os.path.basename(f))
+        self.add("machine id", txt("/etc/machine-id"))
+        host = platform.node().split(".")[0]
+        if host.lower() not in ("localhost", "archlinux", "fedora", "ubuntu", "debian", "linux", "desktop"):
+            self.add("host name", host)
+        for l in txt("/etc/passwd").split("\n"):
+            w = l.split(":")
+            if len(w) > 5 and w[2].isdigit() and 1000 <= int(w[2]) < 60000:
+                self.add("user name", w[0])
+                self.add("user's name", w[4].split(",")[0])
+        for f in glob.glob("/sys/class/drm/*/edid"):
+            e = read(f) or b""
+            if len(e) >= 128 and len(set(e[12:16])) > 2:
+                self.add_raw("monitor serial", e[12:16])
+            for s in edid_serials(e):
+                self.add("monitor serial", s)
+        key = read("/sys/firmware/acpi/tables/MSDM") or b""
+        self.add("Windows product key", key[-29:].decode("latin-1"))
+        for f in glob.glob("/sys/bus/pci/devices/*/config"):
+            c = read(f) or b""
+            at = serial_capability(c)
+            if at and any(c[at + 4:at + 12]):
+                self.add_raw("PCIe device serial number", c[at + 4:at + 12])
+
+    def search_variables(self, path):
+        """the loader's list of firmware variables has numbers; the bytes they came from are searched"""
+        memory, at = {}, None
+        for l in txt(path).split("\n"):
+            w = l.split()
+            if len(w) == 4 and w[0] == "region":
+                at = memory.setdefault(w[1], [0, int(w[3], 16)])
+            elif len(w) == 4 and at and l[0] != "#":
+                at[0] |= int(w[3], 16) << int(w[1])
+        kinds = set()
+        for value, size in memory.values():
+            b = value.to_bytes(max(size, (value.bit_length() + 7) // 8), "little")
+            kinds |= {k for v, k in self.raw.items() if v in b}
+            kinds |= {k for v, k in self.text.items() if v.encode() in b.lower() or v.encode("utf-16-le") in b.lower()}
+        return sorted(kinds)
+
+    def search(self, folder):
+        hits = []
+        for root, _, files in os.walk(folder):
+            for name in files:
+                path = os.path.join(root, name)
+                data = read(path) or b""
+                low = data.lower() + name.lower().encode()
+                for v, kind in self.text.items():
+                    b = v.encode()
+                    if len(v) < 8:
+                        # short ones only as a word of their own: "anna" is in "antenna"
+                        found = re.search(rb"(?<![0-9a-z])" + re.escape(b) + rb"(?![0-9a-z])", low)
+                    else:
+                        found = b in low
+                    if found or v.encode("utf-16-le") in low:
+                        hits.append((os.path.relpath(path, folder), kind))
+                for v, kind in self.raw.items():
+                    # four bytes turn up by chance in a large file
+                    if len(v) >= 6 and v in data or len(v) < 6 and name.endswith(".edid") and v in data:
+                        hits.append((os.path.relpath(path, folder), kind))
+        return sorted(set(hits))
+
+
+# ---- SMBIOS ----
+
+def smbios_structures(table):
+    out, at = [], 0
+    while at + 4 <= len(table):
+        t, n = table[at], table[at + 1]
+        if n < 4:
+            break
+        end = table.find(b"\0\0", at + n)
+        if end < 0:
+            break
+        strings = table[at + n:end].split(b"\0") if end > at + n else []
+        out.append((t, bytearray(table[at:at + n]), strings))
+        at = end + 2
+        if t == 127:
+            break
+    return out
+
+
+def smbios_clean(dmi):
+    out = b""
+    for t, data, strings in dmi:
+        if t not in SMBIOS_KEPT:
+            continue
+        strings = list(strings)
+        for off in SMBIOS_STRINGS.get(t, ()):
+            if off < len(data) and 0 < data[off] <= len(strings):
+                strings[data[off] - 1] = b"REMOVED"
+        if t == 1 and len(data) >= 0x18:
+            data[8:24] = bytes(16)
+        if t == 4 and len(data) >= 0x10:
+            pass                        # the processor ID is its model and features, the same in all of them
+        out += bytes(data) + (b"\0".join(strings) + b"\0\0" if strings else b"\0\0")
+    return out
+
+
+# ---- PCI ----
+
+def serial_capability(c):
+    """offset of the Device Serial Number capability (it holds the MAC address on network cards)"""
+    at, n = 0x100, 64
+    while at >= 0x100 and at + 12 <= len(c) and n:
+        h = struct.unpack_from("<I", c, at)[0]
+        if h in (0, 0xFFFFFFFF):
+            return None
+        if h & 0xFFFF == 3:
+            return at
+        at, n = h >> 20, n - 1
+    return None
+
+
+def pci(p):
+    for d in sorted(glob.glob("/sys/bus/pci/devices/*")):
+        # ":" is not allowed in file names everywhere
+        name = os.path.basename(d).replace(":", "-")
+        c = bytearray(read(d + "/config") or b"")
+        at = serial_capability(c)
+        if at:
+            c[at + 4:at + 12] = bytes(8)
+        p.put("pci/%s.config" % name, c)
+        p.put("pci/%s.resource" % name, read(d + "/resource"))
+
+
+# ---- monitors ----
+
+def edid_serials(e):
+    return [e[i + 5:i + 18].decode("latin-1").strip("\n ") for i in (54, 72, 90, 108)
+            if len(e) >= 128 and e[i:i + 4] == b"\0\0\0\xff"]
+
+
+def edid(p):
+    for f in sorted(glob.glob("/sys/class/drm/card*-*/edid")):
+        e = bytearray(read(f) or b"")
+        if len(e) < 128:
+            continue
+        e[12:16] = bytes(4)
+        for i in (54, 72, 90, 108):
+            if e[i:i + 4] == b"\0\0\0\xff":
+                e[i + 5:i + 18] = b"REMOVED\n     "
+        e[127] = -sum(e[:127]) & 0xFF
+        # extension blocks can repeat the serial (DisplayID): only the first block is kept
+        e = e[:128]
+        e[126], e[127] = 0, (e[127] + e[126]) & 0xFF
+        p.put("display/%s.edid" % os.path.basename(os.path.dirname(f)), e)
+
+
+# ---- processor ----
+
+def cpuid():
+    """every CPUID leaf of the processor this runs on, but the serial number one"""
+    if platform.machine() not in ("x86_64", "AMD64"):
+        return None
+    # push rbx; mov eax, edi; mov ecx, esi; mov r8, rdx; cpuid; mov [r8], eax; +4 ebx; +8 ecx; +12 edx; pop rbx; ret
+    code = bytes.fromhex("5389f889f14989d00fa241890041895804418948084189500c5bc3")
+    try:
+        m = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+    except (OSError, PermissionError):
+        return None
+    m.write(code)
+    fn = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)(
+        ctypes.addressof(ctypes.c_char.from_buffer(m)))
+    regs = (ctypes.c_uint32 * 4)()
+
+    def q(leaf, sub=0):
+        fn(leaf, sub, ctypes.addressof(regs))
+        return tuple(regs)
+    lines = ["# leaf subleaf: eax ebx ecx edx"]
+    for base in (0, 0x80000000):
+        top = q(base)[0]
+        for leaf in range(base, min(top, base + 0x40) + 1):
+            if leaf == 3:
+                continue
+            for sub in range(64):
+                r = q(leaf, sub)
+                many = leaf in (4, 7, 0xB, 0xD, 0xF, 0x10, 0x12, 0x14, 0x17, 0x18, 0x1F, 0x8000001D)
+                if sub and (not many or not any(r) or leaf in (0xB, 0x1F) and not r[1]):
+                    if leaf == 0xD and sub < 20:
+                        continue
+                    break
+                lines.append("%08x %x: %08x %08x %08x %08x" % ((leaf, sub) + r))
+    return "\n".join(lines) + "\n"
+
+
+# ---- the rest ----
+
+def e820():
+    rows = []
+    for d in sorted(glob.glob("/sys/firmware/memmap/*"), key=lambda d: int(os.path.basename(d))):
+        rows.append("%s %s %s" % (txt(d + "/start"), txt(d + "/end"), txt(d + "/type")))
+    return "\n".join(rows) + "\n" if rows else None
+
+
+def acpi_devices():
+    # not "status": reading that runs the firmware's _STA method again
+    rows = []
+    for d in glob.glob("/sys/bus/acpi/devices/*"):
+        node = os.path.basename(os.path.realpath(d + "/physical_node")) if os.path.exists(d + "/physical_node") else ""
+        rows.append("%s hid=%s adr=%s node=%s" % (txt(d + "/path"), txt(d + "/hid"), txt(d + "/adr"), node))
+    return "\n".join(sorted(rows)) + "\n"
+
+
+def usb(p):
+    rows = []
+    for d in sorted(glob.glob("/sys/bus/usb/devices/*")):
+        n = os.path.basename(d)
+        if ":" in n:
+            continue
+        rows.append("%s %s:%s speed=%s ports=%s %s" % (n, txt(d + "/idVendor"), txt(d + "/idProduct"), txt(d + "/speed"),
+                                                       txt(d + "/maxchild"), txt(d + "/product")))
+        # numbers only; the strings, the serial number among them, are not in it
+        p.put("usb/%s.descriptors" % n, read(d + "/descriptors"))
+    p.put("usb/tree.txt", "\n".join(rows) + "\n")
+    rows = []
+    for d in glob.glob("/sys/bus/usb/devices/usb*/*:1.0/usb*-port*"):
+        peer = os.path.basename(os.path.realpath(d + "/peer")) if os.path.exists(d + "/peer") else ""
+        rows.append("%s %s loc=%s peer=%s" % (os.path.basename(d), txt(d + "/connect_type"), txt(d + "/location"), peer))
+    p.put("usb/ports.txt", "\n".join(sorted(rows, key=lambda r: [int(x) if x.isdigit() else x for x in
+                                                               re.split(r"(\d+)", r.split()[0])])) + "\n")
+
+
+def audio(p):
+    for f in sorted(glob.glob("/proc/asound/card*/codec#*")):
+        p.put("hda/%s-%s.txt" % (f.split("/")[3], os.path.basename(f).replace("#", "")), read(f))
+    for d in sorted(glob.glob("/sys/class/sound/hwC*D*")):
+        p.put("hda/%s.pins" % os.path.basename(d), "vendor %s subsystem %s\npins\n%s\n" % (
+            txt(d + "/vendor_id"), txt(d + "/subsystem_id"), txt(d + "/init_pin_configs")))
+
+
+def thermal():
+    out = []
+    for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+        out.append(txt(z + "/type"))
+        for t in sorted(glob.glob(z + "/trip_point_*_temp")):
+            out.append("  %s %s" % (txt(t[:-5] + "_type"), txt(t)))
+    return "\n".join(out) + "\n"
+
+
+def idle():
+    out = []
+    for s in sorted(glob.glob("/sys/devices/system/cpu/cpu0/cpuidle/state*")):
+        out.append("%s latency=%s %s" % (txt(s + "/name"), txt(s + "/latency"), txt(s + "/desc")))
+    return "\n".join(out) + "\n"
+
+
+def interrupts():
+    out = []
+    for l in txt("/proc/interrupts").split("\n")[1:]:
+        w = l.split()
+        if w and w[0][:-1].isdigit():
+            i = 1
+            while i < len(w) and w[i].isdigit():
+                i += 1
+            out.append(w[0] + " " + " ".join(w[i:]))
+    return "\n".join(out) + "\n"
+
+
+def boot_messages():
+    try:
+        m = subprocess.run(["dmesg"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = m.decode("utf-8", "replace").split("\n")
+    if not any("Linux version" in l for l in lines[:20]):
+        return None                     # the start is gone from the kernel's buffer
+    keep = re.compile(r"ACPI|\bpci|PCI|e820|tsc:|smpboot|DMAR|HPET|hpet|IOAPIC|ioapic|thermal|\bEC:|i801|mei|lpss|pinctrl|"
+                      r"xhci|ahci|nvme nvme\d: (pci|\d+/)|snd_hda|hdaudio", re.I)
+    return "\n".join(l for l in lines if keep.search(l) and "ommand line" not in l and "root=" not in l) + "\n"
+
+
+def clean_iomem(t):
+    # where the kernel itself was loaded is different every time and of no use
+    return "\n".join(l for l in t.split("\n") if "Kernel " not in l) + "\n"
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit("pc-probe: run it as root (sudo): the firmware tables can only be read by root")
+    if not sys.platform.startswith("linux"):
+        sys.exit("pc-probe: this version is for Linux")
+    os.umask(0o077)
+    raw = read("/sys/firmware/dmi/tables/DMI") or b""
+    dmi = smbios_structures(raw)
+    if sys.argv[1:2] == ["--check"]:
+        ids, bad = Identifiers(), 0
+        ids.collect(dmi)
+        for path in sys.argv[2:]:
+            if os.path.isdir(path):
+                hits = ids.search(path)
+            else:
+                with tempfile.TemporaryDirectory() as d:
+                    shutil.copy(path, d)
+                    hits = ids.search(d)
+                hits += [(os.path.basename(path), k) for k in ids.search_variables(path)]
+            for name, kind in hits:
+                print("%s: %s" % (name, kind))
+            bad += len(hits)
+        print("%d identifiers of this computer searched for, %s" % (len(ids.text) + len(ids.raw),
+                                                                   "%d places found" % bad if bad else "none found"))
+        sys.exit(1 if bad else 0)
+    board = txt("/sys/class/dmi/id/board_name") or "unknown"
+    folder = sys.argv[1] if len(sys.argv) > 1 else "pc-profile-" + re.sub(r"[^a-z0-9]+", "-", board.lower()).strip("-")
+    if os.path.exists(folder):
+        sys.exit("pc-probe: %s is there already" % folder)
+    ids = Identifiers()
+    ids.collect(dmi)
+    p = Profile(folder)
+    os.makedirs(folder)
+    ok = False
+    try:
+        for f in sorted(glob.glob("/sys/firmware/acpi/tables/*") + glob.glob("/sys/firmware/acpi/tables/dynamic/*")):
+            n = os.path.basename(f)
+            if not os.path.isfile(f):
+                continue
+            if n.rstrip("0123456789") in NO_TABLES or n in NO_TABLES:
+                p.left_out.append(n)
+                continue
+            p.put("acpi/%s%s.dat" % ("dyn-" if "/dynamic/" in f else "", n), read(f))
+        p.put("acpi-devices.txt", acpi_devices())
+        pci(p)
+        p.put("smbios.bin", smbios_clean(dmi))
+        p.put("cpuid.txt", cpuid())
+        p.put("cpuinfo.txt", txt("/proc/cpuinfo").split("\n\n")[0] + "\n")
+        p.put("e820.txt", e820())
+        p.put("iomem.txt", clean_iomem(txt("/proc/iomem")))
+        p.put("ioports.txt", read("/proc/ioports"))
+        p.put("interrupts.txt", interrupts())
+        p.put("thermal.txt", thermal())
+        p.put("cpuidle.txt", idle())
+        usb(p)
+        audio(p)
+        edid(p)
+        log = boot_messages()
+        p.put("dmesg.txt", log)
+        p.put("profile.json", json.dumps({
+            "format": FORMAT, "tool": "pc-probe 1 (linux)", "os": "Linux " + platform.release(),
+            "board": {"manufacturer": txt("/sys/class/dmi/id/board_vendor"), "product": board},
+            "firmware": {"vendor": txt("/sys/class/dmi/id/bios_vendor"), "version": txt("/sys/class/dmi/id/bios_version"),
+                         "date": txt("/sys/class/dmi/id/bios_date")},
+            "left_out": p.left_out, "boot_messages": log is not None}, indent=1) + "\n")
+        hits = ids.search(folder)
+        if hits:
+            print("pc-probe: NOT finished. Something that identifies this computer was still in:", file=sys.stderr)
+            for name, kind in hits[:40]:
+                print("   %s (%s)" % (name, kind), file=sys.stderr)
+            print("The result was deleted. Please report this list; it names no value.", file=sys.stderr)
+            sys.exit(1)
+        ok = True
+    finally:
+        if not ok:
+            shutil.rmtree(folder, ignore_errors=True)
+    uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+    count = 0
+    for root, dirs, files in os.walk(folder):
+        count += len(files)
+        if uid and gid:
+            for n in [root] + [os.path.join(root, f) for f in files]:
+                os.chown(n, int(uid), int(gid))
+    print("%s: %d files, searched for %d identifiers of this computer and found none." % (
+        folder, count, len(ids.text) + len(ids.raw)))
+    if not log:
+        print("The kernel's messages from the start are gone; run it again after a restart if you can.")
+
+
+if __name__ == "__main__":
+    main()

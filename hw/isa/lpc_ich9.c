@@ -105,6 +105,19 @@ static void ich9_cc_update(ICH9LPCState *lpc)
     for (pci_intx = 0; pci_intx < PCI_NUM_PINS; pci_intx++) {
         lpc->irr[30][pci_intx] = pci_intx + 4;
     }
+
+    for (slot = 0; slot < PCI_SLOT_MAX; slot++) {
+        for (pci_intx = 0; pci_intx < PCI_NUM_PINS; pci_intx++) {
+            if (lpc->irr_fixed[slot][pci_intx]) {
+                lpc->irr[slot][pci_intx] = lpc->irr_fixed[slot][pci_intx] - 1;
+            }
+        }
+    }
+}
+
+void ich9_lpc_update_irr(ICH9LPCState *lpc)
+{
+    ich9_cc_update(lpc);
 }
 
 static void ich9_cc_init(ICH9LPCState *lpc)
@@ -463,13 +476,16 @@ static void ich9_lpc_pm_init(ICH9LPCState *lpc)
 static void ich9_apm_ctrl_changed(uint32_t val, void *arg)
 {
     ICH9LPCState *lpc = arg;
+    uint8_t enable = lpc->acpi_enable_cmd ?: ICH9_APM_ACPI_ENABLE;
+    uint8_t disable = lpc->acpi_disable_cmd ?: ICH9_APM_ACPI_DISABLE;
 
     /* ACPI specs 3.0, 4.7.2.5 */
-    acpi_pm1_cnt_update(&lpc->pm.acpi_regs,
-                        val == ICH9_APM_ACPI_ENABLE,
-                        val == ICH9_APM_ACPI_DISABLE);
-    if (val == ICH9_APM_ACPI_ENABLE || val == ICH9_APM_ACPI_DISABLE) {
+    acpi_pm1_cnt_update(&lpc->pm.acpi_regs, val == enable, val == disable);
+    if (val == enable || val == disable) {
         return;
+    }
+    if (lpc->smi_hook) {
+        lpc->smi_hook(lpc->smi_hook_opaque, val);
     }
 
     /* SMI_EN = PMBASE + 30. SMI control and enable register */

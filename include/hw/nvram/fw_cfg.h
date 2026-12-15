@@ -77,6 +77,10 @@ struct FWCfgState {
     uint64_t table_mr_size;
     uint64_t linker_mr_size;
     uint64_t rsdp_mr_size;
+
+    /* a file whose selection by the firmware is of interest, and who is told */
+    const char *watch_file;
+    void (*watch_cb)(void);
 };
 
 struct FWCfgIoState {
@@ -413,5 +417,8 @@ void load_image_to_fw_cfg(FWCfgState *fw_cfg, uint16_t size_key,
 void load_image_to_fw_cfg_file(FWCfgState *fw_cfg,
                                const char *fw_cfg_name,
                                const char *image_name);
+
+/* Calls @cb each time the firmware selects the file @filename; one file at a time. */
+void fw_cfg_watch_file(FWCfgState *s, const char *filename, void (*cb)(void));
 
 #endif

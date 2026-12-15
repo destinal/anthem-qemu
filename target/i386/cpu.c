@@ -8952,6 +8952,20 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
         }
 #endif
         break;
+    case 0x15:
+        /* TSC = crystal * numerator / denominator; a crystal of 0 is for software to know from the model */
+        *eax = cpu->tsc_ratio_den;
+        *ebx = cpu->tsc_ratio_num;
+        *ecx = cpu->tsc_crystal_hz;
+        *edx = 0;
+        break;
+    case 0x16:
+        /* MHz: base, maximum, bus */
+        *eax = cpu->freq_base_mhz;
+        *ebx = cpu->freq_max_mhz;
+        *ecx = cpu->freq_bus_mhz;
+        *edx = 0;
+        break;
     case 0x14: {
         /* Intel Processor Trace Enumeration */
         *eax = 0;
@@ -10799,6 +10813,12 @@ static const Property x86_cpu_properties[] = {
     DEFINE_PROP_BOOL("fill-mtrr-mask", X86CPU, fill_mtrr_mask, true),
     DEFINE_PROP_UINT32("level-func7", X86CPU, env.cpuid_level_func7,
                        UINT32_MAX),
+    DEFINE_PROP_UINT32("x-tsc-ratio-den", X86CPU, tsc_ratio_den, 0),
+    DEFINE_PROP_UINT32("x-tsc-ratio-num", X86CPU, tsc_ratio_num, 0),
+    DEFINE_PROP_UINT32("x-tsc-crystal-hz", X86CPU, tsc_crystal_hz, 0),
+    DEFINE_PROP_UINT32("x-freq-base-mhz", X86CPU, freq_base_mhz, 0),
+    DEFINE_PROP_UINT32("x-freq-max-mhz", X86CPU, freq_max_mhz, 0),
+    DEFINE_PROP_UINT32("x-freq-bus-mhz", X86CPU, freq_bus_mhz, 0),
     DEFINE_PROP_UINT32("level", X86CPU, env.cpuid_level, UINT32_MAX),
     DEFINE_PROP_UINT32("xlevel", X86CPU, env.cpuid_xlevel, UINT32_MAX),
     DEFINE_PROP_UINT32("xlevel2", X86CPU, env.cpuid_xlevel2, UINT32_MAX),

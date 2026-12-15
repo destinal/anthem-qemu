@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""QEMU, with the machine of a clone bundle in place of the one its command line describes.
+
+    PC_CLONE_BUNDLE=DIR [PC_CLONE_TRACE=FILE] [QEMU=PROGRAM] clone-qemu ARGUMENTS OF QEMU...
+
+It takes an ordinary q35 command line, Anthem's for one (a machine's setting qemu=clone-qemu), and puts its devices
+where the real machine has them: the disk becomes the machine's NVMe or SATA disk, the network card its card, the
+USB controller its controller, the sound card its codec, the display the card in its graphics slot. A
+virtio-serial device (Anthem's adb) goes behind a root port the real machine has nothing in: it is the one thing
+the real machine does not have. PC_CLONE_WAV=FILE: what the sound device plays goes into FILE. PC_CLONE_PRINT=1 prints the command line and runs nothing.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+"""
+import json
+import os
+import sys
+
+NET = ("virtio-net-pci", "e1000e", "igc", "e1000", "igb", "rtl8139")
+
+
+def props(text):
+    """QEMU's a=b,c=d (",," is a comma) -> first word, dict"""
+    parts = text.replace(",,", "\0").split(",")
+    out = {}
+    for p in parts[1:]:
+        k, _, v = p.partition("=")
+        out[k] = v.replace("\0", ",")
+    return parts[0].replace("\0", ","), out
+
+
+def text(driver, p):
+    return ",".join([driver] + ["%s=%s" % (k, v.replace(",", ",,")) for k, v in p.items()])
+
+
+def main():
+    B = os.path.realpath(os.environ["PC_CLONE_BUNDLE"])
+    conf = json.load(open(os.path.join(B, "args.json")))
+    argv, out = sys.argv[1:], []
+    connect, snapshot, quiet = {}, [], {"-cpu", "-smp", "-m", "-vga"}
+    free = [d["device"]["id"] for d in conf["devices"] if d["role"] == "free-port"]
+    keep, i = [], 0
+    while i < len(argv):
+        a, v = argv[i], argv[i + 1] if i + 1 < len(argv) else ""
+        if a in quiet:
+            i += 2
+            continue
+        if a in ("-machine", "-M"):
+            name, p = props(v)
+            p.update(conf["machine"])
+            keep += ["-machine", text(name, p)]
+            i += 2
+            continue
+        if a == "-device":
+            name, p = props(v)
+            driver = p.pop("driver", name)
+            if driver in ("virtio-blk-pci", "nvme"):
+                connect["disk"] = {"drive": p["drive"], **({"bootindex": p["bootindex"]} if "bootindex" in p else {})}
+            elif driver in NET:
+                connect["net"] = {k: p[k] for k in ("netdev", "mac") if k in p}
+            elif driver in ("qemu-xhci", "nec-usb-xhci"):
+                connect["usb"] = {"id": p.get("id", "xhci")}
+            elif driver in ("virtio-sound-pci", "ich9-intel-hda", "intel-hda"):
+                connect["sound"] = {"audiodev": p.get("audiodev")}
+            elif driver.endswith("-pci") and "bus" not in p:
+                if not free:
+                    sys.exit("clone-qemu: no free root port for " + v)
+                p.update(bus=free.pop(0), addr="00.0")
+                keep += ["-device", text(driver, p)]
+            else:
+                keep += ["-device", v]
+            i += 2
+            continue
+        keep.append(a)
+        i += 1
+
+    out += ["-cpu", conf["cpu"], "-smp", conf["smp"], "-m", "%dM" % (conf["memory"] >> 20), "-vga", "none",
+            "-nodefaults"]
+    if os.environ.get("PC_CLONE_CPU"):
+        out[1] = os.environ["PC_CLONE_CPU"]
+    for s in conf["smbios"]:
+        out += ["-smbios", s]
+    c = {"bundle": B}
+    if os.environ.get("PC_CLONE_TRACE"):
+        c["trace"] = os.environ["PC_CLONE_TRACE"]
+    devs = ["-device", text("pc-clone", c)]
+    skip = os.environ.get("PC_CLONE_WITHOUT", "").split()
+    for d in conf["devices"]:
+        p = {k: os.path.join(B, v[1:]) if v.startswith("@") else v for k, v in d["device"].items()}
+        driver, role = p.pop("driver"), d["role"]
+        if d["of"] in skip:
+            continue
+        if role == "disk":
+            if "disk" not in connect:
+                driver, p = "pci-recorded-stub", {"config": p["x-identity"], "bus": p["bus"], "addr": p["addr"],
+                                                  "bars": "0:0x4000:m64"}
+            else:
+                p.update(connect.pop("disk"))
+        elif role == "net":
+            p.update(connect.pop("net", {}))
+        elif role == "usb":
+            p.update(connect.get("usb", {}))
+        devs += ["-device", text(driver, p)]
+        if role == "sound":
+            a = connect.get("sound", {}).get("audiodev")
+            if os.environ.get("PC_CLONE_WAV"):
+                a = "clonewav"
+                devs += ["-audiodev", text("wav", {"id": a, "path": os.environ["PC_CLONE_WAV"]})]
+            elif not a:
+                a = "clonesilent"
+                devs += ["-audiodev", "none,id=" + a]
+            codec = dict(d.get("codec") or {"driver": "hda-output"})
+            devs += ["-device", text(codec.pop("driver"), {"id": "codec", **codec, "bus": p["id"] + ".0", "audiodev": a})]
+    if "disk" in connect:
+        # no NVMe disk in the machine: its SATA controller
+        devs += ["-device", text("ide-hd", {"bus": "sata.0", **connect["disk"]})]
+    # the buses have to be there before what is plugged into them
+    cut = keep.index("-device") if "-device" in keep else len(keep)
+    cmd = [os.environ.get("QEMU", "qemu-system-x86_64")] + keep[:cut] + out
+    drives = [k for k in range(cut, len(keep) - 1) if keep[k] in ("-drive", "-blockdev", "-netdev", "-audiodev",
+                                                                 "-chardev")]
+    for k in drives:
+        cmd += keep[k:k + 2]
+    taken = {k for d in drives for k in (d, d + 1)}
+    cmd += devs + [keep[k] for k in range(cut, len(keep)) if k not in taken]
+    if os.environ.get("PC_CLONE_PRINT"):
+        print("\n".join(cmd))
+        return
+    os.execvp(cmd[0], cmd)
+
+
+if __name__ == "__main__":
+    main()

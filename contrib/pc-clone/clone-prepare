@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""Makes the bundle QEMU's pc-clone device shows a guest from a hardware profile (PROFILE-FORMAT.md).
+
+    clone-prepare PROFILE BUNDLE [--memory 3G] [--cores 2] [--threads 1] [--values FILE]
+
+BUNDLE gets clone.json, the tables, the firmware memory and args.json (what clone-run puts on QEMU's command line).
+It contains the machine's firmware code as the profile does: keep it private.
+
+Needs iasl and acpiexec (ACPICA; $IASL and $ACPIEXEC name them when they are not in the PATH).
+
+SPDX-License-Identifier: GPL-2.0-or-later
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from amlrun import AmlRun  # noqa: E402
+from aslfields import Asl, number, split_args  # noqa: E402
+
+# Tables that are not shown as they are: pointers into memory that was not recorded (BGRT: the logo, FPDT: the boot
+# times), or the hardware behind them is not there.
+LEFT_OUT = {"BGRT", "FPDT", "TPM2", "TCPA", "DMAR", "MSDM", "WPBT", "SLIC", "RSDT", "XSDT", "FACS", "NVHI", "ASF!"}
+
+
+def die(msg):
+    sys.exit("clone-prepare: " + msg)
+
+
+def note(msg):
+    print("  " + msg)
+
+
+def size(s):
+    m = re.fullmatch(r"(\d+)([KMG]?)i?B?", s.strip(), re.I)
+    if not m:
+        raise argparse.ArgumentTypeError("not a size: " + s)
+    return int(m[1]) << {"": 0, "K": 10, "M": 20, "G": 30}[m[2].upper()]
+
+
+def checksum(t):
+    t[9] = 0
+    t[9] = -sum(t) & 0xFF
+    return t
+
+
+def le(b, off, n):
+    return int.from_bytes(b[off:off + n], "little")
+
+
+class Pci:
+    def __init__(self, folder, path):
+        # 0000-00-1f.0.config, or with the colons Linux has
+        base = re.sub(r"^([0-9a-f]{4})[:-]([0-9a-f]{2})[:-]", r"\1:\2:", os.path.basename(path)[:-len(".config")])
+        self.name = base[5:]
+        self.bus = int(self.name[0:2], 16)
+        self.dev, self.fn = int(self.name[3:5], 16), int(self.name[6], 16)
+        self.path = path
+        self.c = c = open(path, "rb").read()
+        self.vendor, self.device = le(c, 0, 2), le(c, 2, 2)
+        self.cls, self.progif = le(c, 0xA, 2), c[9]
+        self.bridge = (c[0xE] & 0x7F) == 1
+        self.secondary = c[0x19] if self.bridge else None
+        self.bars = []
+        res = path[:-len(".config")] + ".resource"
+        if os.path.exists(res):
+            rows = [[int(x, 16) for x in l.split()] for l in open(res) if l.strip()]
+            for n, (a, b, flags) in enumerate(rows[:6]):
+                if flags and b >= a and b:
+                    kind = "io" if flags & 0x100 else ("m64" if flags & 0x100000 or (c[0x10 + 4 * n] & 6) == 4 else
+                                                       "m32") + ("p" if flags & 0x2000 else "")
+                    self.bars.append((n, b - a + 1, kind))
+
+    def cap(self, cid):
+        pos, n = self.c[0x34] & ~3, 48
+        while self.c[6] & 0x10 and pos >= 0x40 and n:
+            if self.c[pos] == cid:
+                return pos
+            pos, n = self.c[pos + 1] & ~3, n - 1
+        return None
+
+
+def read_e820(profile):
+    out = []
+    for l in open(os.path.join(profile, "e820.txt")):
+        m = re.match(r"(0x[0-9a-f]+) (0x[0-9a-f]+) (.+)", l.strip())
+        if m:
+            out.append((int(m[1], 16), int(m[2], 16) + 1, m[3]))
+    return sorted(out)
+
+
+def generic_values(asl, host, fadt, pci):
+    """Firmware variables with names from Intel's reference code, which every board built on it shares. What is not
+    here and not in the profile's firmware-values.json is zero."""
+    low = [p for p in pci if p.bus == 0]
+    v = {
+        "PCHS": 1,                      # chipset series: 1 = desktop (PCH-H)
+        "SBRG": 0xFD000000,             # PCH private registers
+        "PWRM": 0xFE000000,             # power management controller
+        "PMBS": le(fadt, 56, 4),        # ACPI registers
+        "HPTB": 0xFED00000, "HPTE": 1,
+        "XBAS": le(host, 0x60, 4) & 0xFC000000,
+        "M32B": le(host, 0xBC, 4) & 0xFFF00000,
+    }
+    v["M32L"] = v["XBAS"] - v["M32B"]
+    if any(p.dev == 0x14 and p.fn == 0 for p in low):
+        v.update(XHPC=14, XRPC=2, XSPC=10)
+    return {k: x for k, x in v.items() if any(k == f[0] for l in asl.fields.values() for f in l)}
+
+
+def saved_variables(path):
+    out = {}
+    for l in open(path):
+        w = l.split()
+        if len(w) == 4 and l[0] != "#" and w[0] != "region":
+            out.setdefault(w[0], int(w[3], 16))
+    return out
+
+
+class Memory:
+    """The firmware memory the tables name, filled from the values."""
+
+    def __init__(self, base, end):
+        self.base, self.end, self.parts = base, end, {}
+
+    def region(self, at, length):
+        for a, b in self.parts.items():
+            if a <= at and at + length <= a + len(b):
+                return a, b
+        self.parts[at] = bytearray(length)
+        return at, self.parts[at]
+
+    def set_bits(self, at, length, bit, bits, value):
+        a, b = self.region(at, length)
+        off = at - a
+        whole = int.from_bytes(b[off:off + length], "little")
+        mask = ((1 << bits) - 1) << bit
+        whole = whole & ~mask | (value << bit) & mask
+        b[off:off + length] = whole.to_bytes(length, "little")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("profile")
+    ap.add_argument("bundle")
+    ap.add_argument("--memory", type=size, default=size("3G"))
+    ap.add_argument("--cores", type=int, default=2)
+    ap.add_argument("--threads", type=int, default=1)
+    ap.add_argument("--values", help="firmware variables (default: PROFILE/firmware-values.json)")
+    ap.add_argument("--c-states", action="store_true", help="keep the deep C-states in the tables")
+    o = ap.parse_args()
+    P, B = o.profile, o.bundle
+    iasl, acpiexec = (shutil.which(os.environ.get(e, e.lower())) or die("%s of ACPICA is needed ($%s)" % (e.lower(), e))
+                      for e in ("IASL", "ACPIEXEC"))
+    iasl = os.path.abspath(iasl)
+
+    if os.path.isdir(B):
+        if os.listdir(B) and not os.path.exists(os.path.join(B, "clone.json")):
+            die("%s has something else in it" % B)
+        shutil.rmtree(B)
+    for d in ("tables", "memory", "pci", "dsl"):
+        os.makedirs(os.path.join(B, d))
+
+    about = os.path.join(P, "profile.json")
+    if os.path.exists(about) and json.load(open(about)).get("format") != 1:
+        die("this profile has another format than 1: a newer clone-prepare is needed")
+    pci = [Pci(P, f) for f in sorted(glob.glob(os.path.join(P, "pci", "0000[:-]*.config")))]
+    if not any(p.name == "00:00.0" for p in pci):
+        die("%s has no PCI config spaces" % P)
+    for p in pci:
+        shutil.copy(p.path, os.path.join(B, "pci", p.name + ".config"))
+    host = next(p for p in pci if p.name == "00:00.0")
+    e820 = read_e820(P)
+
+    # ---- tables ----
+    static, dynamic = {}, []
+    for f in sorted(glob.glob(os.path.join(P, "acpi", "*.dat")),
+                    key=lambda f: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", os.path.basename(f))]):
+        name, data = os.path.basename(f)[:-4], bytearray(open(f, "rb").read())
+        if name.startswith("dyn-"):
+            dynamic.append((name, data))
+        else:
+            static[name] = data
+    asl = Asl()
+    for name in [n for n in static if n.startswith(("DSDT", "SSDT"))]:
+        aml = os.path.join(B, "dsl", name + ".aml")
+        open(aml, "wb").write(static[name])
+    for name in [n for n in static if n.startswith(("DSDT", "SSDT"))]:
+        aml = os.path.join(B, "dsl", name + ".aml")
+        # iasl writes the path it is given into the file, and that has a user's name in it
+        r = subprocess.run([iasl, "-dl", name + ".aml"], cwd=os.path.join(B, "dsl"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        dsl = aml[:-4] + ".dsl"
+        if not os.path.exists(dsl):
+            die("iasl does not read %s:\n%s" % (name, r.stdout.decode("latin-1")[-600:]))
+        asl.add(name, open(dsl, encoding="latin-1").read())
+
+    # ---- firmware memory: what lies between the end of the low RAM and the PCI window ----
+    tolud = le(host.c, 0xBC, 4) & 0xFFF00000
+    ram_end = max(b for a, b, t in e820 if t == "System RAM" and b < tolud and b - a > 64 << 20)
+    mem = Memory(ram_end, tolud)
+    note("low RAM ends at 0x%x; firmware memory up to 0x%x" % (ram_end, tolud))
+    spare = ram_end + 0x1000
+
+    def place(length):
+        nonlocal spare
+        at, spare = spare, (spare + length + 0xFFF) & ~0xFFF
+        return at
+
+    for name, space, base, length, table in asl.regions:
+        at = asl.at(name)
+        if space != "SystemMemory" or not at or not at[1] or at[1] >= tolud or at[2] > 0x100000:
+            continue
+        _, addr, n = at
+        if not mem.base <= addr < mem.end:
+            # inside the guest's RAM, where nothing can be kept for the firmware: moved, and the table with it
+            new = place(n)
+            t = static[table]
+            pat = b"\x5b\x80" + name.ljust(4, "_").encode() + b"\x00\x0c" + struct.pack("<I", addr)
+            if t.count(pat) != 1:
+                die("%s in %s is at 0x%x and cannot be moved" % (name, table, addr))
+            i = t.index(pat)
+            t[i + len(pat) - 4:i + len(pat)] = struct.pack("<I", new)
+            checksum(t)
+            asl.regions = [(q[0], q[1], "0x%X" % new, q[3], q[4]) if q[0] == name else q for q in asl.regions]
+            note("%s (%s) moved from 0x%x to 0x%x" % (name, table, addr, new))
+            addr = new
+        mem.region(addr, n)
+
+    fadt = static["FACP"]
+    values = generic_values(asl, host.c, fadt, pci)
+    vf = o.values or os.path.join(P, "firmware-values.json")
+    if os.path.exists(vf):
+        values.update({k: int(v, 0) if isinstance(v, str) else v
+                       for k, v in json.load(open(vf)).items() if not k.startswith("_")})
+    saved = os.path.join(P, "firmware-variables.txt")
+    if os.path.exists(saved) and not o.values:
+        # the real ones, saved by Anathema's loader on the machine: what it does not list is zero there
+        values = saved_variables(saved)
+        note("%d firmware variables as they are on the machine" % len(values))
+    if "NHLT" in static and any(f[0] == "NHLA" for l in asl.fields.values() for f in l):
+        at = place(len(static["NHLT"]))
+        mem.parts[at] = bytearray(static["NHLT"])
+        values.update(NHLA=at, NHLL=len(static["NHLT"]))
+    if "CFGD" in values and not o.c_states:
+        # C3 and deeper are entered by reading a port or by MWAIT; in a guest both return at once, and it would
+        # never be idle. C1 stays.
+        values["CFGD"] = values["CFGD"] & ~0x40F8 | 2
+        note("C-states deeper than C1 are off (--c-states keeps them)")
+    left = dict(values)
+    for region, fields in asl.fields.items():
+        at = asl.at(region)
+        if not at or at[0] != "SystemMemory" or not mem.base <= at[1] < mem.end:
+            continue
+        for f, bit, bits, _, _ in fields:
+            if f in values:
+                mem.set_bits(at[1], at[2], bit, bits, values[f])
+                left.pop(f, None)
+    if left:
+        note("no such firmware variable: " + " ".join(left))
+
+    # the tables the CPU SSDT loads by address: "NAME", address, length
+    texts = [open(f, encoding="latin-1").read() for f in glob.glob(os.path.join(B, "dsl", "*.dsl"))]
+    for text in texts:
+        for m in re.finditer(r"\"[^\"]{1,8}\",\s+(0x[0-9A-F]{8}),\s+(0x[0-9A-F]{8})", text):
+            addr, n = int(m[1], 16), int(m[2], 16)
+            hit = [t for t in dynamic if len(t[1]) == n]
+            if len(hit) == 1 and mem.base <= addr < mem.end:
+                mem.parts[addr] = bytearray(hit[0][1])
+                dynamic.remove(hit[0])
+    for name, t in dynamic:
+        note("%s (%s) is loaded from somewhere that was not found" % (name, t[16:24].decode("latin-1")))
+
+    load = []
+    for at, data in sorted(mem.parts.items()):
+        f = "memory/%08x.bin" % at
+        open(os.path.join(B, f), "wb").write(data)
+        load.append([at, f])
+
+    # ---- CPUs: the guest's, in the order of the machine's ----
+    ids = [c * 2 + t for t in range(o.threads) for c in range(o.cores)] if o.threads > 1 else list(range(o.cores))
+    madt, i, n = static["APIC"], 44, 0
+    while i < len(madt):
+        if madt[i] == 0:
+            on = n < len(ids)
+            madt[i + 3] = ids[n] if on else 0xFF
+            madt[i + 4:i + 8] = struct.pack("<I", 1 if on else 0)
+            n += 1
+        elif madt[i] == 1:
+            madt[i + 2] = 0             # the I/O APIC's ID in QEMU
+        i += madt[i + 1]
+    checksum(madt)
+    note("MADT: %d of %d processors on" % (len(ids), n))
+
+    # ---- interrupt routing, from the tables themselves ----
+    files = []
+    for name in [n for n in static if n.startswith(("DSDT", "SSDT"))]:
+        files.append(os.path.join(B, "dsl", name + ".aml"))
+        open(files[-1], "wb").write(static[name])
+    aml = AmlRun(acpiexec, files, values)
+    irq = []
+    prt = aml.evaluate([r"\_SB.PCI0._PRT"])[r"\_SB.PCI0._PRT"]
+    if not prt:
+        die("\\_SB.PCI0._PRT gives nothing")
+    beyond = set()
+    for addr, pin, _, gsi in prt:
+        if 16 <= gsi <= 23:
+            irq.append([addr >> 16, pin, gsi])
+        else:
+            beyond.add("%02x.%s->%d" % (addr >> 16, "ABCD"[pin], gsi))
+    if beyond:
+        note("inputs QEMU's I/O APIC does not have: " + " ".join(sorted(beyond)))
+
+    order = []
+    facs = os.path.join(P, "acpi", "FACS.dat")
+    if os.path.exists(facs):
+        f = bytearray(open(facs, "rb").read())
+        f[12:16] = b"\0\0\0\0"          # waking vector
+        open(os.path.join(B, "tables", "FACS.aml"), "wb").write(f)
+        order.append("tables/FACS.aml")
+    for name, t in static.items():
+        if name.rstrip("0123456789") in LEFT_OUT or name in LEFT_OUT:
+            if name != "FACS":
+                note("%s is left out" % name)
+            continue
+        if sum(t) & 0xFF:
+            die("%s has a bad checksum" % name)
+        open(os.path.join(B, "tables", name + ".aml"), "wb").write(t)
+        order.append("tables/%s.aml" % name)
+
+    # ---- chipset ----
+    above = o.memory - ram_end if o.memory > ram_end else 0
+    hp = bytearray(host.c[:256])
+    hp[0xA0:0xA8] = struct.pack("<Q", (o.memory + (tolud - ram_end) + 0xFFFFF) & ~0xFFFFF | hp[0xA0] & 1)
+    hp[0xA8:0xB0] = struct.pack("<Q", (1 << 32) + above | hp[0xA8] & 1)
+    lpc = next((p for p in pci if p.name == "00:1f.0"), None)
+    config = [{"slot": 0, "function": 0, "late": True, "identity": "pci/00:00.0.config",
+               "patch": [[a, bytes(hp[a:b]).hex()] for a, b in ((0x40, 0x60), (0x68, 0x80), (0xA0, 0xC8), (0xE0, 0xF0))]}]
+    if lpc:
+        config.append({"slot": 0x1F, "function": 0, "identity": "pci/00:1f.0.config",
+                       "patch": [[0x80, lpc.c[0x80:0xA0].hex()]]})
+    registers = [
+        {"name": "PCR", "base": values.get("SBRG", 0xFD000000), "size": 0x1000000,
+         # DMI (port 88): where the TCO registers are
+         "init": [[0x882778, 4, 0x402]]},
+        {"name": "PWRM", "base": values.get("PWRM", 0xFE000000), "size": 0x10000},
+        {"name": "MCHBAR", "base": le(hp, 0x48, 4) & ~0x7FFF, "size": 0x8000},
+        {"name": "DMIBAR", "base": le(hp, 0x68, 4) & ~0xFFF, "size": 0x1000},
+        {"name": "PMC-IO", "io": True, "base": le(fadt, 56, 4), "size": 0x80},
+        {"name": "EPBAR", "base": le(hp, 0x40, 4) & ~0xFFF, "size": 0x1000},
+    ]
+    pm = {"base": le(fadt, 56, 4), "gpe0": le(fadt, 80, 4), "gpe0_len": fadt[92],
+          "acpi_enable": fadt[52], "acpi_disable": fadt[53], "tco": 0x400}
+    board = {}
+    ecs = [m for m in re.finditer(r'Device \((\w+)\)\s*\{\s*Name \(_HID, EisaId \("PNP0C09"\)', "\n".join(texts))]
+    if ecs and re.search(r"OperationRegion \(\w+, SystemIO, 0x66,", "\n".join(texts)):
+        board["ec"] = {"data": 0x62, "command": 0x66}
+    if asl.names.get("SP1O") in (0x2E, 0x4E):
+        board["superio"] = {"port": asl.names["SP1O"], "id": 0xD428}
+    json.dump({"version": 1, "tables": order, **board,
+               "memory": [{"base": ram_end, "size": tolud - ram_end, "load": load}],
+               # what the machine's map reserves above the PCI window; the firmware adds ECAM, APIC and ROM itself
+               "reserved": [[a, b - a] for a, b, t in e820 if t == "Reserved" and 0xF0000000 <= a < 0xFEC00000],
+               "pm": pm, "irq": irq, "registers": registers, "config": config},
+              open(os.path.join(B, "clone.json"), "w"), indent=1)
+
+    # ---- QEMU's command line ----
+    args = {"machine": {"max-ram-below-4g": "0x%x" % ram_end, "smbus": "off", "sata": "off"},
+            "memory": o.memory, "smp": "%d,sockets=1,cores=%d,threads=%d" % (o.cores * o.threads, o.cores, o.threads),
+            "cpu": cpu(P), "smbios": smbios(P), "devices": devices(pci, P)}
+    json.dump(args, open(os.path.join(B, "args.json"), "w"), indent=1)
+    json.dump(values, open(os.path.join(B, "values.json"), "w"), indent=1)
+    print("%s: %d tables, %d pieces of firmware memory, %d PCI functions" % (B, len(order), len(load), len(pci)))
+
+
+def cpu(P):
+    info = {}
+    for l in open(os.path.join(P, "cpuinfo.txt")):
+        if ":" in l:
+            k, v = l.split(":", 1)
+            info.setdefault(k.strip(), v.strip())
+    flags = set(info["flags"].split())
+    if info["vendor_id"] != "GenuineIntel":
+        die("only Intel processors so far")
+    model = "Skylake-Client-v4" if {"avx2", "clflushopt"} <= flags else \
+            "Haswell-noTSX" if "avx2" in flags else "IvyBridge"
+    bits = re.match(r"(\d+) bits physical", info.get("address sizes", ""))
+    clock = ""
+    leaves = os.path.join(P, "cpuid.txt")
+    if os.path.exists(leaves):
+        leaf = {tuple(w[:2]): [int(x, 16) for x in w[2:]] for w in
+                (l.replace(":", "").split() for l in open(leaves) if not l.startswith("#")) if len(w) == 6}
+        a, b, c, _ = leaf.get(("00000015", "0"), [0] * 4)
+        if a and b:
+            # macOS takes the TSC's frequency from here on Skylake and later, and panics on a zero
+            hz = c or (24000000 if info["model"] not in ("92", "95") else 19200000)
+            clock += ",level=22,x-tsc-ratio-den=%d,x-tsc-ratio-num=%d,x-tsc-crystal-hz=%d,tsc-frequency=%d" % (
+                a, b, c, hz * b // a)
+        a, b, c, _ = leaf.get(("00000016", "0"), [0] * 4)
+        if a:
+            clock += ",x-freq-base-mhz=%d,x-freq-max-mhz=%d,x-freq-bus-mhz=%d" % (a, b, c)
+    # with the real width OVMF puts its 64-bit PCI window where the tables have it
+    return "%s%s,family=%s,model=%s,stepping=%s,model-id=%s%s" % (
+        model, ",phys-bits=" + bits[1] if bits else "", info["cpu family"], info["model"], info["stepping"], info["model name"].replace(",", ",,"), clock)
+
+
+def smbios(P):
+    """dmidecode's text -> -smbios options; what was removed from the profile gets placeholders"""
+    want = {0: {"Vendor": "vendor", "Version": "version", "Release Date": "date"},
+            1: {"Manufacturer": "manufacturer", "Product Name": "product", "Version": "version", "Family": "family"},
+            2: {"Manufacturer": "manufacturer", "Product Name": "product", "Version": "version"},
+            3: {"Manufacturer": "manufacturer", "Version": "version"},
+            4: {"Manufacturer": "manufacturer", "Version": "version"}}
+    extra = {1: ["serial=CLONE-SYSTEM", "uuid=00000000-0000-4000-8000-00000000c10e"], 2: ["serial=CLONE-BOARD"],
+             3: ["serial=CLONE-CHASSIS"], 4: ["sock_pfx=LGA"]}
+    found = {}                          # type -> {name: value} of its first structure
+    if os.path.exists(os.path.join(P, "smbios.bin")):
+        # type -> offset of the string's number -> QEMU's name
+        at = {0: {4: "vendor", 5: "version", 8: "date"}, 1: {4: "manufacturer", 5: "product", 6: "version", 0x1A: "family"},
+              2: {4: "manufacturer", 5: "product", 6: "version"}, 3: {4: "manufacturer", 6: "version"},
+              4: {7: "manufacturer", 0x10: "version"}}
+        raw, i = open(os.path.join(P, "smbios.bin"), "rb").read(), 0
+        while i + 4 <= len(raw) and raw[i + 1] >= 4:
+            t, n, end = raw[i], raw[i + 1], raw.index(b"\0\0", i + raw[i + 1])
+            strings = raw[i + n:end].split(b"\0")
+            if t in at and t not in found:
+                found[t] = {q: strings[raw[i + o] - 1].decode("latin-1") for o, q in at[t].items()
+                            if o < n and 0 < raw[i + o] <= len(strings)}
+                if t == 0 and n > 0x15 and raw[i + 0x14] != 0xFF:
+                    found[t]["release"] = "%d.%d" % (raw[i + 0x14], raw[i + 0x15])
+            i = end + 2
+    else:
+        for block in open(os.path.join(P, "smbios.txt")).read().split("\n\n"):
+            m = re.match(r"Handle \S+ DMI type (\d+)", block.strip())
+            if not m or int(m[1]) not in want or int(m[1]) in found:
+                continue
+            f = found[int(m[1])] = {}
+            for k, q in want[int(m[1])].items():
+                v = re.search(r"^\t%s: (.*)$" % re.escape(k), block, re.M)
+                if v and "[removed]" not in v[1]:
+                    f[q] = v[1]
+            r = re.search(r"(?:Platform Firmware|BIOS) Revision: (\d+\.\d+)", block)
+            if int(m[1]) == 0 and r:
+                f["release"] = r[1]
+    out = []
+    for t, f in sorted(found.items()):
+        out.append(",".join(["type=%d" % t] + ["%s=%s" % (q, v.strip().replace(",", ",,")) for q, v in f.items()
+                                               if v.strip() and v != "REMOVED"]
+                            + (["uefi=on"] if t == 0 else []) + extra.get(t, [])))
+    return out
+
+
+# the I2C controllers of Intel's 400 series chipsets
+LPSS_I2C = {0x02E8, 0x02E9, 0x02EA, 0x02EB, 0x06E8, 0x06E9, 0x06EA, 0x06EB}
+
+
+def codec(P):
+    """the codec of the board's own sound device, with this board's pins, or QEMU's simple one"""
+    for f in sorted(glob.glob(os.path.join(P, "hda", "hwC*.pins"))):
+        t = open(f).read()
+        m = re.match(r"vendor (0x[0-9a-f]+) subsystem (0x[0-9a-f]+)", t)
+        if m and int(m[1], 16) == 0x10EC1168:
+            pins = re.findall(r"^0x([0-9a-f]{2}) 0x([0-9a-f]{8})$", t, re.M)
+            return dict(driver="hda-alc1220", **{"subsystem-id": m[2]}, pins="/".join("%s:%s" % x for x in pins))
+    return {"driver": "hda-output"}
+
+
+def devices(pci, P):
+    """The device tree. role: what clone-run connects (disk, net, ...) and where a device of the test's own can go."""
+    out, ports = [], {p.secondary: p for p in pci if p.bridge and p.bus == 0}
+    many = {(p.bus, p.dev) for p in pci if p.fn}
+    for i, p in enumerate(sorted(pci, key=lambda p: (p.bus, p.dev, p.fn))):
+        where = {"bus": "pcie.0" if p.bus == 0 else "rp%02x" % p.bus, "addr": "%02x.%x" % (p.dev, p.fn)}
+        if (p.bus, p.dev) in many and not p.fn:
+            where["multifunction"] = "on"
+        if p.bus and p.bus not in ports:
+            note("%s is behind a switch: left out" % p.name)
+            continue
+        ident = {"x-identity": "@pci/%s.config" % p.name}
+        base, role, d = p.cls >> 8, None, None
+        if p.name in ("00:00.0", "00:1f.0"):
+            continue                    # the machine's own, named in clone.json
+        if p.bridge:
+            e = p.cap(0x10)
+            speed = {1: "2_5", 2: "5", 3: "8", 4: "16"}.get(le(p.c, e + 12, 4) & 15, "8") if e else "8"
+            width = (le(p.c, e + 12, 4) >> 4) & 0x3F if e else 1
+            slotcap = le(p.c, e + 20, 4) if e else 0
+            d = dict(driver="pcie-root-port", id="rp%02x" % p.secondary, chassis=str(p.secondary),
+                     slot=str(slotcap >> 19 or 100 + i), hotplug="on" if slotcap & 0x40 else "off",
+                     power_controller_present="on" if slotcap & 2 else "off",
+                     **{"x-speed": speed, "x-width": str(width)}, **where, **ident)
+            if not any(q.bus == p.secondary for q in pci):
+                role = "free-port"
+        elif p.cls == 0x0300:
+            d, role = dict(driver="VGA", id="video", **where, **ident, **{"x-identity-late": "on"}), "video"
+        elif p.cls == 0x0C03 and p.progif == 0x30:
+            d = dict(driver="qemu-xhci", id="xhci", p2="16", p3="10", **{"usb2-first": "on"}, msix="off", msi="on",
+                     **where, **ident)
+            role = "usb"
+        elif p.cls == 0x0106:
+            d, role = dict(driver="ich9-ahci", id="sata", **where, **ident), "sata"
+        elif p.cls == 0x0108:
+            d, role = dict(driver="nvme", id="nvme%02x" % p.bus, serial="CLONE-NVME", **where, **ident), "disk"
+            if (p.vendor, p.device) == (0x144D, 0xA80C):
+                d["model"] = "Samsung SSD 990 PRO 2TB"
+        elif p.cls == 0x0200 and p.vendor == 0x8086 and p.device in (0x15F2, 0x15F3, 0x125B, 0x125C):
+            d, role = dict(driver="igc", **{"device-id": "0x%04x" % p.device}, **where, **ident), "net"
+        elif p.cls == 0x0200:
+            d, role = dict(driver="e1000e", **where, **ident), "net"
+        elif p.cls == 0x0403 and p.bus == 0:
+            d, role = dict(driver="ich9-intel-hda", id="hda", **where, **ident), "sound"
+            if (p.vendor, p.device) == (0x8086, 0x06C8):
+                d.update(driver="intel-hda", **{"device-id": "0x06c8"})
+        elif p.vendor == 0x8086 and p.device in LPSS_I2C:
+            d = dict(driver="intel-lpss-i2c", **{"device-id": "0x%04x" % p.device}, **where, **ident)
+        elif p.cls == 0x0C05:
+            d = dict(driver="ICH9-SMB", **where, **ident)
+            if p.vendor == 0x8086 and p.c[0x54]:
+                d["x-identity-copy"] = "50+8"   # where the TCO watchdog is, which Linux takes from here
+        else:
+            d = dict(driver="pci-recorded-stub", config="@pci/%s.config" % p.name, **where)
+            if p.bars:
+                d["bars"] = "+".join("%d:0x%x:%s" % b for b in p.bars)
+        del base
+        out.append({"of": p.name, "role": role, "device": d})
+        if role == "sound":
+            out[-1]["codec"] = codec(P)
+    return out
+
+
+if __name__ == "__main__":
+    main()

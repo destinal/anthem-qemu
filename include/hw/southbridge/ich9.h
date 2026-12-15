@@ -12,6 +12,8 @@
 #include "qom/object.h"
 
 void ich9_generate_smi(void);
+struct ICH9LPCState;
+void ich9_lpc_update_irr(struct ICH9LPCState *lpc);
 
 #define ICH9_CC_SIZE (16 * 1024) /* 16KB. Chipset configuration registers */
 
@@ -30,6 +32,8 @@ struct ICH9LPCState {
      * So fallback interrupt routing for any devices in any slots is necessary.
     */
     uint8_t irr[PCI_SLOT_MAX][PCI_NUM_PINS];
+    /* pirq + 1 where pc-clone sets the board's own routing, which then wins over the registers; 0: not set */
+    uint8_t irr_fixed[PCI_SLOT_MAX][PCI_NUM_PINS];
 
     MC146818RtcState rtc;
     APMState apm;
@@ -66,6 +70,13 @@ struct ICH9LPCState {
 
     MemoryRegion rcrb_mem; /* root complex register block */
     Notifier machine_ready;
+
+    /* pc-clone: the commands at the SMI port that switch ACPI on and off when not QEMU's (0: QEMU's), and who is
+     * told of all others */
+    uint8_t acpi_enable_cmd;
+    uint8_t acpi_disable_cmd;
+    void (*smi_hook)(void *opaque, uint8_t cmd);
+    void *smi_hook_opaque;
 
     qemu_irq gsi[IOAPIC_NUM_PINS];
 };
