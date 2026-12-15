@@ -10,6 +10,10 @@
  * mouse input moves the pointer too: as mouse reports in mouse mode, as
  * made-up fingers in precision mode.
  *
+ * Its interrupt is an ISA line (irq), as on Intel laptops whose firmware
+ * routes the pad's GPIO to the I/O APIC, or with gpio=N pin N of the
+ * machine's amd-gpio controller, active low, as on AMD laptops.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
@@ -18,6 +22,7 @@
 #include "hw/acpi/laptop.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/gpio/amd_gpio.h"
 #include "hw/i2c/i2c.h"
 #include "hw/isa/isa.h"
 #include "hw/pci/pci_device.h"
@@ -123,6 +128,8 @@ struct TouchpadState {
     QemuInputHandlerState *input;
     qemu_irq irq;
     uint8_t isa_irq;
+    int32_t gpio;               /* pin of the amd-gpio controller; -1: none */
+    uint32_t speed;             /* Hz, for the _CRS */
     bool pointer;
 
     /* I2C */
@@ -159,7 +166,10 @@ struct TouchpadState {
 
 static void touchpad_update_irq(TouchpadState *s)
 {
-    qemu_set_irq(s->irq, s->count > 0);
+    bool asking = s->count > 0;
+
+    /* a GPIO line is the electrical level: low while it asks */
+    qemu_set_irq(s->irq, s->gpio >= 0 ? !asking : asking);
 }
 
 static void touchpad_clear(TouchpadState *s)
@@ -742,13 +752,17 @@ static void touchpad_build_aml(AcpiDevAmlIf *adev, Aml *scope)
     uint8_t functions = 3, none = 0;
     Aml *dev, *crs, *method, *hid, *fn;
 
-    while (o && !object_dynamic_cast(o, TYPE_PCI_DEVICE)) {
+    /* a PCI controller, or one ACPI describes itself (acpi-i2c) */
+    while (o && !object_dynamic_cast(o, TYPE_PCI_DEVICE) &&
+           !object_property_find(o, "acpi-path")) {
         o = o->parent;
     }
     if (!o) {
         return;                 /* not on a controller ACPI describes */
     }
-    path = acpi_laptop_pci_path(PCI_DEVICE(o));
+    path = object_dynamic_cast(o, TYPE_PCI_DEVICE) ?
+        acpi_laptop_pci_path(PCI_DEVICE(o)) :
+        object_property_get_str(o, "acpi-path", &error_abort);
 
     dev = aml_device("TPD0");
     aml_append(dev, aml_name_decl("_HID", aml_string("QEMU0050")));
@@ -756,9 +770,22 @@ static void touchpad_build_aml(AcpiDevAmlIf *adev, Aml *scope)
     aml_append(dev, aml_name_decl("_UID", aml_int(1)));
     aml_append(dev, aml_name_decl("_STA", aml_int(0x0f)));
     crs = aml_resource_template();
-    aml_append(crs, aml_i2c_serial_bus_device(I2C_SLAVE(s)->address, path));
-    aml_append(crs, aml_interrupt(AML_CONSUMER, AML_LEVEL, AML_ACTIVE_HIGH,
-                                  AML_EXCLUSIVE, &irq, 1));
+    aml_append(crs, aml_i2c_serial_bus_device_speed(I2C_SLAVE(s)->address,
+                                                    s->speed, path));
+    if (s->gpio >= 0) {
+        Object *gpio = object_resolve_path_type("", TYPE_AMD_GPIO, NULL);
+        g_autofree char *gpio_path =
+            object_property_get_str(gpio, "acpi-path", &error_abort);
+        uint32_t pin = s->gpio;
+
+        /* as an AMD laptop's touchpad has it */
+        aml_append(crs, aml_gpio_int(AML_CONSUMER, AML_LEVEL, AML_ACTIVE_LOW,
+                                     AML_EXCLUSIVE_AND_WAKE, AML_PULL_UP, 0,
+                                     &pin, 1, gpio_path, NULL, 0));
+    } else {
+        aml_append(crs, aml_interrupt(AML_CONSUMER, AML_LEVEL,
+                                      AML_ACTIVE_HIGH, AML_EXCLUSIVE, &irq, 1));
+    }
     aml_append(dev, aml_name_decl("_CRS", crs));
 
     /* function 1: the address of the HID descriptor */
@@ -785,7 +812,21 @@ static void touchpad_realize(DeviceState *dev, Error **errp)
     if (!acpi_laptop_only_one(dev, errp)) {
         return;
     }
-    if (isa && s->isa_irq < ISA_NUM_IRQS) {
+    if (s->gpio >= 0) {
+        Object *gpio = object_resolve_path_type("", TYPE_AMD_GPIO, NULL);
+
+        if (!gpio) {
+            error_setg(errp, "gpio=%d needs an amd-gpio device, given "
+                       "before this one", s->gpio);
+            return;
+        }
+        if (s->gpio >= AMD_GPIO_PINS || s->gpio == 63) {
+            error_setg(errp, "gpio must be a pin of amd-gpio: 0 to %d, "
+                       "not 63", AMD_GPIO_PINS - 1);
+            return;
+        }
+        s->irq = qdev_get_gpio_in(DEVICE(gpio), s->gpio);
+    } else if (isa && s->isa_irq < ISA_NUM_IRQS) {
         s->irq = isa_bus_get_irq(ISA_BUS(isa), s->isa_irq);
     }
     s->frame = timer_new_ms(QEMU_CLOCK_VIRTUAL, touchpad_frame, s);
@@ -867,6 +908,8 @@ static const VMStateDescription vmstate_touchpad = {
 
 static const Property touchpad_properties[] = {
     DEFINE_PROP_UINT8("irq", TouchpadState, isa_irq, 5),
+    DEFINE_PROP_INT32("gpio", TouchpadState, gpio, -1),
+    DEFINE_PROP_UINT32("speed", TouchpadState, speed, 100000),
     DEFINE_PROP_BOOL("pointer", TouchpadState, pointer, true),
 };
 
