@@ -164,6 +164,8 @@ struct IntelHDAStream {
     bpl      *bpl;
     uint32_t bentries;
     uint32_t bsize, be, bp;
+    uint32_t fifo;      /* bytes of the last step: fetched, not all played yet */
+    bool wrapped;
 };
 
 struct IntelHDAState {
@@ -436,6 +438,9 @@ static void intel_hda_response(HDACodecDevice *dev, bool solicited, uint32_t res
         if (d->rirb_ctl & ICH6_RBCTL_IRQ_EN) {
             d->rirb_sts |= ICH6_RBSTS_IRQ;
             intel_hda_update_irq(d);
+        } else {
+            /* a driver that polls has no interrupt to answer: the CORB goes on */
+            d->rirb_count = 0;
         }
     } else if ((d->corb_rp & 0xff) == d->corb_wp) {
         dprint(d, 2, "%s: corb ring empty (%d/%d)\n", __func__,
@@ -492,6 +497,7 @@ static bool intel_hda_xfer(HDACodecDevice *dev, uint32_t stnr, bool output,
     }
 
     left = len;
+    st->fifo = len;
     s = st->bentries;
     while (left > 0 && s-- > 0) {
         copy = left;
@@ -521,6 +527,7 @@ static bool intel_hda_xfer(HDACodecDevice *dev, uint32_t stnr, bool output,
                 /* bpl wrap around */
                 st->be = 0;
                 st->lpib = 0;
+                st->wrapped = true;
             }
         }
     }
@@ -563,6 +570,8 @@ static void intel_hda_parse_bdl(IntelHDAState *d, IntelHDAStream *st)
     st->lpib  = 0;
     st->be    = 0;
     st->bp    = 0;
+    st->fifo  = 0;
+    st->wrapped = false;
 }
 
 static void intel_hda_notify_codecs(IntelHDAState *d, uint32_t stream, bool running, bool output)
@@ -620,7 +629,8 @@ static void intel_hda_get_lpib(IntelHDAState *d, const IntelHDAReg *reg)
 {
     BusChild *kid;
 
-    if (!(d->st[reg->stream].ctl & 0x02)) {
+    /* the position buffer is written in those steps: for a driver that uses it, the two agree */
+    if (!(d->st[reg->stream].ctl & 0x02) || (d->dp_lbase & 0x01)) {
         return;
     }
     QTAILQ_FOREACH(kid, &d->codecs.qbus.children, sibling) {
@@ -1196,6 +1206,19 @@ static bool intel_hda_pch_read(IntelHDAState *d, hwaddr addr, uint64_t *val)
 
         *val = intel_hda_reg_read(d, regtab + ST_REG(s, ICH6_REG_SD_LPIB),
                                   0xffffffff);
+        return true;
+    }
+    if ((d->dp_lbase & 0x01) && addr >= ST_REG(d->n_in, ICH6_REG_SD_LPIB) &&
+        addr < ST_REG(d->n_in + d->n_out, 0) &&
+        (addr & 0x1f) == ICH6_REG_SD_LPIB) {
+        /*
+         * An output stream's position buffer says what has been fetched, its LPIB what has gone out on the link: it
+         * is never ahead.  (A driver that only uses LPIB gets the position at this moment, see intel_hda_get_lpib.)
+         */
+        IntelHDAStream *st = &d->st[(addr - 0x80) / 0x20];
+
+        *val = st->lpib >= st->fifo ? st->lpib - st->fifo :
+               st->wrapped ? st->lpib + st->bsize - st->fifo : 0;
         return true;
     }
     switch (addr) {
