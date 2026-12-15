@@ -377,6 +377,15 @@ static void acpi_notify_wakeup(Notifier *notifier, void *data)
             (ACPI_BITMASK_WAKE_STATUS | ACPI_BITMASK_TIMER_STATUS);
         break;
     case QEMU_WAKEUP_REASON_OTHER:
+        if (ar->wake_gpe) {
+            /* GPE status is in the suspend well: it survives S3 */
+            for (int i = 0; i < MIN(ar->gpe.len / 2, 4); i++) {
+                ar->gpe.sts[i] |= ar->wake_gpe >> (8 * i);
+            }
+            ar->wake_gpe = 0;
+            ar->pm1.evt.sts |= ACPI_BITMASK_WAKE_STATUS;
+            break;
+        }
         /* ACPI_BITMASK_WAKE_STATUS should be set on resume.
            Pretend that resume was caused by power button */
         ar->pm1.evt.sts |=
@@ -421,6 +430,11 @@ static void acpi_pm1_evt_write_en(ACPIREGS *ar, uint16_t val)
 
 void acpi_pm1_evt_power_down(ACPIREGS *ar)
 {
+    if (runstate_check(RUN_STATE_SUSPENDED)) {
+        /* the power button always ends S3, whatever is enabled */
+        qemu_system_wakeup_request(QEMU_WAKEUP_REASON_OTHER, NULL);
+        return;
+    }
     if (ar->pm1.evt.en & ACPI_BITMASK_POWER_BUTTON_ENABLE) {
         ar->pm1.evt.sts |= ACPI_BITMASK_POWER_BUTTON_STATUS;
         ar->tmr.update_sci(ar);
@@ -739,6 +753,26 @@ void acpi_send_gpe_event(ACPIREGS *ar, qemu_irq irq,
     acpi_update_sci(ar, irq);
 }
 
+/*
+ * In S3 the guest has left only its wake GPEs enabled: one that becomes
+ * active wakes the machine.
+ */
+static void acpi_gpe_wake(ACPIREGS *regs)
+{
+    uint32_t active = 0;
+
+    if (!runstate_check(RUN_STATE_SUSPENDED)) {
+        return;
+    }
+    for (int i = 0; i < MIN(regs->gpe.len / 2, 4); i++) {
+        active |= (uint32_t)(regs->gpe.sts[i] & regs->gpe.en[i]) << (8 * i);
+    }
+    if (active) {
+        regs->wake_gpe = active;
+        qemu_system_wakeup_request(QEMU_WAKEUP_REASON_OTHER, NULL);
+    }
+}
+
 void acpi_update_sci(ACPIREGS *regs, qemu_irq irq)
 {
     int sci_level, pm1a_sts;
@@ -759,6 +793,7 @@ void acpi_update_sci(ACPIREGS *regs, qemu_irq irq)
     acpi_pm_tmr_update(regs,
                        (regs->pm1.evt.en & ACPI_BITMASK_TIMER_ENABLE) &&
                        !(pm1a_sts & ACPI_BITMASK_TIMER_STATUS));
+    acpi_gpe_wake(regs);
 }
 
 void acpi_send_event(DeviceState *dev, AcpiEventStatusBits event)

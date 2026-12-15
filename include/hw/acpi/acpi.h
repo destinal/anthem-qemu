@@ -148,6 +148,7 @@ struct ACPIREGS {
         ACPIPM1CNT  cnt;
     } pm1;
     Notifier wakeup;
+    uint32_t wake_gpe;      /* the GPEs that ended S3: the reset on the way out clears gpe.sts */
 };
 
 /* Return whether ACPI subsystem is built in */
