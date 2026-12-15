@@ -408,3 +408,5 @@ usb_rtl8153_rx_xfer(unsigned frames, size_t len, size_t room) "bulk in: %u frame
 usb_rtl8153_rx_drop(size_t len, size_t limit) "receive dropped: frame %zu, limit %zu"
 usb_rtl8153_tx(size_t len, uint32_t opts1, uint32_t opts2) "send %zu bytes opts1 0x%08x opts2 0x%08x"
 usb_rtl8153_tx_bad(size_t len, uint32_t opts1, uint32_t opts2) "send failed %zu opts1 0x%08x opts2 0x%08x"
+usb_rtl8156_ncm_control(int req, int value, int len, uint32_t data) "ncm request 0x%02x value 0x%04x len %d data 0x%x"
+usb_rtl8156_ntb(int in, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t w4, uint32_t w5, uint32_t w6, uint32_t w7) "in %d: %08x %08x %08x %08x %08x %08x %08x %08x"
