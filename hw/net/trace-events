@@ -629,3 +629,19 @@ bcm57766_irq(bool msi, bool masked, uint32_t misc, bool force) "interrupt msi %d
 bcm57766_tx(size_t len, uint32_t flags, uint32_t mss, uint32_t vtag) "tx frame len %zu flags 0x%x mss %u vlan 0x%x"
 bcm57766_rx(size_t len, uint32_t std, uint32_t ret, uint32_t flags) "rx frame len %zu std %u ret %u flags 0x%x"
 bcm57766_rx_drop(size_t len, const char *why) "rx drop len %zu: %s"
+
+# ar8171.c
+ar8171_mmio_read(uint64_t addr, unsigned size, uint64_t val) "addr 0x%"PRIx64" size %u val 0x%"PRIx64
+ar8171_mmio_write(uint64_t addr, unsigned size, uint64_t val) "addr 0x%"PRIx64" size %u val 0x%"PRIx64
+ar8171_irq(uint32_t isr, uint32_t imr, int level) "isr 0x%08x imr 0x%08x level %d"
+ar8171_link(int up, int speed, int fd) "up %d speed %d fd %d"
+ar8171_mdio(int read, int ext, unsigned reg, unsigned data) "read %d ext %d reg 0x%x data 0x%04x"
+ar8171_tx(size_t len, uint32_t flags) "len %zu tpd flags 0x%08x"
+ar8171_tso(size_t len, uint32_t mss) "len %zu mss %u"
+ar8171_rx(unsigned rrd, unsigned rfd, unsigned nsegs, unsigned len, uint32_t status) "rrd %u rfd %u nsegs %u len %u status 0x%08x"
+ar8171_rx_no_rfd(unsigned cons, unsigned prod) "no free RX buffer: cons %u prod %u"
+ar8171_smb(uint64_t addr) "SMB statistics block written to 0x%"PRIx64
+ar8171_sld(void) "station address reloaded from OTP"
+ar8171_load_rings(void) "DMA block load: ring positions back to 0"
+ar8171_mac_reset(void) "MAC reset"
+ar8171_reset(void) "device reset"
