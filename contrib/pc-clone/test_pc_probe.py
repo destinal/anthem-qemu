@@ -69,6 +69,22 @@ class Search(unittest.TestCase):
         self.assertEqual(self.found(ids, b"nothing", "nvme-S7XNS0W123456Z.txt"), ["disk"])
 
 
+class Variables(unittest.TestCase):
+    def test_a_mac_spread_over_fields(self):
+        ids = probe.Identifiers()
+        ids.add_mac("MAC", MAC)
+        b = bytes.fromhex(MAC.replace(":", ""))
+        with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
+            f.write("# x\nregion GNVS 0x8da8b000 0x100\nCRTT 0 8 0x77\n" +
+                    "".join("M%03d %d 8 0x%x\n" % (i, 80 + 8 * i, v) for i, v in enumerate(b)))
+            f.flush()
+            self.assertEqual(ids.search_variables(f.name), ["MAC"])
+        with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
+            f.write("region GNVS 0x8da8b000 0x100\nCRTT 0 8 0x77\n")
+            f.flush()
+            self.assertEqual(ids.search_variables(f.name), [])
+
+
 class Cleaning(unittest.TestCase):
     def test_serial_number_capability(self):
         self.assertEqual(probe.serial_capability(config(MAC)), 0x150)

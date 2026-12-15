@@ -114,6 +114,15 @@ def generic_values(asl, host, fadt, pci):
     return {k: x for k, x in v.items() if any(k == f[0] for l in asl.fields.values() for f in l)}
 
 
+def saved_variables(path):
+    out = {}
+    for l in open(path):
+        w = l.split()
+        if len(w) == 4 and l[0] != "#" and w[0] != "region":
+            out.setdefault(w[0], int(w[3], 16))
+    return out
+
+
 class Memory:
     """The firmware memory the tables name, filled from the values."""
 
@@ -229,6 +238,11 @@ def main():
     if os.path.exists(vf):
         values.update({k: int(v, 0) if isinstance(v, str) else v
                        for k, v in json.load(open(vf)).items() if not k.startswith("_")})
+    saved = os.path.join(P, "firmware-variables.txt")
+    if os.path.exists(saved) and not o.values:
+        # the real ones, saved by Anathema's loader on the machine: what it does not list is zero there
+        values = saved_variables(saved)
+        note("%d firmware variables as they are on the machine" % len(values))
     if "NHLT" in static and any(f[0] == "NHLA" for l in asl.fields.values() for f in l):
         at = place(len(static["NHLT"]))
         mem.parts[at] = bytearray(static["NHLT"])

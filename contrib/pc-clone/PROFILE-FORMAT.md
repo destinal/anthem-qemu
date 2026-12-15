@@ -33,6 +33,7 @@ could not be written is absent; needed: `profile.json`, `acpi/`, `pci/`, `e820.t
 | `hda/cardN-codecM.txt` | full codec dump as Linux prints it | `/proc/asound` | absent | absent |
 | `display/CONNECTOR.edid` | the first EDID block, 128 bytes, no extensions | `/sys/class/drm` | registry | `ioreg` |
 | `dmesg.txt` | the kernel's lines about firmware and buses from the start, if it still had them | `dmesg` | | boot log |
+| `firmware-variables.txt` | not from a probe: the firmware's variables as Anathema's loader saves them on the machine, see below | | | |
 | `firmware-values.json` | not from a probe: the firmware's variables, see below | | | |
 
 `clone-prepare` also reads `smbios.txt` (dmidecode's text) when there is no `smbios.bin`.
@@ -44,6 +45,13 @@ lets nobody read it. The tables can be run without the machine, though, and the 
 results have to be. `firmware-values.json` is `{"NAME": number or "0x..", "_anything": "a comment"}`, with the names of
 the fields in the AML. What is in neither this file nor `clone-prepare`'s own list is zero. `clone-fit` shows which
 results still differ.
+
+**The real ones:** Anathema's loader runs before any system and can read them. With a file `\anathema\xfwvars` on the
+stick (its contents do not matter) it writes `\anathema\firmware-acpi\variables.txt`; copy that into the profile as
+`firmware-variables.txt`, and it is used in place of `firmware-values.json`. Lines: `region NAME ADDRESS LENGTH`, then
+`NAME BIT BITS VALUE` for its fields; `#` starts a comment. It lists numbers the tables name, never a copy of the
+memory, and leaves out text, regions that have buffers, this PC's serial numbers, UUID and network addresses. Check it
+on the same machine before it leaves it: `sudo ./pc-probe --check firmware-variables.txt`.
 
 On Windows a probe with a driver can read that memory. It may then add `acpi-memory/ADDRESS.bin`
 (ADDRESS: 8 hexadecimal digits), only for regions the AML names and the memory map calls reserved or NVS.

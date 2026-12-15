@@ -2,6 +2,7 @@
 """Records a PC's hardware and firmware tables, for a virtual machine that looks like it (PROFILE-FORMAT.md).
 
     sudo ./pc-probe [FOLDER]            FOLDER: where to (default: ./pc-profile-BOARD); it must not exist yet
+    sudo ./pc-probe --check FILE...     searches files or folders for this computer's identifiers, and changes nothing
 
 It only reads. It leaves out or blanks what identifies this one computer: serial numbers, asset tags, UUIDs, MAC
 addresses, monitor serials, Windows product keys. At the end it searches everything it wrote for this computer's own
@@ -24,6 +25,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 
 FORMAT = 1
 # MSDM: the Windows key. WPBT: a program of the maker's that Windows runs. SLIC: the licence marker.
@@ -151,6 +153,22 @@ class Identifiers:
             at = serial_capability(c)
             if at and any(c[at + 4:at + 12]):
                 self.add_raw("PCIe device serial number", c[at + 4:at + 12])
+
+    def search_variables(self, path):
+        """the loader's list of firmware variables has numbers; the bytes they came from are searched"""
+        memory, at = {}, None
+        for l in txt(path).split("\n"):
+            w = l.split()
+            if len(w) == 4 and w[0] == "region":
+                at = memory.setdefault(w[1], [0, int(w[3], 16)])
+            elif len(w) == 4 and at and l[0] != "#":
+                at[0] |= int(w[3], 16) << int(w[1])
+        kinds = set()
+        for value, size in memory.values():
+            b = value.to_bytes(max(size, (value.bit_length() + 7) // 8), "little")
+            kinds |= {k for v, k in self.raw.items() if v in b}
+            kinds |= {k for v, k in self.text.items() if v.encode() in b.lower() or v.encode("utf-16-le") in b.lower()}
+        return sorted(kinds)
 
     def search(self, folder):
         hits = []
@@ -397,6 +415,23 @@ def main():
     os.umask(0o077)
     raw = read("/sys/firmware/dmi/tables/DMI") or b""
     dmi = smbios_structures(raw)
+    if sys.argv[1:2] == ["--check"]:
+        ids, bad = Identifiers(), 0
+        ids.collect(dmi)
+        for path in sys.argv[2:]:
+            if os.path.isdir(path):
+                hits = ids.search(path)
+            else:
+                with tempfile.TemporaryDirectory() as d:
+                    shutil.copy(path, d)
+                    hits = ids.search(d)
+                hits += [(os.path.basename(path), k) for k in ids.search_variables(path)]
+            for name, kind in hits:
+                print("%s: %s" % (name, kind))
+            bad += len(hits)
+        print("%d identifiers of this computer searched for, %s" % (len(ids.text) + len(ids.raw),
+                                                                   "%d places found" % bad if bad else "none found"))
+        sys.exit(1 if bad else 0)
     board = txt("/sys/class/dmi/id/board_name") or "unknown"
     folder = sys.argv[1] if len(sys.argv) > 1 else "pc-profile-" + re.sub(r"[^a-z0-9]+", "-", board.lower()).strip("-")
     if os.path.exists(folder):
