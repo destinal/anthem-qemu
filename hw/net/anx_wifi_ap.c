@@ -4,6 +4,9 @@
  * pairwise rekey (anx_ap_pairwise_rekey, the rekey flag), added for its ptk-rekey, and
  * a third access point (a second BSS of "anathema") that the AX200 model shows only with roam-ap=on, and a
  * fourth (open, 5 GHz, OFDM rates) only with ap5=on, and a fifth (open, hidden name) only with hidden-ap=on.
+ * Since then made to behave as real ones do (AnxAPOptions): they number their frames, send one twice now and then,
+ * say a message of the key agreement again when no answer comes, send a client's broadcasts back to it, read the
+ * association request before they accept it, and can do WMM, long beacons, no low rates and a channel switch.
  * The access points the emulated Wi-Fi chips find.
  *
  * Two networks: "anathema" with the password "anathema" (WPA2 with AES: RSN, pairwise and
@@ -25,7 +28,23 @@
 #include "qemu/guest-random.h"
 #include "qemu/timer.h"
 #include "crypto/aes.h"
+#include "qemu/log.h"
 #include "anx_wifi_ap.h"
+
+static AnxAPOptions opt = { .wmm = true, .echo = true, .retry_every = 64 };
+
+/* what an access point keeps beside its description */
+static struct {
+    uint16_t seq, seq_qos;          /* sequence numbers of the frames it sends */
+    uint32_t beacons;               /* for the DTIM count */
+    uint8_t switch_to;              /* a channel switch under way: the channel, and the beacons until then */
+    unsigned switch_in;
+    /* the client's association request */
+    uint8_t sta[6];
+    bool qos;
+    uint8_t rsn[2 + 255];
+    size_t rsn_len;
+} ap_state[ANX_AP_COUNT];
 
 static AnxAP aps[ANX_AP_COUNT] = {
     /* BSSIDs: locally administered, then "anat" and an index */
@@ -43,11 +62,32 @@ static AnxAP aps[ANX_AP_COUNT] = {
 };
 static bool aps_ready;
 
+/* the RSN element: capabilities with room for 16 replay counters, as most access points say, so it is not the same as
+ * the client's and a client that compares message 3 with its own element is found out */
 static const uint8_t rsn_ie[] = { 0x30, 0x14, 0x01, 0x00,
                                   0x00, 0x0f, 0xac, 0x04,               /* group: CCMP */
                                   0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,   /* pairwise: CCMP */
                                   0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,   /* key management: PSK */
-                                  0x00, 0x00 };
+                                  0x0c, 0x00 };
+
+void anx_ap_options(const AnxAPOptions *o)
+{
+    opt = *o;
+}
+
+static int ap_index(const AnxAP *ap)
+{
+    return ap - aps;
+}
+
+static uint16_t ap_next_seq(const AnxAP *ap, bool qos)
+{
+    uint16_t *n = qos ? &ap_state[ap_index(ap)].seq_qos : &ap_state[ap_index(ap)].seq;
+    uint16_t v = *n;
+
+    *n = (v + 1) & 0xfff;
+    return v << 4;
+}
 
 static void hmac_sha1(const uint8_t *key, size_t klen, const uint8_t *a, size_t alen,
                       const uint8_t *b, size_t blen, uint8_t out[20])
@@ -132,7 +172,8 @@ const AnxAP *anx_ap_by_ssid(const uint8_t *ssid, size_t len)
 
 uint16_t anx_ap_capability(const AnxAP *ap)
 {
-    return 0x0401 | (ap->password ? 0x0010 : 0);        /* an access point, short slots; "privacy" */
+    /* an access point, short slots; "privacy", short preambles on 2.4 GHz, QoS */
+    return 0x0401 | (ap->password ? 0x0010 : 0) | (ap->channel <= 14 ? 0x0020 : 0) | (opt.wmm ? 0x0200 : 0);
 }
 
 static size_t ap_ies(const AnxAP *ap, uint8_t *out, bool hide);
@@ -142,28 +183,125 @@ size_t anx_ap_ies(const AnxAP *ap, uint8_t *out)
     return ap_ies(ap, out, false);
 }
 
+/* the rates element; on 2.4 GHz the rest of the rates go in a second one (EXT) */
+static const uint8_t *ap_rates(const AnxAP *ap, const uint8_t **ext)
+{
+    static const uint8_t rates[] = { 1, 8, 0x82, 0x84, 0x8b, 0x96, 0x24, 0x30, 0x48, 0x6c };
+    static const uint8_t more[] = { 50, 4, 0x0c, 0x12, 0x18, 0x60 };
+    /* 5 GHz: OFDM only, 6, 12 and 24 Mb/s basic */
+    static const uint8_t rates5[] = { 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
+    /* "minimum rate 12 Mb/s", as many networks are set up: 12 and 24 basic */
+    static const uint8_t high[] = { 1, 6, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
+
+    *ext = NULL;
+    if (opt.no_low_rates) {
+        return high;
+    }
+    if (ap->channel > 14) {
+        return rates5;
+    }
+    *ext = more;
+    return rates;
+}
+
+static uint8_t *put(uint8_t *p, const uint8_t *ie)
+{
+    memcpy(p, ie, 2 + ie[1]);
+    return p + 2 + ie[1];
+}
+
+static const uint8_t wmm_ie[] = { 0xdd, 24, 0x00, 0x50, 0xf2, 2, 1, 1, 0, 0,    /* WMM parameter element */
+                                  0x03, 0xa4, 0x00, 0x00, 0x27, 0xa4, 0x00, 0x00,       /* best effort, background */
+                                  0x42, 0x43, 0x5e, 0x00, 0x62, 0x32, 0x2f, 0x00 };     /* video, voice */
+
 static size_t ap_ies(const AnxAP *ap, uint8_t *out, bool hide)
 {
-    static const uint8_t rates[8] = { 0x82, 0x84, 0x8b, 0x96, 0x24, 0x30, 0x48, 0x6c };
-    /* 5 GHz: OFDM only, 6, 12 and 24 Mb/s basic */
-    static const uint8_t rates5[8] = { 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
+    const uint8_t *ext, *rates = ap_rates(ap, &ext);
     uint8_t *p = out;
     size_t n = hide ? 0 : strlen(ap->ssid);
 
     *p++ = 0; *p++ = n; memcpy(p, ap->ssid, n); p += n;
-    *p++ = 1; *p++ = 8; memcpy(p, ap->channel > 14 ? rates5 : rates, 8); p += 8;
+    p = put(p, rates);
     *p++ = 3; *p++ = 1; *p++ = ap->channel;
+    /* traffic indication: a DTIM every other beacon, nothing buffered */
+    *p++ = 5; *p++ = 4; *p++ = ap_state[ap_index(ap)].beacons & 1; *p++ = 2; *p++ = 0; *p++ = 0;
+    if (ap_state[ap_index(ap)].switch_in) {
+        *p++ = 37; *p++ = 3; *p++ = 1; *p++ = ap_state[ap_index(ap)].switch_to; *p++ = ap_state[ap_index(ap)].switch_in;
+    }
+    if (ap->channel <= 14) {
+        *p++ = 42; *p++ = 1; *p++ = 0;                  /* ERP: no 802.11b station here */
+    }
+    if (ext) {
+        p = put(p, ext);
+    }
+    if (opt.wmm) {
+        p = put(p, wmm_ie);
+    }
+    if (opt.long_beacon) {
+        for (int i = 0; i < 3; i++) {
+            *p++ = 0xdd; *p++ = 198; *p++ = 0x02; *p++ = 0x61; *p++ = 0x6e; *p++ = i;
+            memset(p, 0x5a, 194); p += 194;
+        }
+    }
     if (ap->password) {
         memcpy(p, rsn_ie, sizeof(rsn_ie)); p += sizeof(rsn_ie);
     }
     return p - out;
 }
 
+void anx_ap_switch_channel(const AnxAP *ap, uint8_t channel, unsigned beacons)
+{
+    ap_state[ap_index(ap)].switch_to = channel;
+    ap_state[ap_index(ap)].switch_in = MAX(beacons, 1);
+}
+
+bool anx_ap_hears_rate(const AnxAP *ap, unsigned rate)
+{
+    const uint8_t *ext, *rates = ap_rates(ap, &ext);
+    unsigned lowest = 0xff;
+    bool known = false;
+
+    for (; rates; rates = ext, ext = NULL) {
+        for (int i = 0; i < rates[1]; i++) {
+            unsigned r = rates[2 + i] & 0x7f;
+
+            known |= r == rate;
+            if (rates[2 + i] & 0x80) {
+                lowest = MIN(lowest, r);
+            }
+        }
+    }
+    return known && rate >= lowest;
+}
+
+bool anx_ap_retry(uint8_t *frame)
+{
+    static unsigned n;
+
+    if (!opt.retry_every || (frame[4] & 1) || ++n % opt.retry_every) {
+        return false;
+    }
+    frame[1] |= 0x08;
+    return true;
+}
+
+bool anx_ap_echoes(const uint8_t *eth)
+{
+    return opt.echo && (eth[0] & 1);
+}
+
 static size_t ap_beacon(const AnxAP *ap, uint8_t *out, bool hide);
 
 size_t anx_ap_beacon(const AnxAP *ap, uint8_t *out)
 {
-    return ap_beacon(ap, out, ap->hidden);
+    size_t n = ap_beacon(ap, out, ap->hidden);
+    int i = ap_index(ap);
+
+    ap_state[i].beacons++;
+    if (ap_state[i].switch_in && --ap_state[i].switch_in == 0) {
+        aps[i].channel = ap_state[i].switch_to;
+    }
+    return n;
 }
 
 static size_t ap_beacon(const AnxAP *ap, uint8_t *out, bool hide)
@@ -175,7 +313,7 @@ static size_t ap_beacon(const AnxAP *ap, uint8_t *out, bool hide)
     memset(p + 4, 0xff, 6);
     memcpy(p + 10, ap->bssid, 6);
     memcpy(p + 16, ap->bssid, 6);
-    stw_le_p(p + 22, 0);
+    stw_le_p(p + 22, ap_next_seq(ap, false));
     p += 24;
     stq_le_p(p, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL)); /* the access point's clock */
     stw_le_p(p + 8, 100);                               /* a beacon every 102.4 ms */
@@ -257,27 +395,120 @@ static void aes_wrap(const uint8_t *kek, const uint8_t *in, size_t len, uint8_t 
     memcpy(out, a, 8);
 }
 
-static void eapol_send(AnxAPLink *l, uint16_t info, const uint8_t *keydata, size_t datalen)
+/* the waiting message once more, with the next replay counter */
+static void eapol_say(AnxAPLink *l)
 {
-    uint8_t p[E_DATA + 128] = { 0 };
-    size_t len = E_DATA + datalen;
+    uint8_t p[E_DATA + ANX_AP_KEY_DATA_MAX] = { 0 };
+    size_t len = E_DATA + l->msg_len;
 
     p[0] = 2;                           /* 802.1X-2004 */
     p[1] = 3;                           /* a key packet */
     stw_be_p(p + 2, len - 4);
     p[E_TYPE] = 2;                      /* RSN */
-    stw_be_p(p + E_INFO, info);
-    stw_be_p(p + E_KEYLEN, (info & KEY_INFO_PAIRWISE) ? 16 : 0);     /* reserved in the group key messages */
+    stw_be_p(p + E_INFO, l->msg_info);
+    stw_be_p(p + E_KEYLEN, (l->msg_info & KEY_INFO_PAIRWISE) ? 16 : 0); /* reserved in the group key messages */
     stq_be_p(p + E_REPLAY, ++l->replay);
     memcpy(p + E_NONCE, l->anonce, 32);
-    stw_be_p(p + E_DATALEN, datalen);
-    if (datalen) {
-        memcpy(p + E_DATA, keydata, datalen);
-    }
-    if (info & KEY_INFO_MIC) {
+    stw_be_p(p + E_DATALEN, l->msg_len);
+    memcpy(p + E_DATA, l->msg_data, l->msg_len);
+    if (l->msg_info & KEY_INFO_MIC) {
         eapol_mic(l, p, len, p + E_MIC);
     }
     l->send(l->opaque, p, len);
+}
+
+/*
+ * The repeats.  The timers are kept here, not in the link, because the chip models clear a link by writing zeros over
+ * it; SERIAL then no longer matches.
+ */
+typedef struct Waiter {
+    QEMUTimer *timer;
+    AnxAPLink *link;
+    uint64_t serial;
+} Waiter;
+static GHashTable *waiters;
+static uint64_t next_serial;
+
+static bool waiting(const AnxAPLink *l)
+{
+    return l->ap && (l->state == 1 || l->state == 2 || l->state == 4);
+}
+
+static void eapol_timeout(void *opaque)
+{
+    Waiter *w = opaque;
+    AnxAPLink *l = w->link;
+
+    if (!l || l->serial != w->serial || !waiting(l)) {
+        return;
+    }
+    if (l->tries >= 4) {
+        uint16_t reason = l->state == 4 ? 16 : 15;
+
+        qemu_log_mask(LOG_GUEST_ERROR, "anx-wifi-ap: no answer to %s after four tries: the access point lets the client "
+                      "go (reason %u)\n", l->state == 1 ? "message 1" : l->state == 2 ? "message 3" : "the group key",
+                      reason);
+        l->state = -1;
+        if (l->gone) {
+            l->gone(l->opaque, reason);
+        }
+        return;
+    }
+    l->tries++;
+    eapol_say(l);
+    timer_mod(w->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1000);
+}
+
+static void eapol_send(AnxAPLink *l, uint16_t info, const uint8_t *keydata, size_t datalen)
+{
+    Waiter *w;
+
+    if (!waiters) {
+        waiters = g_hash_table_new(g_direct_hash, g_direct_equal);
+    }
+    w = g_hash_table_lookup(waiters, l);
+    if (!w) {
+        w = g_new0(Waiter, 1);
+        w->link = l;
+        w->timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, eapol_timeout, w);
+        g_hash_table_insert(waiters, l, w);
+    }
+    assert(datalen <= sizeof(l->msg_data));
+    l->msg_info = info;
+    l->msg_len = datalen;
+    if (datalen) {
+        memcpy(l->msg_data, keydata, datalen);
+    }
+    l->tries = 1;
+    l->lost = 0;
+    l->replay_first = l->replay + 1;
+    l->serial = w->serial = ++next_serial;
+    timer_mod(w->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 100);
+    eapol_say(l);
+}
+
+void anx_ap_link_stop(AnxAPLink *l)
+{
+    Waiter *w = waiters ? g_hash_table_lookup(waiters, l) : NULL;
+
+    if (w) {
+        g_hash_table_remove(waiters, l);
+        timer_free(w->timer);
+        g_free(w);
+    }
+}
+
+/* whether an answer with REPLAY is to the message said last or one of its repeats, and was not lost on the air */
+static bool answers(AnxAPLink *l, uint64_t replay)
+{
+    if (replay < l->replay_first || replay > l->replay) {
+        return false;
+    }
+    if (l->lost < opt.lose_answers) {
+        l->lost++;                      /* (ap-lose-answers) */
+        return false;
+    }
+    return true;
 }
 
 void anx_ap_link_start(AnxAPLink *l, const AnxAP *ap, const uint8_t *sta,
@@ -288,6 +519,7 @@ void anx_ap_link_start(AnxAPLink *l, const AnxAP *ap, const uint8_t *sta,
     l->send = send;
     l->opaque = opaque;
     memcpy(l->sta, sta, 6);
+    l->qos = opt.wmm && ap_state[ap_index(ap)].qos && !memcmp(ap_state[ap_index(ap)].sta, l->sta, 6);
     if (!ap->password) {
         l->state = 3;
         return;
@@ -312,11 +544,11 @@ int anx_ap_eapol(AnxAPLink *l, const uint8_t *eapol, size_t len)
         uint16_t gi = lduw_be_p(eapol + E_INFO);
 
         len = MIN(len, 4 + (size_t)lduw_be_p(eapol + 2));
-        if (!(gi & KEY_INFO_MIC) || (gi & KEY_INFO_PAIRWISE) || ldq_be_p(eapol + E_REPLAY) != l->replay) {
+        if (!(gi & KEY_INFO_MIC) || (gi & KEY_INFO_PAIRWISE)) {
             return 0;
         }
         eapol_mic(l, eapol, len, mic);
-        if (memcmp(mic, eapol + E_MIC, 16)) {
+        if (memcmp(mic, eapol + E_MIC, 16) || !answers(l, ldq_be_p(eapol + E_REPLAY))) {
             return 0;
         }
         memcpy(l->gtk, l->gtk_next, 16);
@@ -326,15 +558,19 @@ int anx_ap_eapol(AnxAPLink *l, const uint8_t *eapol, size_t len)
         return 2;
     }
     info = lduw_be_p(eapol + E_INFO);
-    if (!(info & KEY_INFO_MIC) || ldq_be_p(eapol + E_REPLAY) != l->replay) {
+    if (!(info & KEY_INFO_MIC) || !(info & KEY_INFO_PAIRWISE)) {
         return 0;
     }
     len = MIN(len, 4 + (size_t)lduw_be_p(eapol + 2));
     if (l->state == 1) {
         /* the second message: the client's nonce; its check sum proves the password */
         uint8_t data[sizeof(rsn_ie) + 6 + 16 + 16], wrapped[sizeof(data) + 8], *d = data;
-        size_t n;
+        const uint8_t *rsn = ap_state[ap_index(l->ap)].rsn;
+        size_t n, rsn_len = ap_state[ap_index(l->ap)].rsn_len;
 
+        if (!answers(l, ldq_be_p(eapol + E_REPLAY))) {
+            return 0;
+        }
         ptk_derive(l, eapol + E_NONCE);
         eapol_mic(l, eapol, len, mic);
         if (memcmp(mic, eapol + E_MIC, 16)) {
@@ -345,6 +581,14 @@ int anx_ap_eapol(AnxAPLink *l, const uint8_t *eapol, size_t len)
                 l->state = 3;
                 return 0;
             }
+            l->state = -1;
+            return -1;
+        }
+        n = lduw_be_p(eapol + E_DATALEN);
+        if (rsn_len && !memcmp(ap_state[ap_index(l->ap)].sta, l->sta, 6) &&
+            (n < rsn_len || E_DATA + n > len || memcmp(eapol + E_DATA, rsn, rsn_len))) {
+            qemu_log_mask(LOG_GUEST_ERROR, "anx-wifi-ap: message 2 does not repeat the RSN element of the association "
+                          "request: refused (reason 17)\n");
             l->state = -1;
             return -1;
         }
@@ -370,8 +614,8 @@ int anx_ap_eapol(AnxAPLink *l, const uint8_t *eapol, size_t len)
     }
     /* the fourth: the client has the keys */
     eapol_mic(l, eapol, len, mic);
-    if (memcmp(mic, eapol + E_MIC, 16)) {
-        return 0;
+    if (memcmp(mic, eapol + E_MIC, 16) || !(info & KEY_INFO_SECURE) || !answers(l, ldq_be_p(eapol + E_REPLAY))) {
+        return 0;                       /* not for this agreement, or message 2 once more */
     }
     l->state = 3;
     if (l->rekey) {
@@ -426,7 +670,7 @@ static uint8_t *mgmt_header(uint8_t *p, uint16_t fc, const AnxAP *ap, const uint
     memcpy(p + 4, sta, 6);
     memcpy(p + 10, ap->bssid, 6);
     memcpy(p + 16, ap->bssid, 6);
-    stw_le_p(p + 22, 0);
+    stw_le_p(p + 22, ap_next_seq(ap, false));
     return p + 24;
 }
 
@@ -449,19 +693,82 @@ size_t anx_ap_auth_response(const AnxAP *ap, const uint8_t *sta, uint16_t algori
     return p + 6 - out;
 }
 
+uint16_t anx_ap_assoc_request(const AnxAP *ap, const uint8_t *f, size_t len)
+{
+    size_t at = (f[0] & 0xfc) == 0x20 ? 34 : 28;        /* after the capabilities, the interval (and the old one) */
+    const uint8_t *ssid = NULL, *rates[2] = { NULL, NULL }, *rsn = NULL, *ext, *mine = ap_rates(ap, &ext);
+    int i = ap_index(ap), k, j;
+    bool qos = false;
+    uint16_t status = 0;
+
+    for (; at + 2 <= len && at + 2 + f[at + 1] <= len; at += 2 + f[at + 1]) {
+        const uint8_t *e = f + at;
+
+        switch (e[0]) {
+        case 0: ssid = e; break;
+        case 1: rates[0] = e; break;
+        case 50: rates[1] = e; break;
+        case 48: rsn = e; break;
+        case 0xdd:
+            qos |= e[1] >= 7 && !memcmp(e + 2, wmm_ie + 2, 4);          /* WMM information or parameters */
+            break;
+        }
+    }
+    if (at != len) {
+        qemu_log_mask(LOG_GUEST_ERROR, "anx-wifi-ap: association request with a cut element\n");
+        status = 1;
+    } else if (!ssid || ssid[1] != strlen(ap->ssid) || memcmp(ssid + 2, ap->ssid, ssid[1])) {
+        qemu_log_mask(LOG_GUEST_ERROR, "anx-wifi-ap: association request for another network's name\n");
+        status = 1;
+    }
+    for (; mine && !status; mine = ext, ext = NULL) {
+        for (j = 0; j < mine[1]; j++) {
+            bool has = !(mine[2 + j] & 0x80);           /* the client must have every basic rate */
+
+            for (k = 0; k < 2 && !has; k++) {
+                has = rates[k] && memchr(rates[k] + 2, mine[2 + j] & 0x7f, rates[k][1]);
+                has |= rates[k] && memchr(rates[k] + 2, mine[2 + j], rates[k][1]);
+            }
+            if (!has) {
+                qemu_log_mask(LOG_GUEST_ERROR, "anx-wifi-ap: association request without the basic rate %u.%u Mb/s\n",
+                              (mine[2 + j] & 0x7f) / 2, (mine[2 + j] & 1) * 5);
+                status = 18;
+                break;
+            }
+        }
+    }
+    if (ap->password && !status) {
+        /* version, group cipher, one pairwise cipher, one key management: what rsn_ie says, or it is refused */
+        status = !rsn ? 40 : rsn[1] < 18 || lduw_le_p(rsn + 2) != 1 ? 40 : memcmp(rsn + 4, rsn_ie + 4, 4) ? 41 :
+                 memcmp(rsn + 8, rsn_ie + 8, 6) ? 42 : memcmp(rsn + 14, rsn_ie + 14, 6) ? 43 : 0;
+        if (status) {
+            qemu_log_mask(LOG_GUEST_ERROR, "anx-wifi-ap: association request's RSN element refused (status %u)\n",
+                          status);
+        }
+    }
+    memcpy(ap_state[i].sta, f + 10, 6);
+    ap_state[i].qos = qos;
+    ap_state[i].rsn_len = ap->password && rsn ? 2 + rsn[1] : 0;
+    memcpy(ap_state[i].rsn, rsn ? rsn : rsn_ie, ap_state[i].rsn_len);
+    return status;
+}
+
 size_t anx_ap_assoc_response(const AnxAP *ap, const uint8_t *sta, bool reassoc, uint16_t status, uint8_t *out)
 {
-    uint8_t *p = mgmt_header(out, reassoc ? 0x0030 : 0x0010, ap, sta), ies[64];
-    const uint8_t *rates;
+    uint8_t *p = mgmt_header(out, reassoc ? 0x0030 : 0x0010, ap, sta);
+    const uint8_t *ext, *rates = ap_rates(ap, &ext);
 
-    anx_ap_ies(ap, ies);
-    rates = ies + 2 + ies[1];                   /* the element after the network's name */
     stw_le_p(p, anx_ap_capability(ap));
     stw_le_p(p + 2, status);
     stw_le_p(p + 4, 0xc001);                    /* the client's number here: 1 */
-    p += 6;
-    memcpy(p, rates, 2 + rates[1]);
-    return p + 2 + rates[1] - out;
+    p = put(p + 6, rates);
+    if (ext) {
+        p = put(p, ext);
+    }
+    if (opt.wmm) {
+        p = put(p, wmm_ie);
+    }
+    return p - out;
 }
 
 size_t anx_ap_deauth(const AnxAP *ap, const uint8_t *sta, uint16_t reason, uint8_t *out)
@@ -536,18 +843,22 @@ static void ccmp(const uint8_t *tk, const uint8_t *hdr, size_t hdrlen, const uin
 size_t anx_ap_data_frame(AnxAPLink *l, const uint8_t *eth, size_t size, bool protect, bool clear, uint8_t *out)
 {
     uint8_t *p = out, *ch = NULL, *body;
-    bool group = eth[0] & 1;
+    bool group = eth[0] & 1, qos = l->qos && !group;
+    size_t hdr = qos ? 26 : 24;
 
     if (size < 14) {
         return 0;
     }
-    stw_le_p(p, 0x0208 | (protect ? 0x4000 : 0));       /* data, from the access point */
+    stw_le_p(p, 0x0208 | (qos ? 0x0080 : 0) | (protect ? 0x4000 : 0));  /* (QoS) data, from the access point */
     stw_le_p(p + 2, 0);
     memcpy(p + 4, eth, 6);
     memcpy(p + 10, l->ap->bssid, 6);
     memcpy(p + 16, eth + 6, 6);
-    stw_le_p(p + 22, 0);
-    p += 24;
+    stw_le_p(p + 22, ap_next_seq(l->ap, qos));
+    if (qos) {
+        stw_le_p(p + 24, 0);                            /* best effort */
+    }
+    p += hdr;
     if (protect) {
         uint64_t pn = ++l->pn[group];                   /* never one twice with a key */
 
@@ -563,12 +874,12 @@ size_t anx_ap_data_frame(AnxAPLink *l, const uint8_t *eth, size_t size, bool pro
     memcpy(p + 8, eth + 14, size - 14);
     p += 8 + size - 14;
     if (protect) {
-        ccmp(group ? l->gtk : anx_ap_tk(l), out, 24, ch, body, p - body, false, p);
+        ccmp(group ? l->gtk : anx_ap_tk(l), out, hdr, ch, body, p - body, false, p);
         if (clear) {
             /* as it was before: the same key stream once more */
             uint8_t mic[8];
 
-            ccmp(group ? l->gtk : anx_ap_tk(l), out, 24, ch, body, p - body, true, mic);
+            ccmp(group ? l->gtk : anx_ap_tk(l), out, hdr, ch, body, p - body, true, mic);
         }
         p += 8;
     }
