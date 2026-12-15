@@ -661,3 +661,14 @@ rtl8126_irq2(uint32_t isr2, uint32_t imr2) "multi-vector isr 0x%08x imr 0x%08x"
 rtl8126_rx_desc(uint32_t idx, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t g, uint32_t h) "rx desc %u: %08x %08x %08x %08x %08x %08x %08x %08x"
 rtl8126_dma_write(uint64_t addr, uint64_t len) "dma write 0x%"PRIx64" len %"PRIu64
 rtl8126_tx_desc(uint32_t idx, uint32_t opts1, uint32_t opts2, uint64_t buf) "tx desc %u: %08x %08x buf 0x%"PRIx64
+
+# x550.c
+x550_mmio_read(uint64_t addr, uint32_t val) "0x%05"PRIx64" -> 0x%08x"
+x550_mmio_write(uint64_t addr, uint32_t val) "0x%05"PRIx64" <- 0x%08x"
+x550_reset(void) "device reset"
+x550_link(bool up, uint32_t speed) "link up=%d speed=%u"
+x550_phy_write(uint8_t dev, uint16_t reg, uint16_t val) "PHY %u.0x%04x <- 0x%04x"
+x550_host_command(uint8_t cmd) "host interface command 0x%02x"
+x550_msix_notify(int vector) "MSI-X vector %d"
+x550_msi_notify(void) "MSI"
+x550_intx(bool level) "INTx %d"

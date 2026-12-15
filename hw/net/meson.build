@@ -21,6 +21,7 @@ system_ss.add(when: 'CONFIG_AQC107_PCI_EXPRESS', if_true: files('aqc107.c', 'net
 system_ss.add(when: 'CONFIG_BCM57766_PCI_EXPRESS', if_true: files('bcm57766.c'))
 system_ss.add(when: 'CONFIG_AR8171_PCI_EXPRESS', if_true: files('ar8171.c', 'net_tx_pkt.c'))
 system_ss.add(when: 'CONFIG_RTL8126_PCI_EXPRESS', if_true: files('rtl8126.c', 'net_tx_pkt.c'))
+system_ss.add(when: 'CONFIG_X550_PCI_EXPRESS', if_true: files('x550.c'))
 system_ss.add(when: 'CONFIG_RTL8139_PCI', if_true: files('rtl8139.c'))
 system_ss.add(when: 'CONFIG_RTL8168_PCI_EXPRESS', if_true: files('rtl8168.c'))
 system_ss.add(when: 'CONFIG_TULIP', if_true: files('tulip.c'))
