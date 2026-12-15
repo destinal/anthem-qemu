@@ -172,6 +172,8 @@ igb_intrmgr_on_msix_throttling_timer(void *opaque)
     igb_msix_notify(timer->core, idx);
 }
 
+#define IGB_EITR_NS_RES 256
+
 static void
 igb_intrmgr_initialize_all_timers(IGBCore *core, bool create)
 {
@@ -180,7 +182,11 @@ igb_intrmgr_initialize_all_timers(IGBCore *core, bool create)
     for (i = 0; i < IGB_INTR_NUM; i++) {
         core->eitr[i].core = core;
         core->eitr[i].delay_reg = EITR0 + i;
-        core->eitr[i].delay_resolution_ns = E1000_INTR_DELAY_NS_RES;
+        /*
+         * EITR's interval field is bits 14:2 in 1.024 us steps, so the raw register value counts
+         * 256 ns; the e1000 ITR unit (1024 ns) armed the timers 4x too slow.
+         */
+        core->eitr[i].delay_resolution_ns = IGB_EITR_NS_RES;
     }
 
     if (!create) {
