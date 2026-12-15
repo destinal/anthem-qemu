@@ -935,9 +935,13 @@ static Aml *aml_gpio_connection(AmlGpioConnectionType type,
         build_append_int_noprefix(var->buf, pin_list[i], 2);
     }
 
-    /* Resource Source Name */
-    build_append_namestring(var->buf, "%s", resource_source_name);
-    build_append_byte(var->buf, '\0');
+    /*
+     * Resource Source Name: a string, not a name (a path such as
+     * "\_SB.GPIO" would otherwise be encoded as a NamePath and no longer
+     * match the lengths and offsets above). Same bytes for a single name.
+     */
+    g_array_append_vals(var->buf, resource_source_name,
+                        resource_source_name_len);
 
     /* Vendor-defined Data */
     if (vendor_data != NULL) {
