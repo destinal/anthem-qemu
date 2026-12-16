@@ -17,6 +17,12 @@ struct QemuConsole {
     DisplaySurface *surface;
     DisplayScanout scanout;
     DisplayGLCtx *gl;
+    /*
+     * A listener has copied the current GL scanout into @surface since the
+     * scanout was set (qemu_console_gl_surface_copied): a screendump may
+     * use @surface while the scanout is a texture or a dmabuf.
+     */
+    bool gl_surface_copied;
     int gl_block;
     QEMUTimer *gl_unblock_timer;
     int window_id;

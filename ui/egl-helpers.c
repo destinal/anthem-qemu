@@ -24,6 +24,11 @@
 #include "qapi/error.h"
 #include "trace.h"
 #include "standard-headers/drm/drm_fourcc.h"
+#ifdef CONFIG_GBM
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <linux/dma-buf.h>
+#endif
 
 EGLDisplay *qemu_egl_display;
 EGLConfig qemu_egl_config;
@@ -335,6 +340,14 @@ void egl_dmabuf_import_texture(QemuDmaBuf *dmabuf)
     const uint32_t *offsets = qemu_dmabuf_get_offsets(dmabuf, &noffsets);
     const uint32_t *strides = qemu_dmabuf_get_strides(dmabuf, &nstrides);
     uint32_t num_planes = qemu_dmabuf_get_num_planes(dmabuf);
+    /*
+     * A linear buffer can be imported without naming its modifier where the
+     * EGL has no modifiers extension: linear is what is assumed then.
+     */
+    bool explicit_modifier = modifier != DRM_FORMAT_MOD_INVALID &&
+        (modifier != DRM_FORMAT_MOD_LINEAR ||
+         epoxy_has_egl_extension(qemu_egl_display,
+                                 "EGL_EXT_image_dma_buf_import_modifiers"));
 
     EGLint fd_attrs[] = {
         EGL_DMA_BUF_PLANE0_FD_EXT,
@@ -390,7 +403,7 @@ void egl_dmabuf_import_texture(QemuDmaBuf *dmabuf)
         attrs[i++] = strides[j];
         attrs[i++] = offset_attrs[j];
         attrs[i++] = offsets[j];
-        if (modifier != DRM_FORMAT_MOD_INVALID) {
+        if (explicit_modifier) {
             attrs[i++] = modifier_lo_attrs[j];
             attrs[i++] = (modifier >>  0) & 0xffffffff;
             attrs[i++] = modifier_hi_attrs[j];
@@ -463,6 +476,224 @@ void egl_dmabuf_create_fence(QemuDmaBuf *dmabuf)
 }
 
 #endif /* CONFIG_GBM */
+
+#ifdef CONFIG_GBM
+/*
+ * A linear one-plane XRGB/ARGB dmabuf read through a mapping of it, for when
+ * the GL driver cannot read it (NVIDIA's cannot attach a udmabuf of guest
+ * RAM to a framebuffer). Rows as egl-headless shows them: flipped if y0_top.
+ */
+pixman_image_t *egl_dmabuf_read_mapped(QemuDmaBuf *dmabuf,
+                                       uint32_t x, uint32_t y,
+                                       uint32_t w, uint32_t h,
+                                       bool y0_top, Error **errp)
+{
+    int nfds, noffsets, nstrides;
+    const int *fds = qemu_dmabuf_get_fds(dmabuf, &nfds);
+    const uint32_t *offsets = qemu_dmabuf_get_offsets(dmabuf, &noffsets);
+    const uint32_t *strides = qemu_dmabuf_get_strides(dmabuf, &nstrides);
+    uint32_t fourcc = qemu_dmabuf_get_fourcc(dmabuf);
+    uint64_t modifier = qemu_dmabuf_get_modifier(dmabuf);
+    uint32_t bh = qemu_dmabuf_get_backing_height(dmabuf);
+    struct dma_buf_sync sync = {
+        .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+    };
+    pixman_image_t *image;
+    uint32_t *data;
+    size_t size;
+    uint8_t *map;
+    uint32_t row;
+
+    if (qemu_dmabuf_get_num_planes(dmabuf) != 1 || nfds < 1 ||
+        (modifier != DRM_FORMAT_MOD_LINEAR &&
+         modifier != DRM_FORMAT_MOD_INVALID) ||
+        (fourcc != DRM_FORMAT_XRGB8888 && fourcc != DRM_FORMAT_ARGB8888)) {
+        error_setg(errp, "screendump: the GL scanout could not be read");
+        return NULL;
+    }
+    size = (size_t)offsets[0] + (size_t)strides[0] * bh;
+    map = mmap(NULL, size, PROT_READ, MAP_SHARED, fds[0], 0);
+    if (map == MAP_FAILED) {
+        error_setg_errno(errp, errno, "screendump: the GL scanout could not "
+                         "be read or mapped");
+        return NULL;
+    }
+    image = pixman_image_create_bits(PIXMAN_x8r8g8b8, w, h, NULL, w * 4);
+    if (!image) {
+        munmap(map, size);
+        error_setg(errp, "screendump: out of memory");
+        return NULL;
+    }
+    data = pixman_image_get_data(image);
+    ioctl(fds[0], DMA_BUF_IOCTL_SYNC, &sync);
+    for (row = 0; row < h; row++) {
+        uint32_t from = y0_top ? bh - 1 - (y + row) : y + row;
+
+        memcpy(data + row * w, map + offsets[0] + (size_t)from * strides[0] +
+               x * 4, w * 4);
+    }
+    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+    ioctl(fds[0], DMA_BUF_IOCTL_SYNC, &sync);
+    munmap(map, size);
+    return image;
+}
+#endif
+
+/*
+ * Reads a GL scanout back for a screendump, for a display whose GL work runs
+ * in the rendernode context (egl-headless, dbus, spice): the scanout's
+ * textures live in that context's share group.  The result is the rectangle
+ * the console shows, top row first, as x8r8g8b8.  Whatever context was
+ * current is made current again afterwards: the device (virgl) issues its own
+ * GL calls in the context it left current.
+ */
+pixman_image_t *qemu_egl_rn_read_scanout(DisplayGLCtx *dgc,
+                                         const DisplayScanout *scanout,
+                                         Error **errp)
+{
+    EGLDisplay prev_dpy = eglGetCurrentDisplay();
+    EGLContext prev_ctx = eglGetCurrentContext();
+    EGLSurface prev_draw = eglGetCurrentSurface(EGL_DRAW);
+    EGLSurface prev_read = eglGetCurrentSurface(EGL_READ);
+    QemuDmaBuf *dmabuf = NULL;
+    bool imported = false;
+    pixman_image_t *image = NULL;
+    egl_fb fb = EGL_FB_INIT;
+    uint32_t texture, bw, bh, x, y, w, h, row;
+    bool y0_top;
+    GLenum err;
+
+    if (!qemu_egl_rn_ctx) {
+        error_setg(errp, "no surface");
+        return NULL;
+    }
+    if (!eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                        qemu_egl_rn_ctx)) {
+        error_setg(errp, "screendump: cannot make the GL context current");
+        return NULL;
+    }
+
+    switch (scanout->kind) {
+    case SCANOUT_TEXTURE:
+        texture = scanout->texture.backing_id;
+        y0_top = scanout->texture.backing_y_0_top;
+        bw = scanout->texture.backing_width;
+        bh = scanout->texture.backing_height;
+        x = scanout->texture.x;
+        y = scanout->texture.y;
+        w = scanout->texture.width;
+        h = scanout->texture.height;
+        break;
+#ifdef CONFIG_GBM
+    case SCANOUT_DMABUF:
+        dmabuf = scanout->dmabuf;
+        texture = qemu_dmabuf_get_texture(dmabuf);
+        if (!texture) {
+            /* no listener has it as a texture: import it for this read */
+            egl_dmabuf_import_texture(dmabuf);
+            texture = qemu_dmabuf_get_texture(dmabuf);
+            imported = texture != 0;
+        }
+        y0_top = qemu_dmabuf_get_y0_top(dmabuf);
+        bw = qemu_dmabuf_get_backing_width(dmabuf);
+        bh = qemu_dmabuf_get_backing_height(dmabuf);
+        x = qemu_dmabuf_get_x(dmabuf);
+        y = qemu_dmabuf_get_y(dmabuf);
+        w = qemu_dmabuf_get_width(dmabuf);
+        h = qemu_dmabuf_get_height(dmabuf);
+        break;
+#endif
+    default:
+        error_setg(errp, "no surface");
+        goto out;
+    }
+
+    /* the rectangle, kept within the backing */
+    x = MIN(x, bw);
+    y = MIN(y, bh);
+    w = MIN(w, bw - x);
+    h = MIN(h, bh - y);
+    if (!w || !h) {
+        error_setg(errp, "screendump: the GL scanout is empty");
+        goto out;
+    }
+#ifdef CONFIG_GBM
+    if (dmabuf && !texture) {
+        /* the driver could not import it: read the memory */
+        image = egl_dmabuf_read_mapped(dmabuf, x, y, w, h, y0_top, errp);
+        goto out;
+    }
+#endif
+    if (!texture) {
+        error_setg(errp, "screendump: the GL scanout could not be read");
+        goto out;
+    }
+
+    image = pixman_image_create_bits(PIXMAN_x8r8g8b8, w, h, NULL, w * 4);
+    if (!image) {
+        error_setg(errp, "screendump: out of memory");
+        goto out;
+    }
+
+    while (glGetError() != GL_NO_ERROR) {
+        /* errors left by earlier calls are not ours */
+    }
+    egl_fb_setup_for_tex(&fb, bw, bh, texture, false);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fb.framebuffer);
+#ifdef CONFIG_GBM
+    if (dmabuf && glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) !=
+        GL_FRAMEBUFFER_COMPLETE) {
+        /* the driver imported it but cannot read it: read the memory */
+        egl_fb_destroy(&fb);
+        g_clear_pointer(&image, pixman_image_unref);
+        image = egl_dmabuf_read_mapped(dmabuf, x, y, w, h, y0_top, errp);
+        goto out;
+    }
+#endif
+    glReadBuffer(GL_COLOR_ATTACHMENT0_EXT);
+    /*
+     * The same orientation as egl-headless gives its listeners (egl_fb_blit
+     * with flip = y0_top): a y0_top backing comes back from glReadPixels
+     * bottom row first, so its rows are read from the bottom and reversed.
+     */
+    glReadPixels(x, y0_top ? bh - y - h : y, w, h, GL_BGRA, GL_UNSIGNED_BYTE,
+                 pixman_image_get_data(image));
+    err = glGetError();
+    egl_fb_destroy(&fb);
+    if (err != GL_NO_ERROR) {
+        error_setg(errp, "screendump: reading the GL scanout failed (0x%x)",
+                   err);
+        g_clear_pointer(&image, pixman_image_unref);
+        goto out;
+    }
+
+    if (y0_top) {
+        uint32_t *data = pixman_image_get_data(image);
+        g_autofree uint32_t *tmp = g_new(uint32_t, w);
+
+        for (row = 0; row < h / 2; row++) {
+            uint32_t *a = data + row * w, *b = data + (h - 1 - row) * w;
+
+            memcpy(tmp, a, w * 4);
+            memcpy(a, b, w * 4);
+            memcpy(b, tmp, w * 4);
+        }
+    }
+
+out:
+#ifdef CONFIG_GBM
+    if (imported) {
+        egl_dmabuf_release_texture(dmabuf);
+    }
+#endif
+    if (prev_ctx != EGL_NO_CONTEXT) {
+        eglMakeCurrent(prev_dpy, prev_draw, prev_read, prev_ctx);
+    } else {
+        eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                       EGL_NO_CONTEXT);
+    }
+    return image;
+}
 
 /* ---------------------------------------------------------------------- */
 

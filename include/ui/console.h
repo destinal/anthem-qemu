@@ -263,6 +263,15 @@ typedef struct DisplayGLCtxOps {
     void (*dpy_gl_ctx_update_texture)(DisplayGLCtx *dgc,
                                       DisplaySurface *surface,
                                       int x, int y, int w, int h);
+    /*
+     * optional: read a GL scanout (texture or dmabuf) back into a new
+     * x8r8g8b8 image of the rectangle the console shows, top row first,
+     * for screendump.  Called on the main thread with the BQL held; must
+     * leave the GL context that was current as it was.
+     */
+    pixman_image_t *(*dpy_gl_ctx_read_scanout)(DisplayGLCtx *dgc,
+                                              const DisplayScanout *scanout,
+                                              Error **errp);
 } DisplayGLCtxOps;
 
 struct DisplayGLCtx {
@@ -383,6 +392,8 @@ void qemu_console_set_window_id(QemuConsole *con, int window_id);
 
 void qemu_console_resize(QemuConsole *con, int width, int height);
 DisplaySurface *qemu_console_surface(QemuConsole *con);
+void qemu_console_gl_surface_copied(QemuConsole *con);
+pixman_image_t *qemu_console_screendump_image(QemuConsole *con, Error **errp);
 void coroutine_fn qemu_console_co_wait_update(QemuConsole *con);
 
 /* console-gl.c */

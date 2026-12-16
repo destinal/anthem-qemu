@@ -327,7 +327,6 @@ qmp_screendump(const char *filename, const char *device,
 {
     g_autoptr(pixman_image_t) image = NULL;
     QemuConsole *con;
-    DisplaySurface *surface;
     int fd;
 
     if (device) {
@@ -356,14 +355,11 @@ qmp_screendump(const char *filename, const char *device,
      * further graphic update are possible until it is released.  Take
      * an image ref before that.
      */
-    surface = qemu_console_surface(con);
-    if (!surface) {
-        error_setg(errp, "no surface");
-        object_unref(con);
+    image = qemu_console_screendump_image(con, errp);
+    object_unref(con);
+    if (!image) {
         return;
     }
-    image = pixman_image_ref(surface->image);
-    object_unref(con);
 
     fd = qemu_create(filename, O_WRONLY | O_TRUNC | O_BINARY, 0666, errp);
     if (fd == -1) {

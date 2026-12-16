@@ -787,6 +787,7 @@ void qemu_console_set_surface(QemuConsole *con,
 
     con->scanout.kind = SCANOUT_SURFACE;
     con->surface = new_surface;
+    con->gl_surface_copied = false;
     dpy_gfx_create_texture(con, new_surface);
     QLIST_FOREACH(dcl, &s->listeners, next) {
         if (con != dcl->con) {
@@ -943,6 +944,7 @@ void qemu_console_gl_scanout_disable(QemuConsole *con)
     if (con->scanout.kind != SCANOUT_SURFACE) {
         con->scanout.kind = SCANOUT_NONE;
     }
+    con->gl_surface_copied = false;
     QLIST_FOREACH(dcl, &s->listeners, next) {
         if (con != dcl->con) {
             continue;
@@ -966,6 +968,7 @@ void qemu_console_gl_scanout_texture(QemuConsole *con,
     DisplayChangeListener *dcl;
 
     con->scanout.kind = SCANOUT_TEXTURE;
+    con->gl_surface_copied = false;
     con->scanout.texture = (ScanoutTexture) {
         backing_id, backing_y_0_top, backing_width, backing_height,
         x, y, width, height, d3d_tex2d,
@@ -991,6 +994,7 @@ void qemu_console_gl_scanout_dmabuf(QemuConsole *con,
     DisplayChangeListener *dcl;
 
     con->scanout.kind = SCANOUT_DMABUF;
+    con->gl_surface_copied = false;
     con->scanout.dmabuf = dmabuf;
     QLIST_FOREACH(dcl, &s->listeners, next) {
         if (con != dcl->con) {
@@ -1370,6 +1374,46 @@ void qemu_console_resize(QemuConsole *s, int width, int height)
 
     surface = qemu_create_displaysurface(width, height);
     qemu_console_set_surface(s, surface);
+}
+
+/*
+ * A listener calls this after it has copied the console's GL scanout into
+ * the console's surface (egl-headless does, for its 2D listeners such as VNC).
+ */
+void qemu_console_gl_surface_copied(QemuConsole *con)
+{
+    con->gl_surface_copied = true;
+}
+
+/*
+ * The picture a screendump saves, with a reference the caller drops: the
+ * console's surface; for a GL scanout, the surface a listener keeps a copy
+ * in, else the scanout read back by the GL display that owns the context.
+ */
+pixman_image_t *qemu_console_screendump_image(QemuConsole *con, Error **errp)
+{
+    switch (con->scanout.kind) {
+    case SCANOUT_SURFACE:
+        if (con->surface) {
+            return pixman_image_ref(con->surface->image);
+        }
+        break;
+    case SCANOUT_TEXTURE:
+    case SCANOUT_DMABUF:
+        if (con->gl_surface_copied && con->surface) {
+            return pixman_image_ref(con->surface->image);
+        }
+        if (con->gl && con->gl->ops->dpy_gl_ctx_read_scanout) {
+            return con->gl->ops->dpy_gl_ctx_read_scanout(con->gl,
+                                                         &con->scanout,
+                                                         errp);
+        }
+        break;
+    default:
+        break;
+    }
+    error_setg(errp, "no surface");
+    return NULL;
 }
 
 DisplaySurface *qemu_console_surface(QemuConsole *console)

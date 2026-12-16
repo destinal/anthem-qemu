@@ -1380,6 +1380,7 @@ static const DisplayGLCtxOps gl_ctx_ops = {
     .dpy_gl_ctx_create       = qemu_spice_gl_create_context,
     .dpy_gl_ctx_destroy      = qemu_egl_destroy_context,
     .dpy_gl_ctx_make_current = qemu_egl_make_context_current,
+    .dpy_gl_ctx_read_scanout = qemu_egl_rn_read_scanout,
 };
 
 #endif /* HAVE_SPICE_GL */

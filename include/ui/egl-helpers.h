@@ -42,6 +42,10 @@ void egl_texture_blend(QemuGLShader *gls, egl_fb *dst, egl_fb *src, bool flip,
 
 extern EGLContext qemu_egl_rn_ctx;
 
+pixman_image_t *qemu_egl_rn_read_scanout(DisplayGLCtx *dgc,
+                                         const DisplayScanout *scanout,
+                                         Error **errp);
+
 #ifdef CONFIG_GBM
 
 extern int qemu_egl_rn_fd;
@@ -54,6 +58,10 @@ bool egl_dmabuf_export_texture(uint32_t tex_id, int *fd, EGLint *offset,
 
 void egl_dmabuf_import_texture(QemuDmaBuf *dmabuf);
 void egl_dmabuf_release_texture(QemuDmaBuf *dmabuf);
+pixman_image_t *egl_dmabuf_read_mapped(QemuDmaBuf *dmabuf,
+                                       uint32_t x, uint32_t y,
+                                       uint32_t w, uint32_t h,
+                                       bool y0_top, Error **errp);
 void egl_dmabuf_create_sync(QemuDmaBuf *dmabuf);
 void egl_dmabuf_create_fence(QemuDmaBuf *dmabuf);
 
