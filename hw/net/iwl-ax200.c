@@ -32,6 +32,9 @@
 #include "net/net.h"
 #include "net/checksum.h"
 #include "qom/object.h"
+#include "migration/vmstate.h"
+#include "migration/qemu-file-types.h"
+#include "system/runstate.h"
 #include "iwl-ax200.h"
 #include "iwl-gen3.h"
 #include "anx_wifi_ap.h"
@@ -210,6 +213,7 @@ struct IwlState {
     TxQ txq[NUM_TXQ];
     QEMUTimer *boot_timer;
     QEMUBH *bh;
+    VMChangeStateEntry *vm_state;   /* (the queues looked at again when the machine goes on: after a resume) */
 
     /* scan in progress: the channels asked for, answered when scan_timer fires */
     QEMUTimer *scan_timer;
@@ -1884,6 +1888,21 @@ static void iwl_bh(void *opaque)
     }
 }
 
+/* the machine goes on (after a resume, too): what the device does by itself is looked at again */
+static void iwl_vm_state(void *opaque, bool running, RunState state)
+{
+    IwlState *s = opaque;
+
+    if (running && s->fw == FW_ALIVE) {
+        for (int i = 0; i < NUM_RXQ; i++) {
+            if (s->rxq[i].valid && !g_queue_is_empty(&s->rxq[i].pending)) {
+                rxq_flush(s, i);
+            }
+        }
+        qemu_bh_schedule(s->bh);
+    }
+}
+
 /* ---- peripheral registers and device memory (through HBUS) ---------------------------------------------- */
 
 /* the receive DMA: the running firmware turns it on, the driver off before it stops the card */
@@ -2293,6 +2312,7 @@ static void iwl_realize(PCIDevice *pd, Error **errp)
     s->beacon_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, ap_beacon, s);
     s->link_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, ap_link_start, s);
     s->bh = qemu_bh_new_guarded(iwl_bh, s, &DEVICE(pd)->mem_reentrancy_guard);
+    s->vm_state = qemu_add_vm_change_state_handler(iwl_vm_state, s);
     qemu_macaddr_default_if_unset(&s->conf.macaddr);
     s->nic = qemu_new_nic(&iwl_net_info, &s->conf, object_get_typename(OBJECT(s)), DEVICE(pd)->id,
                           &DEVICE(pd)->mem_reentrancy_guard, s);
@@ -2311,12 +2331,230 @@ static void iwl_exit(PCIDevice *pd)
     timer_free(s->beacon_timer);
     timer_free(s->link_timer);
     qemu_bh_delete(s->bh);
+    qemu_del_vm_change_state_handler(s->vm_state);
     msix_uninit(pd, &s->bar0, &s->bar0);
     msi_uninit(pd);
     qemu_del_nic(s->nic);
     g_hash_table_destroy(s->prph);
     g_hash_table_destroy(s->sram);
 }
+
+/*
+ * Migration (a machine suspended to a file and resumed; same QEMU build on both ends). The registers, the
+ * peripheral and SRAM words written, what the firmware keeps between commands, the queues with the packets waiting for
+ * a receive buffer, the keys, a scan or session under way, the access point the client is with and its link, and the
+ * access points' own state (anx_wifi_ap.c). Plain structs of numbers go as their bytes. The timers go as timers; what
+ * the device does by itself (its TX queues, packets waiting) is looked at again once the machine goes on.
+ */
+static void iwl_put_table(QEMUFile *f, GHashTable *t)
+{
+    GHashTableIter it;
+    gpointer k, v;
+
+    qemu_put_be32(f, g_hash_table_size(t));
+    g_hash_table_iter_init(&it, t);
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        qemu_put_be32(f, GPOINTER_TO_UINT(k));
+        qemu_put_be32(f, GPOINTER_TO_UINT(v));
+    }
+}
+
+static void iwl_get_table(QEMUFile *f, GHashTable *t)
+{
+    uint32_t n = qemu_get_be32(f);
+
+    g_hash_table_remove_all(t);
+    while (n--) {
+        uint32_t k = qemu_get_be32(f);
+        uint32_t v = qemu_get_be32(f);
+
+        g_hash_table_insert(t, GUINT_TO_POINTER(k), GUINT_TO_POINTER(v));
+    }
+}
+
+#define IWL_PUT_RAW(f, x) qemu_put_buffer((f), (const uint8_t *)&(x), sizeof(x))
+#define IWL_GET_RAW(f, x) qemu_get_buffer((f), (uint8_t *)&(x), sizeof(x))
+
+static int iwl_state_put(QEMUFile *f, void *pv, size_t size, const VMStateField *field, JSONWriter *vmdesc)
+{
+    IwlState *s = pv;
+    int bss = -1;
+
+    qemu_put_buffer(f, s->regs, BAR0_SIZE);
+    iwl_put_table(f, s->prph);
+    iwl_put_table(f, s->sram);
+    qemu_put_be32(f, s->prph_raddr);
+    qemu_put_be32(f, s->prph_waddr);
+    qemu_put_be32(f, s->mem_raddr);
+    qemu_put_be32(f, s->mem_waddr);
+    qemu_put_be32(f, s->fw);
+    qemu_put_byte(f, s->kicked);
+    IWL_PUT_RAW(f, s->fwc);
+    qemu_put_be32(f, s->beacons);
+    qemu_put_byte(f, s->scan_away);
+    qemu_put_be16(f, s->mcc);
+    qemu_put_be64(f, s->reset_done);
+    qemu_put_byte(f, s->dirty);
+    qemu_put_byte(f, s->gated);
+    qemu_put_be64(f, s->ivars[0]);
+    qemu_put_be64(f, s->ivars[1]);
+    qemu_put_be32(f, s->vec_masked);
+    qemu_put_byte(f, s->rf_kill);
+    qemu_put_be32(f, s->rb_bytes);
+    qemu_put_be32(f, s->cmd_queue);
+    for (int i = 0; i < NUM_RXQ; i++) {
+        RxQ *q = &s->rxq[i];
+
+        qemu_put_byte(f, q->valid);
+        qemu_put_be64(f, q->free_ba);
+        qemu_put_be64(f, q->used_ba);
+        qemu_put_be64(f, q->stts_ba);
+        qemu_put_be32(f, q->size);
+        qemu_put_be32(f, q->idx);
+        qemu_put_be32(f, q->widx);
+        qemu_put_be32(f, g_queue_get_length(&q->pending));
+        for (GList *l = q->pending.head; l; l = l->next) {
+            GByteArray *pkt = l->data;
+
+            qemu_put_be32(f, pkt->len);
+            qemu_put_buffer(f, pkt->data, pkt->len);
+        }
+    }
+    IWL_PUT_RAW(f, s->txq);
+    qemu_put_byte(f, s->scanning);
+    qemu_put_be32(f, s->scan_uid);
+    IWL_PUT_RAW(f, s->scan_channels);
+    qemu_put_be32(f, s->scan_n);
+    IWL_PUT_RAW(f, s->scan_ssid);
+    qemu_put_byte(f, s->scan_ssid_len);
+    IWL_PUT_RAW(f, s->scan_chan_probe);
+    IWL_PUT_RAW(f, s->session);
+    for (int i = 0; i < ANX_AP_COUNT; i++) {
+        if (s->bss && s->bss == anx_ap(i)) {
+            bss = i;
+        }
+    }
+    qemu_put_sbyte(f, bss);
+    qemu_put_byte(f, s->associated);
+    anx_ap_link_save(f, &s->link);
+    IWL_PUT_RAW(f, s->keys);
+    IWL_PUT_RAW(f, s->g3);
+    qemu_put_be32(f, s->aps_off);
+    qemu_put_byte(f, s->tx_hold);
+    anx_ap_save(f);
+    return 0;
+}
+
+static int iwl_state_get(QEMUFile *f, void *pv, size_t size, const VMStateField *field)
+{
+    IwlState *s = pv;
+    int8_t bss;
+    int ret;
+
+    qemu_get_buffer(f, s->regs, BAR0_SIZE);
+    iwl_get_table(f, s->prph);
+    iwl_get_table(f, s->sram);
+    s->prph_raddr = qemu_get_be32(f);
+    s->prph_waddr = qemu_get_be32(f);
+    s->mem_raddr = qemu_get_be32(f);
+    s->mem_waddr = qemu_get_be32(f);
+    s->fw = qemu_get_be32(f);
+    s->kicked = qemu_get_byte(f);
+    IWL_GET_RAW(f, s->fwc);
+    s->beacons = qemu_get_be32(f);
+    s->scan_away = qemu_get_byte(f);
+    s->mcc = qemu_get_be16(f);
+    s->reset_done = qemu_get_be64(f);
+    s->dirty = qemu_get_byte(f);
+    s->gated = qemu_get_byte(f);
+    s->ivars[0] = qemu_get_be64(f);
+    s->ivars[1] = qemu_get_be64(f);
+    s->vec_masked = qemu_get_be32(f);
+    s->rf_kill = qemu_get_byte(f);
+    s->rb_bytes = qemu_get_be32(f);
+    s->cmd_queue = qemu_get_be32(f);
+    for (int i = 0; i < NUM_RXQ; i++) {
+        RxQ *q = &s->rxq[i];
+        uint32_t n;
+
+        q->valid = qemu_get_byte(f);
+        q->free_ba = qemu_get_be64(f);
+        q->used_ba = qemu_get_be64(f);
+        q->stts_ba = qemu_get_be64(f);
+        q->size = qemu_get_be32(f);
+        q->idx = qemu_get_be32(f);
+        q->widx = qemu_get_be32(f);
+        while (!g_queue_is_empty(&q->pending)) {
+            g_byte_array_unref(g_queue_pop_head(&q->pending));
+        }
+        n = qemu_get_be32(f);
+        while (n--) {
+            uint32_t len = qemu_get_be32(f);
+            GByteArray *pkt;
+
+            if (len > 64 * KiB) {
+                return -EINVAL;
+            }
+            pkt = g_byte_array_sized_new(len);
+            g_byte_array_set_size(pkt, len);
+            qemu_get_buffer(f, pkt->data, len);
+            g_queue_push_tail(&q->pending, pkt);
+        }
+    }
+    IWL_GET_RAW(f, s->txq);
+    s->scanning = qemu_get_byte(f);
+    s->scan_uid = qemu_get_be32(f);
+    IWL_GET_RAW(f, s->scan_channels);
+    s->scan_n = qemu_get_be32(f);
+    IWL_GET_RAW(f, s->scan_ssid);
+    s->scan_ssid_len = qemu_get_byte(f);
+    IWL_GET_RAW(f, s->scan_chan_probe);
+    IWL_GET_RAW(f, s->session);
+    bss = qemu_get_sbyte(f);
+    if (bss >= ANX_AP_COUNT || s->scan_n < 0 || s->scan_n > SCAN_MAX_CHANNELS) {
+        return -EINVAL;
+    }
+    s->bss = bss >= 0 ? anx_ap(bss) : NULL;
+    s->associated = qemu_get_byte(f);
+    ret = anx_ap_link_load(f, &s->link, ap_send_eapol, ap_gone, s);
+    if (ret) {
+        return ret;
+    }
+    IWL_GET_RAW(f, s->keys);
+    IWL_GET_RAW(f, s->g3);
+    s->aps_off = qemu_get_be32(f);
+    s->tx_hold = qemu_get_byte(f);
+    return anx_ap_load(f);
+}
+
+static const VMStateInfo iwl_state_info = {
+    .name = "iwl-ax200-state",
+    .get = iwl_state_get,
+    .put = iwl_state_put,
+};
+
+static const VMStateDescription vmstate_iwl = {
+    .name = TYPE_IWL_AX200,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj, IwlState),
+        VMSTATE_MSIX(parent_obj, IwlState),
+        VMSTATE_TIMER_PTR(boot_timer, IwlState),
+        VMSTATE_TIMER_PTR(scan_timer, IwlState),
+        VMSTATE_TIMER_PTR(session_timer, IwlState),
+        VMSTATE_TIMER_PTR(beacon_timer, IwlState),
+        VMSTATE_TIMER_PTR(link_timer, IwlState),
+        {
+            .name = "state",
+            .info = &iwl_state_info,
+            .flags = VMS_SINGLE,
+            .size = 0,
+            .offset = 0,
+        },
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static const Property iwl_props[] = {
     DEFINE_NIC_PROPERTIES(IwlState, conf),
@@ -2377,6 +2615,7 @@ static void iwl_class_init(ObjectClass *klass, const void *data)
     k->class_id = PCI_CLASS_NETWORK_OTHER;
     device_class_set_legacy_reset(dc, iwl_reset);
     device_class_set_props(dc, iwl_props);
+    dc->vmsd = &vmstate_iwl;
     dc->desc = v->desc;
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
 }

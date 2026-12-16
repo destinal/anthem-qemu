@@ -16,6 +16,8 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "migration/qemu-file-types.h"
 #include "qemu/iov.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
@@ -25,7 +27,7 @@
 #include "qapi/error.h"
 #include "hw/audio/virtio-snd.h"
 
-#define VIRTIO_SOUND_VM_VERSION 1
+#define VIRTIO_SOUND_VM_VERSION 2
 #define VIRTIO_SOUND_JACK_DEFAULT 0
 #define VIRTIO_SOUND_STREAM_DEFAULT 2
 #define VIRTIO_SOUND_CHMAP_DEFAULT 0
@@ -60,15 +62,8 @@ static uint32_t supported_rates = BIT(VIRTIO_SND_PCM_RATE_5512)
                                 | BIT(VIRTIO_SND_PCM_RATE_192000)
                                 | BIT(VIRTIO_SND_PCM_RATE_384000);
 
-static const VMStateDescription vmstate_virtio_snd_device = {
-    .name = TYPE_VIRTIO_SND,
-    .version_id = VIRTIO_SOUND_VM_VERSION,
-    .minimum_version_id = VIRTIO_SOUND_VM_VERSION,
-};
-
 static const VMStateDescription vmstate_virtio_snd = {
     .name = TYPE_VIRTIO_SND,
-    .unmigratable = 1,
     .minimum_version_id = VIRTIO_SOUND_VM_VERSION,
     .version_id = VIRTIO_SOUND_VM_VERSION,
     .fields = (const VMStateField[]) {
@@ -1385,6 +1380,150 @@ static void virtio_snd_reset(VirtIODevice *vdev)
     }
 }
 
+/*
+ * Migration (version 2; version 1 could not be migrated). Every stream exists from realize on and was prepared
+ * then; what changes is its parameters (those last set, and those it was prepared with), whether it runs, its
+ * latency count, and the I/O messages it holds: elements of the TX and RX queues taken from the guest and not yet
+ * given back. Those are saved as virtio-blk saves its requests and taken up again. A TX message's samples are read
+ * from the guest again on load (they stay in the guest's memory until the message is given back); an RX message's
+ * captured bytes are saved with it. The control queue's commands are handled as they come, so none is held.
+ */
+static void virtio_snd_put_params(QEMUFile *f, const virtio_snd_pcm_set_params *p)
+{
+    qemu_put_be32(f, p->buffer_bytes);
+    qemu_put_be32(f, p->period_bytes);
+    qemu_put_be32(f, p->features);
+    qemu_put_byte(f, p->channels);
+    qemu_put_byte(f, p->format);
+    qemu_put_byte(f, p->rate);
+}
+
+static void virtio_snd_get_params(QEMUFile *f, virtio_snd_pcm_set_params *p)
+{
+    p->buffer_bytes = qemu_get_be32(f);
+    p->period_bytes = qemu_get_be32(f);
+    p->features = qemu_get_be32(f);
+    p->channels = qemu_get_byte(f);
+    p->format = qemu_get_byte(f);
+    p->rate = qemu_get_byte(f);
+}
+
+static void virtio_snd_save_device(VirtIODevice *vdev, QEMUFile *f)
+{
+    VirtIOSound *s = VIRTIO_SND(vdev);
+    VirtIOSoundPCMBuffer *buffer;
+
+    g_assert(QTAILQ_EMPTY(&s->cmdq) && QSIMPLEQ_EMPTY(&s->invalid));
+    for (uint32_t i = 0; i < s->snd_conf.streams; i++) {
+        VirtIOSoundPCMStream *stream = s->pcm.streams[i];
+
+        virtio_snd_put_params(f, &s->pcm.pcm_params[i]);
+        qemu_put_byte(f, stream != NULL);
+        if (!stream) {
+            continue;
+        }
+        virtio_snd_put_params(f, &stream->params);
+        qemu_put_byte(f, stream->active);
+        qemu_put_be32(f, stream->latency_bytes);
+        WITH_QEMU_LOCK_GUARD(&stream->queue_mutex) {
+            QSIMPLEQ_FOREACH(buffer, &stream->queue, entry) {
+                qemu_put_byte(f, 1);
+                qemu_put_be32(f, virtio_get_queue_index(buffer->vq));
+                qemu_put_be64(f, buffer->size);
+                qemu_put_be64(f, buffer->offset);
+                if (stream->info.direction == VIRTIO_SND_D_INPUT) {
+                    qemu_put_buffer(f, buffer->data, buffer->size);
+                }
+                qemu_put_virtqueue_element(vdev, f, buffer->elem);
+            }
+        }
+        qemu_put_byte(f, 0);
+    }
+}
+
+static int virtio_snd_load_device(VirtIODevice *vdev, QEMUFile *f, int version_id)
+{
+    VirtIOSound *s = VIRTIO_SND(vdev);
+
+    for (uint32_t i = 0; i < s->snd_conf.streams; i++) {
+        virtio_snd_pcm_set_params pending, running;
+        VirtIOSoundPCMStream *stream;
+        bool active;
+
+        virtio_snd_get_params(f, &pending);
+        if (!qemu_get_byte(f)) {
+            s->pcm.pcm_params[i] = pending;
+            continue;
+        }
+        virtio_snd_get_params(f, &running);
+        /* the voice opened again as the guest had prepared it, then what it set since */
+        s->pcm.pcm_params[i] = running;
+        if (virtio_snd_pcm_prepare(s, i) != cpu_to_le32(VIRTIO_SND_S_OK)) {
+            error_report("virtio-snd: stream %" PRIu32 " cannot be prepared again on load", i);
+            return -EINVAL;
+        }
+        s->pcm.pcm_params[i] = pending;
+        stream = s->pcm.streams[i];
+        active = qemu_get_byte(f);
+        stream->latency_bytes = qemu_get_be32(f);
+        while (qemu_get_byte(f)) {
+            uint32_t vq_idx = qemu_get_be32(f);
+            uint64_t size = qemu_get_be64(f), offset = qemu_get_be64(f);
+            bool input = stream->info.direction == VIRTIO_SND_D_INPUT;
+            g_autofree uint8_t *captured = NULL;
+            VirtQueueElement *elem;
+            VirtIOSoundPCMBuffer *buffer;
+            size_t room;
+
+            if (vq_idx != (input ? VIRTIO_SND_VQ_RX : VIRTIO_SND_VQ_TX) || size > 16 * MiB || offset > 16 * MiB) {
+                error_report("virtio-snd: stream %" PRIu32 ": a saved message that does not fit it", i);
+                return -EINVAL;
+            }
+            if (input) {
+                captured = g_malloc(size);
+                qemu_get_buffer(f, captured, size);
+            }
+            elem = qemu_get_virtqueue_element(vdev, f, sizeof(VirtQueueElement));
+            if (!elem) {
+                return -EINVAL;
+            }
+            room = input ? iov_size(elem->in_sg, elem->in_num) - MIN(iov_size(elem->in_sg, elem->in_num),
+                                                                     sizeof(virtio_snd_pcm_status))
+                         : iov_size(elem->out_sg, elem->out_num) - MIN(iov_size(elem->out_sg, elem->out_num),
+                                                                       sizeof(virtio_snd_pcm_xfer));
+            if ((input && size > room) || (!input && offset + size > room)) {
+                error_report("virtio-snd: stream %" PRIu32 ": a saved message larger than its buffers", i);
+                g_free(elem);
+                return -EINVAL;
+            }
+            buffer = g_malloc0(sizeof(VirtIOSoundPCMBuffer) + room);
+            buffer->elem = elem;
+            buffer->vq = s->queues[vq_idx];
+            buffer->size = size;
+            buffer->offset = offset;
+            if (input) {
+                memcpy(buffer->data, captured, size);
+            } else {
+                /* the samples are still in the guest's memory: read again, all of them, as out_cb would */
+                iov_to_buf(elem->out_sg, elem->out_num, sizeof(virtio_snd_pcm_xfer), buffer->data, room);
+                buffer->populated = true;
+            }
+            WITH_QEMU_LOCK_GUARD(&stream->queue_mutex) {
+                QSIMPLEQ_INSERT_TAIL(&stream->queue, buffer, entry);
+            }
+        }
+        WITH_QEMU_LOCK_GUARD(&stream->queue_mutex) {
+            stream->active = active;
+        }
+        if (stream->info.direction == VIRTIO_SND_D_OUTPUT) {
+            audio_be_set_active_out(s->audio_be, stream->voice.out, active);
+        } else {
+            audio_be_set_active_in(s->audio_be, stream->voice.in, active);
+        }
+    }
+    return 0;
+}
+
 static void virtio_snd_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -1395,8 +1534,9 @@ static void virtio_snd_class_init(ObjectClass *klass, const void *data)
     device_class_set_props(dc, virtio_snd_properties);
 
     dc->vmsd = &vmstate_virtio_snd;
-    vdc->vmsd = &vmstate_virtio_snd_device;
     vdc->realize = virtio_snd_realize;
+    vdc->save = virtio_snd_save_device;
+    vdc->load = virtio_snd_load_device;
     vdc->unrealize = virtio_snd_unrealize;
     vdc->get_config = virtio_snd_get_config;
     vdc->get_features = get_features;
