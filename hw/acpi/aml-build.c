@@ -935,9 +935,13 @@ static Aml *aml_gpio_connection(AmlGpioConnectionType type,
         build_append_int_noprefix(var->buf, pin_list[i], 2);
     }
 
-    /* Resource Source Name */
-    build_append_namestring(var->buf, "%s", resource_source_name);
-    build_append_byte(var->buf, '\0');
+    /*
+     * Resource Source Name: a string, not a name (a path such as
+     * "\_SB.GPIO" would otherwise be encoded as a NamePath and no longer
+     * match the lengths and offsets above). Same bytes for a single name.
+     */
+    g_array_append_vals(var->buf, resource_source_name,
+                        resource_source_name_len);
 
     /* Vendor-defined Data */
     if (vendor_data != NULL) {
@@ -2841,12 +2845,19 @@ static Aml *aml_serial_bus_device(uint8_t serial_bus_type, uint8_t flags,
 /* ACPI 5.0: 6.4.3.8.2.1 I2C Serial Bus Connection Resource Descriptor */
 Aml *aml_i2c_serial_bus_device(uint16_t address, const char *resource_source)
 {
+    /* Connection Speed.  Just set to 100K for now, it doesn't really matter. */
+    return aml_i2c_serial_bus_device_speed(address, 100000, resource_source);
+}
+
+/* the same at @speed Hz: drivers choose the bus mode from it */
+Aml *aml_i2c_serial_bus_device_speed(uint16_t address, uint32_t speed,
+                                     const char *resource_source)
+{
     uint16_t resource_source_len = strlen(resource_source) + 1;
     Aml *var = aml_serial_bus_device(AML_SERIAL_BUS_TYPE_I2C, 0, 0, 1,
                                      6, resource_source_len);
 
-    /* Connection Speed.  Just set to 100K for now, it doesn't really matter. */
-    build_append_int_noprefix(var->buf, 100000, 4);
+    build_append_int_noprefix(var->buf, speed, 4);
     build_append_int_noprefix(var->buf, address, sizeof(address));
 
     /* This is a string, not a name, so just copy it directly in. */
