@@ -91,6 +91,13 @@ struct _DBusDisplayListener {
     guint dbus_filter;
     guint32 display_serial_to_discard;
     guint32 cursor_serial_to_discard;
+
+    /*
+     * The guest's dmabuf the listener was last given (dpy_gl_scanout_dmabuf),
+     * compared by identity only: the release of another one (the previous
+     * scanout, freed after the switch to a new blob) is not a disable.
+     */
+    QemuDmaBuf *guest_dmabuf;
 };
 
 G_DEFINE_TYPE(DBusDisplayListener, dbus_display_listener, G_TYPE_OBJECT)
@@ -119,6 +126,7 @@ static void dbus_scanout_disable(DisplayChangeListener *dcl)
 {
     DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
 
+    ddl->guest_dmabuf = NULL;
     ddl_discard_display_messages(ddl);
 
     qemu_dbus_display1_listener_call_disable(
@@ -591,6 +599,7 @@ static void dbus_scanout_texture(DisplayChangeListener *dcl,
 {
     trace_dbus_scanout_texture(tex_id, backing_y_0_top,
                                backing_width, backing_height, x, y, w, h);
+    container_of(dcl, DBusDisplayListener, dcl)->guest_dmabuf = NULL;
 #ifdef CONFIG_GBM
     g_autoptr(QemuDmaBuf) dmabuf = NULL;
     int fd[DMABUF_MAX_PLANES], num_planes;
@@ -683,9 +692,29 @@ static void dbus_cursor_dmabuf(DisplayChangeListener *dcl,
         NULL);
 }
 
+static void dbus_gl_scanout_dmabuf(DisplayChangeListener *dcl,
+                                   QemuDmaBuf *dmabuf)
+{
+    DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
+
+    dbus_scanout_dmabuf(dcl, dmabuf);
+    ddl->guest_dmabuf = dmabuf;
+}
+
 static void dbus_release_dmabuf(DisplayChangeListener *dcl,
                                 QemuDmaBuf *dmabuf)
 {
+    DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
+
+    /*
+     * virtio-gpu frees the previous blob's dmabuf right after it scanned out
+     * the next one: disabling then would blank the new scanout (and drop the
+     * messages not yet sent for it) on every page flip of a guest that
+     * flips between blobs.
+     */
+    if (ddl->guest_dmabuf != dmabuf) {
+        return;
+    }
     dbus_scanout_disable(dcl);
 }
 #endif /* GBM */
@@ -934,7 +963,7 @@ const DisplayChangeListenerOps dbus_gl_dcl_ops = {
     .dpy_gl_scanout_disable  = dbus_scanout_disable,
     .dpy_gl_scanout_texture  = dbus_scanout_texture,
 #ifdef CONFIG_GBM
-    .dpy_gl_scanout_dmabuf   = dbus_scanout_dmabuf,
+    .dpy_gl_scanout_dmabuf   = dbus_gl_scanout_dmabuf,
     .dpy_gl_cursor_dmabuf    = dbus_cursor_dmabuf,
     .dpy_gl_release_dmabuf   = dbus_release_dmabuf,
 #endif
