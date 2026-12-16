@@ -12,6 +12,8 @@
 #include "libqos/usb.h"
 #include "libqos/malloc-pc.h"
 #include "qobject/qdict.h"
+#include "qemu/bswap.h"
+#include <sys/un.h>
 
 /* capability registers */
 #define XHCI_CAPLENGTH          0x00
@@ -41,7 +43,10 @@
 #define ERDP_EHB                (1 << 3)
 
 #define TRB_C                   (1 << 0)
+#define TRB_TR_ISP              (1 << 2)
 #define TRB_TR_IOC              (1 << 5)
+#define TRB_TR_IDT              (1 << 6)
+#define TRB_TR_DIR              (1 << 16)
 #define TRB_TR_SIA              (1U << 31)
 #define TRB_TYPE(t)             ((t) << 10)
 #define TRB_GET_TYPE(control)   (((control) >> 10) & 0x3f)
@@ -49,6 +54,10 @@
 #define TRB_GET_SLOT(control)   ((control) >> 24)
 
 #define TR_NORMAL              1
+#define TR_SETUP                2
+#define TR_DATA                 3
+#define TR_STATUS               4
+#define TR_NOOP                 8
 #define TR_ISOCH                5
 #define CR_ENABLE_SLOT          9
 #define CR_ADDRESS_DEVICE       11
@@ -57,8 +66,12 @@
 #define ER_COMMAND_COMPLETE     33
 #define CC_SUCCESS              1
 #define CC_TRB_ERROR            5
+#define CC_STALL_ERROR          6
+#define CC_SHORT_PACKET         13
 
 #define EP_TYPE_ISOCH_OUT       1
+#define EP_TYPE_BULK_OUT        2
+#define EP_TYPE_BULK_IN         6
 #define EP_TYPE_CONTROL         4
 #define EP_TYPE_ISOCH_IN        5
 #define EP_TYPE_INTR_IN         7
@@ -74,8 +87,8 @@ typedef struct XHCITest {
     QPCIBus *bus;
     struct qhc hc;
     uint32_t oper, runtime, doorbell;
-    uint64_t dcbaa, cmd_ring, event_ring, input_ctx;
-    unsigned int cmd_idx, event_idx;
+    uint64_t dcbaa, cmd_ring, event_ring, input_ctx, ep0_ring;
+    unsigned int cmd_idx, event_idx, ep0_idx;
     unsigned int port, slot;
 } XHCITest;
 
@@ -265,7 +278,7 @@ static unsigned int xhci_command(XHCITest *x, uint64_t parameter,
  */
 static void xhci_test_init(XHCITest *x, const char *usb_device)
 {
-    uint64_t erst, ep0_ring;
+    uint64_t erst;
     unsigned int maxports;
 
     memset(x, 0, sizeof(*x));
@@ -321,10 +334,10 @@ static void xhci_test_init(XHCITest *x, const char *usb_device)
     qtest_writel(x->qts, x->input_ctx + 0x20, 1 << 27);
     qtest_writel(x->qts, x->input_ctx + 0x24, (x->port + 1) << 16);
     /* ep0 context */
-    ep0_ring = xhci_alloc_page(x);
+    x->ep0_ring = xhci_alloc_page(x);
     qtest_writel(x->qts, x->input_ctx + 0x44,
                  (64 << 16) | (EP_TYPE_CONTROL << 3));
-    qtest_writeq(x->qts, x->input_ctx + 0x48, ep0_ring | 1);
+    qtest_writeq(x->qts, x->input_ctx + 0x48, x->ep0_ring | 1);
 }
 
 /* xhci_test_init(), then bring the device to the Addressed state. */
@@ -353,6 +366,49 @@ static uint64_t xhci_configure_ep(XHCITest *x, unsigned int epid,
     xhci_command(x, x->input_ctx,
                  TRB_TYPE(CR_CONFIGURE_ENDPOINT) | (x->slot << 24));
     return ring;
+}
+
+/*
+ * Run a control transfer on ep0 and return its completion code. A short
+ * IN data stage leaves the length that arrived in *actual.
+ */
+static unsigned int xhci_control(XHCITest *x, uint8_t type, uint8_t request,
+                                 uint16_t value, uint16_t index,
+                                 uint16_t length, uint64_t data,
+                                 uint32_t *actual)
+{
+    uint64_t setup = type | request << 8 | (uint64_t)value << 16 |
+                     (uint64_t)index << 32 | (uint64_t)length << 48;
+    bool in = type & 0x80;
+    unsigned int ccode = CC_SUCCESS;
+    uint32_t status, control, residual = 0;
+
+    g_assert_cmpuint(x->ep0_idx + 3, <, XHCI_RING_TRBS);
+    xhci_write_trb(x, x->ep0_ring + 16 * x->ep0_idx++, setup, 8,
+                   TRB_TYPE(TR_SETUP) | TRB_TR_IDT | TRB_C |
+                   (length ? (in ? 3 : 2) << 16 : 0));
+    if (length) {
+        xhci_write_trb(x, x->ep0_ring + 16 * x->ep0_idx++, data, length,
+                       TRB_TYPE(TR_DATA) | TRB_TR_ISP | TRB_C |
+                       (in ? TRB_TR_DIR : 0));
+    }
+    xhci_write_trb(x, x->ep0_ring + 16 * x->ep0_idx++, 0, 0,
+                   TRB_TYPE(TR_STATUS) | TRB_TR_IOC | TRB_C |
+                   (length && in ? 0 : TRB_TR_DIR));
+    xhci_writel(x, x->doorbell + 4 * x->slot, 1);
+
+    while (xhci_next_event(x, &status, &control)) {
+        g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
+        if (TRB_GET_CCODE(status) == CC_SHORT_PACKET) {
+            residual = status & 0xffffff;
+        } else {
+            ccode = TRB_GET_CCODE(status);
+        }
+    }
+    if (actual) {
+        *actual = length - residual;
+    }
+    return ccode;
 }
 
 static void xhci_test_end(XHCITest *x)
@@ -528,6 +584,150 @@ static void test_xhci_isoch_ep_type_mismatch(void)
     xhci_test_end(&x);
 }
 
+#define CP210X_OUT              0x41    /* vendor, interface */
+#define CP210X_IN               0xc1
+#define CP210X_IN_DEVICE        0xc0
+
+/* A vendor IN request of usb-cp210x; returns the reply length. */
+static uint32_t cp210x_get(XHCITest *x, uint8_t type, uint8_t request,
+                           uint16_t value, uint16_t length, uint64_t buf,
+                           void *reply)
+{
+    uint32_t actual;
+
+    g_assert_cmpuint(xhci_control(x, type, request, value, 0, length, buf,
+                                  &actual), ==, CC_SUCCESS);
+    qtest_memread(x->qts, buf, reply, actual);
+    return actual;
+}
+
+static void cp210x_set(XHCITest *x, uint8_t request, uint16_t value,
+                       const void *payload, uint16_t length, uint64_t buf)
+{
+    if (length) {
+        qtest_memwrite(x->qts, buf, payload, length);
+    }
+    g_assert_cmpuint(xhci_control(x, CP210X_OUT, request, value, 0, length,
+                                  buf, NULL), ==, CC_SUCCESS);
+}
+
+/*
+ * usb-cp210x: the vendor requests a CP210x driver sends, and data both
+ * ways between the bulk endpoints and a socket chardev.
+ */
+static void test_xhci_cp210x(void)
+{
+    g_autofree char *dir = NULL, *path = NULL, *args = NULL;
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    uint8_t reply[128], le32[4];
+    uint32_t status, control;
+    uint64_t buf, out_ring, in_ring;
+    char rx[8];
+    int fd, i;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-cp210x")) {
+        return;
+    }
+
+    dir = g_dir_make_tmp("cp210x-test-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    path = g_build_filename(dir, "sock", NULL);
+    args = g_strdup_printf("-chardev socket,id=cp,path=%s,server=on,wait=off "
+                           "-device usb-cp210x,chardev=cp,always-plugged=on",
+                           path);
+    xhci_test_start(&x, args);
+    buf = xhci_alloc_page(&x);
+
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    g_assert_cmpint(fd, >=, 0);
+    g_strlcpy(addr.sun_path, path, sizeof(addr.sun_path));
+    g_assert_cmpint(connect(fd, (struct sockaddr *)&addr, sizeof(addr)), ==,
+                    0);
+
+    /* device descriptor: 10c4:ea60 */
+    g_assert_cmpuint(cp210x_get(&x, 0x80, 6 /* GET_DESCRIPTOR */,
+                                0x0100 /* device */, 18, buf, reply), ==, 18);
+    g_assert_cmphex(reply[8] | reply[9] << 8, ==, 0x10c4);
+    g_assert_cmphex(reply[10] | reply[11] << 8, ==, 0xea60);
+
+    /* the part number, which Linux reads with a device request */
+    g_assert_cmpuint(cp210x_get(&x, CP210X_IN_DEVICE, 0xff,
+                                0x370b, 1, buf, reply), ==, 1);
+    g_assert_cmphex(reply[0], ==, 0x02);
+
+    cp210x_set(&x, 0x00, 1, NULL, 0, buf);          /* IFC_ENABLE */
+    stl_le_p(le32, 115200);
+    cp210x_set(&x, 0x1e, 0, le32, 4, buf);          /* SET_BAUDRATE */
+    g_assert_cmpuint(cp210x_get(&x, CP210X_IN, 0x1d, 0, 4, buf, reply), ==,
+                     4);
+    g_assert_cmpuint(ldl_le_p(reply), ==, 115200);
+    cp210x_set(&x, 0x03, 0x0722, NULL, 0, buf);     /* 7E2 */
+    g_assert_cmpuint(cp210x_get(&x, CP210X_IN, 0x04, 0, 2, buf, reply), ==,
+                     2);
+    g_assert_cmphex(lduw_le_p(reply), ==, 0x0722);
+    cp210x_set(&x, 0x03, 0x0800, NULL, 0, buf);     /* 8N1 */
+
+    /* DTR and RTS on; a socket has no modem lines, so CTS DSR DCD are up */
+    cp210x_set(&x, 0x07, 0x0303, NULL, 0, buf);     /* SET_MHS */
+    g_assert_cmpuint(cp210x_get(&x, CP210X_IN, 0x08, 0, 1, buf, reply), ==,
+                     1);
+    g_assert_cmphex(reply[0], ==, 0xb3);
+    cp210x_set(&x, 0x07, 0x0100, NULL, 0, buf);     /* DTR off */
+    cp210x_get(&x, CP210X_IN, 0x08, 0, 1, buf, reply);
+    g_assert_cmphex(reply[0], ==, 0xb2);
+
+    g_assert_cmpuint(cp210x_get(&x, CP210X_IN, 0x10, 0, 19, buf, reply), ==,
+                     19);
+    g_assert_cmpuint(cp210x_get(&x, CP210X_IN, 0x0f, 0, 0x100, buf, reply),
+                     ==, 90);
+    g_assert_cmpuint(lduw_le_p(reply), ==, 90);
+
+    /* configuration 1, then the bulk pair of the UART */
+    g_assert_cmpuint(xhci_control(&x, 0, 9 /* SET_CONFIGURATION */, 1, 0, 0,
+                                  0, NULL), ==, CC_SUCCESS);
+    out_ring = xhci_configure_ep(&x, 2, EP_TYPE_BULK_OUT, 0, 64);
+    in_ring = xhci_configure_ep(&x, 3, EP_TYPE_BULK_IN, 0, 64);
+
+    qtest_memwrite(x.qts, buf, "ping", 4);
+    xhci_write_trb(&x, out_ring, buf, 4,
+                   TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 2);
+    g_assert_true(xhci_next_event(&x, &status, &control));
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+    g_assert_cmpint(recv(fd, rx, 4, MSG_WAITALL), ==, 4);
+    g_assert_cmpmem(rx, 4, "ping", 4);
+
+    /*
+     * A No Op TD first, as Linux leaves for a cancelled URB: it must not
+     * reach the device, whose NAK of a 0-byte read would stall the ring.
+     * Then nothing to read yet: the IN TRB waits for the socket.
+     */
+    xhci_write_trb(&x, in_ring, 0, 0, TRB_TYPE(TR_NOOP) | TRB_C);
+    xhci_write_trb(&x, in_ring + 16, buf + 0x100, 64,
+                   TRB_TYPE(TR_NORMAL) | TRB_TR_ISP | TRB_TR_IOC | TRB_C);
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+    g_assert_cmpint(send(fd, "pong", 4, 0), ==, 4);
+    for (i = 0; i < 1000 && !xhci_next_event(&x, &status, &control); i++) {
+        qtest_clock_step(x.qts, 1000000);
+        g_usleep(1000);
+    }
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SHORT_PACKET);
+    g_assert_cmpuint(status & 0xffffff, ==, 60);
+    qtest_memread(x.qts, buf + 0x100, rx, 4);
+    g_assert_cmpmem(rx, 4, "pong", 4);
+
+    /* An unknown request stalls (which leaves ep0 halted: keep it last). */
+    g_assert_cmpuint(xhci_control(&x, CP210X_OUT, 0x42, 0, 0, 0, 0, NULL),
+                     ==, CC_STALL_ERROR);
+
+    close(fd);
+    xhci_test_end(&x);
+    g_unlink(path);
+    g_rmdir(dir);
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -550,6 +750,7 @@ int main(int argc, char **argv)
                    test_xhci_intr_mfindex_32bit);
     qtest_add_func("/xhci/pci/isoch/ep-type-mismatch",
                    test_xhci_isoch_ep_type_mismatch);
+    qtest_add_func("/xhci/pci/usb-cp210x", test_xhci_cp210x);
 
     qtest_start("-device nec-usb-xhci,id=xhci"
                 " -drive id=drive0,if=none,file=null-co://,"
