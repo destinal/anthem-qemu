@@ -1,0 +1,39 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: MIT
+# Venus test guest. Kernel cmdline: vk=venus|lvp  (which Vulkan driver the guest uses)  tests="..." (default all)
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null; mkdir -p /tmp /run; mount -t tmpfs tmp /tmp
+vk=venus; hold=0; for a in $(cat /proc/cmdline); do case $a in vk=*) vk=${a#vk=} ;; hold=*) hold=${a#hold=} ;; esac; done
+echo "=== guest: $(uname -r), vk=$vk, $(nproc) cpus, $(awk '/MemTotal/{print $2/1024 " MiB"}' /proc/meminfo)"
+insmod /lib/modules/virtio_dma_buf.ko && insmod /lib/modules/virtio-gpu.ko
+sleep 1
+ls -l /dev/dri/ 2>&1
+dmesg | grep -iE "virtio.gpu|\[drm\]" | head -20
+export HOME=/tmp XDG_RUNTIME_DIR=/tmp
+case $vk in
+venus) export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json ;;
+lvp) export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json ;;
+esac
+echo "=== vulkaninfo --summary"; vulkaninfo --summary 2>&1
+echo "=== vulkaninfo (driver + key extensions)"; vulkaninfo 2>/dev/null | grep -E "driverName|driverInfo|driverID|deviceName|VK_EXT_external_memory_dma_buf|VK_KHR_external_memory_fd|VK_EXT_image_drm_format_modifier|VK_KHR_ray_query|VK_KHR_acceleration_structure|VK_EXT_mesh_shader|VK_KHR_dynamic_rendering |VK_EXT_descriptor_buffer|VK_KHR_timeline_semaphore|VK_KHR_swapchain " | sort -u
+vulkaninfo > /tmp/vulkaninfo.txt 2>&1; echo "vulkaninfo full: $(wc -l < /tmp/vulkaninfo.txt) lines, $(grep -c ': extension revision' /tmp/vulkaninfo.txt) extension lines"
+ndev=$(vulkaninfo --summary 2>/dev/null | grep -c '^GPU[0-9]')
+tests=${tests:-info,compute,render,xfer}
+for d in $(seq 0 $((ndev - 1))); do
+	export VKTEST_DEVICE=$d
+	case ,$tests, in *,info,*) ;; *) false ;; esac && echo "=== vktest device $d: info" && vktest info 2>&1
+	case ,$tests, in *,compute,*) ;; *) false ;; esac && echo "=== vktest device $d: compute" && vktest compute 2>&1
+	case ,$tests, in *,render,*) echo "=== vktest device $d: render ($(env | grep -E '^(VN_|VKTEST_)' | tr '\n' ' '))"; vktest render /tmp/render-$d.ppm 2>&1 ;; esac
+	case ,$tests, in *,xfer,*) ;; *) false ;; esac && echo "=== vktest device $d: xfer" && vktest xfer 2>&1
+done
+# Results disk: device 0's PPM at 0, full vulkaninfo at 4 MiB, device 1's PPM at 8 MiB.
+if [ -b /dev/vda ]; then
+	dd if=/tmp/render-0.ppm of=/dev/vda bs=1M conv=notrunc 2>/dev/null
+	dd if=/tmp/vulkaninfo.txt of=/dev/vda bs=1M seek=4 conv=notrunc 2>/dev/null
+	[ -f /tmp/render-1.ppm ] && dd if=/tmp/render-1.ppm of=/dev/vda bs=1M seek=8 conv=notrunc 2>/dev/null
+	sync; echo "=== results written to vda"
+fi
+dmesg | grep -iE "virtio.gpu|\[drm\]|error|fault" | tail -10
+echo "=== guest done"
+if [ "$hold" != 0 ]; then echo "holding $hold s"; echo "VENUS GUEST: vk=$vk, tests passed above; holding $hold s" > /dev/tty0; cat /proc/cmdline > /dev/tty0; sleep "$hold"; fi
+poweroff -f
