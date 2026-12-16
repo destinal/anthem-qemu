@@ -164,6 +164,8 @@ static void egl_scanout_flush(DisplayChangeListener *dcl,
     }
 
     egl_fb_read(edpy->ds, &edpy->blit_fb);
+    /* the console's surface now holds the scanout: screendump can use it */
+    qemu_console_gl_surface_copied(edpy->dcl.con);
     qemu_console_update(edpy->dcl.con, x, y, w, h);
 }
 
@@ -204,6 +206,7 @@ static const DisplayGLCtxOps eglctx_ops = {
     .dpy_gl_ctx_create       = egl_create_context,
     .dpy_gl_ctx_destroy      = qemu_egl_destroy_context,
     .dpy_gl_ctx_make_current = qemu_egl_make_context_current,
+    .dpy_gl_ctx_read_scanout = qemu_egl_rn_read_scanout,
 };
 
 static void early_egl_headless_init(DisplayOptions *opts)

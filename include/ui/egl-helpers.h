@@ -42,6 +42,10 @@ void egl_texture_blend(QemuGLShader *gls, egl_fb *dst, egl_fb *src, bool flip,
 
 extern EGLContext qemu_egl_rn_ctx;
 
+pixman_image_t *qemu_egl_rn_read_scanout(DisplayGLCtx *dgc,
+                                         const DisplayScanout *scanout,
+                                         Error **errp);
+
 #ifdef CONFIG_GBM
 
 extern int qemu_egl_rn_fd;

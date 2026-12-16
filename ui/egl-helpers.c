@@ -464,6 +464,145 @@ void egl_dmabuf_create_fence(QemuDmaBuf *dmabuf)
 
 #endif /* CONFIG_GBM */
 
+/*
+ * Reads a GL scanout back for a screendump, for a display whose GL work runs
+ * in the rendernode context (egl-headless, dbus, spice): the scanout's
+ * textures live in that context's share group.  The result is the rectangle
+ * the console shows, top row first, as x8r8g8b8.  Whatever context was
+ * current is made current again afterwards: the device (virgl) issues its own
+ * GL calls in the context it left current.
+ */
+pixman_image_t *qemu_egl_rn_read_scanout(DisplayGLCtx *dgc,
+                                         const DisplayScanout *scanout,
+                                         Error **errp)
+{
+    EGLDisplay prev_dpy = eglGetCurrentDisplay();
+    EGLContext prev_ctx = eglGetCurrentContext();
+    EGLSurface prev_draw = eglGetCurrentSurface(EGL_DRAW);
+    EGLSurface prev_read = eglGetCurrentSurface(EGL_READ);
+    QemuDmaBuf *dmabuf = NULL;
+    bool imported = false;
+    pixman_image_t *image = NULL;
+    egl_fb fb = EGL_FB_INIT;
+    uint32_t texture, bw, bh, x, y, w, h, row;
+    bool y0_top;
+    GLenum err;
+
+    if (!qemu_egl_rn_ctx) {
+        error_setg(errp, "no surface");
+        return NULL;
+    }
+    if (!eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                        qemu_egl_rn_ctx)) {
+        error_setg(errp, "screendump: cannot make the GL context current");
+        return NULL;
+    }
+
+    switch (scanout->kind) {
+    case SCANOUT_TEXTURE:
+        texture = scanout->texture.backing_id;
+        y0_top = scanout->texture.backing_y_0_top;
+        bw = scanout->texture.backing_width;
+        bh = scanout->texture.backing_height;
+        x = scanout->texture.x;
+        y = scanout->texture.y;
+        w = scanout->texture.width;
+        h = scanout->texture.height;
+        break;
+#ifdef CONFIG_GBM
+    case SCANOUT_DMABUF:
+        dmabuf = scanout->dmabuf;
+        texture = qemu_dmabuf_get_texture(dmabuf);
+        if (!texture) {
+            /* no listener has it as a texture: import it for this read */
+            egl_dmabuf_import_texture(dmabuf);
+            texture = qemu_dmabuf_get_texture(dmabuf);
+            imported = texture != 0;
+        }
+        y0_top = qemu_dmabuf_get_y0_top(dmabuf);
+        bw = qemu_dmabuf_get_backing_width(dmabuf);
+        bh = qemu_dmabuf_get_backing_height(dmabuf);
+        x = qemu_dmabuf_get_x(dmabuf);
+        y = qemu_dmabuf_get_y(dmabuf);
+        w = qemu_dmabuf_get_width(dmabuf);
+        h = qemu_dmabuf_get_height(dmabuf);
+        break;
+#endif
+    default:
+        error_setg(errp, "no surface");
+        goto out;
+    }
+
+    /* the rectangle, kept within the backing */
+    x = MIN(x, bw);
+    y = MIN(y, bh);
+    w = MIN(w, bw - x);
+    h = MIN(h, bh - y);
+    if (!w || !h) {
+        error_setg(errp, "screendump: the GL scanout is empty");
+        goto out;
+    }
+    if (!texture) {
+        error_setg(errp, "screendump: the GL scanout could not be read");
+        goto out;
+    }
+
+    image = pixman_image_create_bits(PIXMAN_x8r8g8b8, w, h, NULL, w * 4);
+    if (!image) {
+        error_setg(errp, "screendump: out of memory");
+        goto out;
+    }
+
+    while (glGetError() != GL_NO_ERROR) {
+        /* errors left by earlier calls are not ours */
+    }
+    egl_fb_setup_for_tex(&fb, bw, bh, texture, false);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fb.framebuffer);
+    glReadBuffer(GL_COLOR_ATTACHMENT0_EXT);
+    /*
+     * The same orientation as egl-headless gives its listeners (egl_fb_blit
+     * with flip = y0_top): a y0_top backing comes back from glReadPixels
+     * bottom row first, so its rows are read from the bottom and reversed.
+     */
+    glReadPixels(x, y0_top ? bh - y - h : y, w, h, GL_BGRA, GL_UNSIGNED_BYTE,
+                 pixman_image_get_data(image));
+    err = glGetError();
+    egl_fb_destroy(&fb);
+    if (err != GL_NO_ERROR) {
+        error_setg(errp, "screendump: reading the GL scanout failed (0x%x)",
+                   err);
+        g_clear_pointer(&image, pixman_image_unref);
+        goto out;
+    }
+
+    if (y0_top) {
+        uint32_t *data = pixman_image_get_data(image);
+        g_autofree uint32_t *tmp = g_new(uint32_t, w);
+
+        for (row = 0; row < h / 2; row++) {
+            uint32_t *a = data + row * w, *b = data + (h - 1 - row) * w;
+
+            memcpy(tmp, a, w * 4);
+            memcpy(a, b, w * 4);
+            memcpy(b, tmp, w * 4);
+        }
+    }
+
+out:
+#ifdef CONFIG_GBM
+    if (imported) {
+        egl_dmabuf_release_texture(dmabuf);
+    }
+#endif
+    if (prev_ctx != EGL_NO_CONTEXT) {
+        eglMakeCurrent(prev_dpy, prev_draw, prev_read, prev_ctx);
+    } else {
+        eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                       EGL_NO_CONTEXT);
+    }
+    return image;
+}
+
 /* ---------------------------------------------------------------------- */
 
 EGLSurface qemu_egl_init_surface_x11(EGLContext ectx, EGLNativeWindowType win)

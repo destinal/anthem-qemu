@@ -87,6 +87,7 @@ static const DisplayGLCtxOps dbus_gl_ops = {
     .dpy_gl_ctx_create_texture = dbus_create_texture,
     .dpy_gl_ctx_destroy_texture = dbus_destroy_texture,
     .dpy_gl_ctx_update_texture = dbus_update_texture,
+    .dpy_gl_ctx_read_scanout = qemu_egl_rn_read_scanout,
 };
 #endif
 
