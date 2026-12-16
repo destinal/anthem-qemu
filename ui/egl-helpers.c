@@ -24,6 +24,11 @@
 #include "qapi/error.h"
 #include "trace.h"
 #include "standard-headers/drm/drm_fourcc.h"
+#ifdef CONFIG_GBM
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <linux/dma-buf.h>
+#endif
 
 EGLDisplay *qemu_egl_display;
 EGLConfig qemu_egl_config;
@@ -335,6 +340,14 @@ void egl_dmabuf_import_texture(QemuDmaBuf *dmabuf)
     const uint32_t *offsets = qemu_dmabuf_get_offsets(dmabuf, &noffsets);
     const uint32_t *strides = qemu_dmabuf_get_strides(dmabuf, &nstrides);
     uint32_t num_planes = qemu_dmabuf_get_num_planes(dmabuf);
+    /*
+     * A linear buffer can be imported without naming its modifier where the
+     * EGL has no modifiers extension: linear is what is assumed then.
+     */
+    bool explicit_modifier = modifier != DRM_FORMAT_MOD_INVALID &&
+        (modifier != DRM_FORMAT_MOD_LINEAR ||
+         epoxy_has_egl_extension(qemu_egl_display,
+                                 "EGL_EXT_image_dma_buf_import_modifiers"));
 
     EGLint fd_attrs[] = {
         EGL_DMA_BUF_PLANE0_FD_EXT,
@@ -390,7 +403,7 @@ void egl_dmabuf_import_texture(QemuDmaBuf *dmabuf)
         attrs[i++] = strides[j];
         attrs[i++] = offset_attrs[j];
         attrs[i++] = offsets[j];
-        if (modifier != DRM_FORMAT_MOD_INVALID) {
+        if (explicit_modifier) {
             attrs[i++] = modifier_lo_attrs[j];
             attrs[i++] = (modifier >>  0) & 0xffffffff;
             attrs[i++] = modifier_hi_attrs[j];
@@ -463,6 +476,68 @@ void egl_dmabuf_create_fence(QemuDmaBuf *dmabuf)
 }
 
 #endif /* CONFIG_GBM */
+
+#ifdef CONFIG_GBM
+/*
+ * A linear one-plane XRGB/ARGB dmabuf read through a mapping of it, for when
+ * the GL driver cannot read it (NVIDIA's cannot attach a udmabuf of guest
+ * RAM to a framebuffer). Rows as egl-headless shows them: flipped if y0_top.
+ */
+pixman_image_t *egl_dmabuf_read_mapped(QemuDmaBuf *dmabuf,
+                                       uint32_t x, uint32_t y,
+                                       uint32_t w, uint32_t h,
+                                       bool y0_top, Error **errp)
+{
+    int nfds, noffsets, nstrides;
+    const int *fds = qemu_dmabuf_get_fds(dmabuf, &nfds);
+    const uint32_t *offsets = qemu_dmabuf_get_offsets(dmabuf, &noffsets);
+    const uint32_t *strides = qemu_dmabuf_get_strides(dmabuf, &nstrides);
+    uint32_t fourcc = qemu_dmabuf_get_fourcc(dmabuf);
+    uint64_t modifier = qemu_dmabuf_get_modifier(dmabuf);
+    uint32_t bh = qemu_dmabuf_get_backing_height(dmabuf);
+    struct dma_buf_sync sync = {
+        .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+    };
+    pixman_image_t *image;
+    uint32_t *data;
+    size_t size;
+    uint8_t *map;
+    uint32_t row;
+
+    if (qemu_dmabuf_get_num_planes(dmabuf) != 1 || nfds < 1 ||
+        (modifier != DRM_FORMAT_MOD_LINEAR &&
+         modifier != DRM_FORMAT_MOD_INVALID) ||
+        (fourcc != DRM_FORMAT_XRGB8888 && fourcc != DRM_FORMAT_ARGB8888)) {
+        error_setg(errp, "screendump: the GL scanout could not be read");
+        return NULL;
+    }
+    size = (size_t)offsets[0] + (size_t)strides[0] * bh;
+    map = mmap(NULL, size, PROT_READ, MAP_SHARED, fds[0], 0);
+    if (map == MAP_FAILED) {
+        error_setg_errno(errp, errno, "screendump: the GL scanout could not "
+                         "be read or mapped");
+        return NULL;
+    }
+    image = pixman_image_create_bits(PIXMAN_x8r8g8b8, w, h, NULL, w * 4);
+    if (!image) {
+        munmap(map, size);
+        error_setg(errp, "screendump: out of memory");
+        return NULL;
+    }
+    data = pixman_image_get_data(image);
+    ioctl(fds[0], DMA_BUF_IOCTL_SYNC, &sync);
+    for (row = 0; row < h; row++) {
+        uint32_t from = y0_top ? bh - 1 - (y + row) : y + row;
+
+        memcpy(data + row * w, map + offsets[0] + (size_t)from * strides[0] +
+               x * 4, w * 4);
+    }
+    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+    ioctl(fds[0], DMA_BUF_IOCTL_SYNC, &sync);
+    munmap(map, size);
+    return image;
+}
+#endif
 
 /*
  * Reads a GL scanout back for a screendump, for a display whose GL work runs
@@ -542,6 +617,13 @@ pixman_image_t *qemu_egl_rn_read_scanout(DisplayGLCtx *dgc,
         error_setg(errp, "screendump: the GL scanout is empty");
         goto out;
     }
+#ifdef CONFIG_GBM
+    if (dmabuf && !texture) {
+        /* the driver could not import it: read the memory */
+        image = egl_dmabuf_read_mapped(dmabuf, x, y, w, h, y0_top, errp);
+        goto out;
+    }
+#endif
     if (!texture) {
         error_setg(errp, "screendump: the GL scanout could not be read");
         goto out;
@@ -558,6 +640,16 @@ pixman_image_t *qemu_egl_rn_read_scanout(DisplayGLCtx *dgc,
     }
     egl_fb_setup_for_tex(&fb, bw, bh, texture, false);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fb.framebuffer);
+#ifdef CONFIG_GBM
+    if (dmabuf && glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) !=
+        GL_FRAMEBUFFER_COMPLETE) {
+        /* the driver imported it but cannot read it: read the memory */
+        egl_fb_destroy(&fb);
+        g_clear_pointer(&image, pixman_image_unref);
+        image = egl_dmabuf_read_mapped(dmabuf, x, y, w, h, y0_top, errp);
+        goto out;
+    }
+#endif
     glReadBuffer(GL_COLOR_ATTACHMENT0_EXT);
     /*
      * The same orientation as egl-headless gives its listeners (egl_fb_blit

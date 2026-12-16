@@ -15,6 +15,8 @@ typedef struct egl_dpy {
     egl_fb guest_fb;
     egl_fb cursor_fb;
     egl_fb blit_fb;
+    /* the dmabuf guest_fb shows, if it is one */
+    QemuDmaBuf *guest_dmabuf;
     bool y_0_top;
     uint32_t pos_x;
     uint32_t pos_y;
@@ -54,6 +56,7 @@ static void egl_scanout_disable(DisplayChangeListener *dcl)
 
     egl_fb_destroy(&edpy->guest_fb);
     egl_fb_destroy(&edpy->blit_fb);
+    edpy->guest_dmabuf = NULL;
 }
 
 static void egl_scanout_texture(DisplayChangeListener *dcl,
@@ -68,6 +71,7 @@ static void egl_scanout_texture(DisplayChangeListener *dcl,
     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
 
     edpy->y_0_top = backing_y_0_top;
+    edpy->guest_dmabuf = NULL;
 
     /* source framebuffer */
     egl_fb_setup_for_tex(&edpy->guest_fb,
@@ -99,6 +103,7 @@ static void egl_scanout_dmabuf(DisplayChangeListener *dcl,
 
     egl_scanout_texture(dcl, texture, false, width, height, 0, 0,
                         width, height, NULL);
+    container_of(dcl, egl_dpy, dcl)->guest_dmabuf = dmabuf;
 }
 
 static void egl_cursor_dmabuf(DisplayChangeListener *dcl,
@@ -126,6 +131,11 @@ static void egl_cursor_dmabuf(DisplayChangeListener *dcl,
 static void egl_release_dmabuf(DisplayChangeListener *dcl,
                                QemuDmaBuf *dmabuf)
 {
+    egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+
+    if (edpy->guest_dmabuf == dmabuf) {
+        edpy->guest_dmabuf = NULL;
+    }
     egl_dmabuf_release_texture(dmabuf);
 }
 
@@ -150,6 +160,36 @@ static void egl_scanout_flush(DisplayChangeListener *dcl,
         return;
     }
     assert(surface_format(edpy->ds) == PIXMAN_x8r8g8b8);
+
+#ifdef CONFIG_GBM
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, edpy->guest_fb.framebuffer);
+    if (edpy->guest_dmabuf && glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) !=
+        GL_FRAMEBUFFER_COMPLETE) {
+        /*
+         * The driver imported the dmabuf but cannot read it (NVIDIA's, with a
+         * udmabuf of guest RAM): copy the memory itself, without the cursor.
+         */
+        QemuDmaBuf *d = edpy->guest_dmabuf;
+        uint32_t cw = MIN(qemu_dmabuf_get_width(d), surface_width(edpy->ds));
+        uint32_t ch = MIN(qemu_dmabuf_get_height(d), surface_height(edpy->ds));
+        uint32_t row;
+        g_autoptr(pixman_image_t) img =
+            egl_dmabuf_read_mapped(d, qemu_dmabuf_get_x(d),
+                                   qemu_dmabuf_get_y(d), cw, ch,
+                                   qemu_dmabuf_get_y0_top(d), NULL);
+
+        if (img) {
+            for (row = 0; row < ch; row++) {
+                memcpy((uint8_t *)surface_data(edpy->ds) +
+                       row * surface_stride(edpy->ds),
+                       pixman_image_get_data(img) + row * cw, cw * 4);
+            }
+            qemu_console_gl_surface_copied(edpy->dcl.con);
+            qemu_console_update(edpy->dcl.con, x, y, w, h);
+        }
+        return;
+    }
+#endif
 
     if (edpy->cursor_fb.texture) {
         /* have cursor -> render using textures */
