@@ -1,0 +1,18 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// 8 independent FMA chains per invocation, so the ALUs, not memory, set the speed.
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) buffer Y { float y[]; };
+layout(push_constant) uniform P { float a; uint n; uint iters; } p;
+void main() {
+	uint i = gl_GlobalInvocationID.x;
+	if (i >= p.n) return;
+	float v0 = float(i & 255u) * 0.001, v1 = v0 + 0.1, v2 = v0 + 0.2, v3 = v0 + 0.3;
+	float v4 = v0 + 0.4, v5 = v0 + 0.5, v6 = v0 + 0.6, v7 = v0 + 0.7;
+	float m = 0.999, c = 0.0001;
+	for (uint k = 0u; k < p.iters; k++) {
+		v0 = fma(v0, m, c); v1 = fma(v1, m, c); v2 = fma(v2, m, c); v3 = fma(v3, m, c);
+		v4 = fma(v4, m, c); v5 = fma(v5, m, c); v6 = fma(v6, m, c); v7 = fma(v7, m, c);
+	}
+	y[i] = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7;
+}
