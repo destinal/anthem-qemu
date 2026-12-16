@@ -28,6 +28,7 @@
 #include "qemu/guest-random.h"
 #include "qemu/timer.h"
 #include "crypto/aes.h"
+#include "migration/qemu-file-types.h"
 #include "qemu/log.h"
 #include "anx_wifi_ap.h"
 
@@ -295,11 +296,11 @@ bool anx_ap_protection(const AnxAP *ap)
     return opt.protect && ap->channel <= 14;
 }
 
+static unsigned retry_n;            /* frames to clients counted for ap-retry-every */
+
 bool anx_ap_retry(uint8_t *frame)
 {
-    static unsigned n;
-
-    if (!opt.retry_every || (frame[4] & 1) || ++n % opt.retry_every) {
+    if (!opt.retry_every || (frame[4] & 1) || ++retry_n % opt.retry_every) {
         return false;
     }
     frame[1] |= 0x08;
@@ -947,4 +948,133 @@ size_t anx_ap_data_to_eth(const AnxAPLink *l, const uint8_t *frame, size_t len, 
     memcpy(eth + 6, frame + 10, 6);
     memcpy(eth + 12, body + 6, n - 6);
     return 6 + n;
+}
+
+/*
+ * Migration (a machine suspended to a file and resumed). What the access points keep beside their description: their
+ * sequence numbers, beacon counts, channel switches and the client's association request, the channels they are on,
+ * and the counters of repeats; and a client's link (the key agreement and its keys), which the chip model keeps in its
+ * own state and saves with it. Pointers are saved as what they point to (the access point by its index) and put back
+ * on load; a link waiting for an answer has its repeat timer set again, as just said once more.
+ */
+void anx_ap_save(QEMUFile *f)
+{
+    for (int i = 0; i < ANX_AP_COUNT; i++) {
+        qemu_put_be16(f, ap_state[i].seq);
+        qemu_put_be16(f, ap_state[i].seq_qos);
+        qemu_put_be32(f, ap_state[i].beacons);
+        qemu_put_byte(f, ap_state[i].switch_to);
+        qemu_put_be32(f, ap_state[i].switch_in);
+        qemu_put_buffer(f, ap_state[i].sta, 6);
+        qemu_put_byte(f, ap_state[i].qos);
+        qemu_put_be32(f, ap_state[i].rsn_len);
+        qemu_put_buffer(f, ap_state[i].rsn, sizeof(ap_state[i].rsn));
+        qemu_put_byte(f, aps[i].channel);
+    }
+    qemu_put_be64(f, next_serial);
+    qemu_put_be32(f, retry_n);
+}
+
+int anx_ap_load(QEMUFile *f)
+{
+    aps_init();
+    for (int i = 0; i < ANX_AP_COUNT; i++) {
+        ap_state[i].seq = qemu_get_be16(f) & 0xfff;
+        ap_state[i].seq_qos = qemu_get_be16(f) & 0xfff;
+        ap_state[i].beacons = qemu_get_be32(f);
+        ap_state[i].switch_to = qemu_get_byte(f);
+        ap_state[i].switch_in = qemu_get_be32(f);
+        qemu_get_buffer(f, ap_state[i].sta, 6);
+        ap_state[i].qos = qemu_get_byte(f);
+        ap_state[i].rsn_len = qemu_get_be32(f);
+        qemu_get_buffer(f, ap_state[i].rsn, sizeof(ap_state[i].rsn));
+        aps[i].channel = qemu_get_byte(f);
+        if (ap_state[i].rsn_len > sizeof(ap_state[i].rsn)) {
+            return -EINVAL;
+        }
+    }
+    next_serial = qemu_get_be64(f);
+    retry_n = qemu_get_be32(f);
+    return 0;
+}
+
+void anx_ap_link_save(QEMUFile *f, const AnxAPLink *l)
+{
+    qemu_put_sbyte(f, l->ap ? ap_index(l->ap) : -1);
+    qemu_put_buffer(f, l->sta, 6);
+    qemu_put_buffer(f, l->anonce, 32);
+    qemu_put_buffer(f, l->ptk, 48);
+    qemu_put_buffer(f, l->gtk, 16);
+    qemu_put_be64(f, l->replay);
+    qemu_put_be32(f, l->state);
+    qemu_put_byte(f, l->gtk_idx);
+    qemu_put_buffer(f, l->gtk_next, 16);
+    qemu_put_be64(f, l->pn[0]);
+    qemu_put_be64(f, l->pn[1]);
+    qemu_put_be64(f, l->pn_next);
+    qemu_put_byte(f, l->rekey);
+    qemu_put_buffer(f, l->ptk_old, 48);
+    qemu_put_be64(f, l->replay_first);
+    qemu_put_be16(f, l->msg_info);
+    qemu_put_be32(f, l->msg_len);
+    qemu_put_buffer(f, l->msg_data, sizeof(l->msg_data));
+    qemu_put_be32(f, l->tries);
+    qemu_put_be32(f, l->lost);
+    qemu_put_byte(f, l->qos);
+}
+
+int anx_ap_link_load(QEMUFile *f, AnxAPLink *l, void (*send)(void *opaque, const uint8_t *eapol, size_t len),
+                     void (*gone)(void *opaque, uint16_t reason), void *opaque)
+{
+    int8_t ap = qemu_get_sbyte(f);
+
+    anx_ap_link_stop(l);
+    memset(l, 0, sizeof(*l));
+    if (ap >= ANX_AP_COUNT) {
+        return -EINVAL;
+    }
+    l->ap = ap >= 0 ? anx_ap(ap) : NULL;
+    qemu_get_buffer(f, l->sta, 6);
+    qemu_get_buffer(f, l->anonce, 32);
+    qemu_get_buffer(f, l->ptk, 48);
+    qemu_get_buffer(f, l->gtk, 16);
+    l->replay = qemu_get_be64(f);
+    l->state = (int32_t)qemu_get_be32(f);
+    l->gtk_idx = qemu_get_byte(f);
+    qemu_get_buffer(f, l->gtk_next, 16);
+    l->pn[0] = qemu_get_be64(f);
+    l->pn[1] = qemu_get_be64(f);
+    l->pn_next = qemu_get_be64(f);
+    l->rekey = qemu_get_byte(f);
+    qemu_get_buffer(f, l->ptk_old, 48);
+    l->replay_first = qemu_get_be64(f);
+    l->msg_info = qemu_get_be16(f);
+    l->msg_len = qemu_get_be32(f);
+    qemu_get_buffer(f, l->msg_data, sizeof(l->msg_data));
+    l->tries = qemu_get_be32(f);
+    l->lost = qemu_get_be32(f);
+    l->qos = qemu_get_byte(f);
+    if (l->msg_len > sizeof(l->msg_data)) {
+        return -EINVAL;
+    }
+    if (l->ap) {
+        l->send = send;
+        l->gone = gone;
+        l->opaque = opaque;
+    }
+    if (waiting(l)) {
+        /* the message waiting for its answer is said again in 100 ms, as after its first time */
+        Waiter *w;
+
+        if (!waiters) {
+            waiters = g_hash_table_new(g_direct_hash, g_direct_equal);
+        }
+        w = g_new0(Waiter, 1);
+        w->link = l;
+        w->timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, eapol_timeout, w);
+        g_hash_table_insert(waiters, l, w);
+        l->serial = w->serial = ++next_serial;
+        timer_mod(w->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 100);
+    }
+    return 0;
 }

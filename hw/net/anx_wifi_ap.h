@@ -171,4 +171,14 @@ size_t anx_ap_data_frame(AnxAPLink *l, const uint8_t *eth, size_t size, bool pro
  */
 size_t anx_ap_data_to_eth(const AnxAPLink *l, const uint8_t *frame, size_t len, bool encrypted, uint8_t *eth);
 
+/*
+ * Migration: the access points' own state (once per machine, from the chip model's state) and a client's link (the
+ * chip model's, with the callbacks and opaque pointer it started the link with: they are not saved).
+ */
+void anx_ap_save(QEMUFile *f);
+int anx_ap_load(QEMUFile *f);
+void anx_ap_link_save(QEMUFile *f, const AnxAPLink *l);
+int anx_ap_link_load(QEMUFile *f, AnxAPLink *l, void (*send)(void *opaque, const uint8_t *eapol, size_t len),
+                     void (*gone)(void *opaque, uint16_t reason), void *opaque);
+
 #endif
