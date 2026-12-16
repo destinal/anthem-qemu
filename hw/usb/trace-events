@@ -189,6 +189,7 @@ usb_xhci_ep_state(uint32_t slotid, uint32_t epid, const char *os, const char *ns
 usb_xhci_xfer_start(void *xfer, uint32_t slotid, uint32_t epid, uint32_t streamid) "%p: slotid %d, epid %d, streamid %d"
 usb_xhci_xfer_async(void *xfer) "%p"
 usb_xhci_xfer_nak(void *xfer) "%p"
+usb_xhci_xfer_noop(void *xfer, uint32_t slotid, uint32_t epid) "%p: slotid %d, epid %d, no op TD"
 usb_xhci_xfer_retry(void *xfer) "%p"
 usb_xhci_xfer_success(void *xfer, uint32_t bytes) "%p: len %d"
 usb_xhci_xfer_error(void *xfer, uint32_t ret) "%p: ret %d"
