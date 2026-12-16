@@ -1,0 +1,73 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# usb-cp210x test guest: Linux's cp210x driver against the model. Kernel cmdline: test=main|break.
+# Lines starting with "@@" are for run.sh, which drives the host side (echo, QMP unplug/replug, break).
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null; mkdir -p /tmp; mount -t tmpfs tmp /tmp
+test=main; for a in $(cat /proc/cmdline); do case $a in test=*) test=${a#test=} ;; esac; done
+T=/dev/ttyUSB0
+say() { echo "$*"; }
+fail=0
+check() { if "$@"; then :; else say "FAIL: $*"; fail=1; fi; }
+wait_tty() { # wait_tty present|absent SECONDS
+	i=0; while [ $i -lt $(($2 * 10)) ]; do
+		if [ "$1" = present ] && [ -c $T ]; then return 0; fi
+		if [ "$1" = absent ] && [ ! -e $T ]; then return 0; fi
+		usleep 100000; i=$((i + 1))
+	done; return 1
+}
+say "=== guest: $(uname -r), test=$test"
+insmod /lib/modules/cp210x.ko
+if wait_tty present 10; then say "PASS: $T appeared"; else say "FAIL: no $T"; dmesg | tail -20; poweroff -f; fi
+dmesg | grep -iE "cp210x|usb 1-|ttyUSB" | sed 's/^/dmesg: /'
+dmesg | grep -q "cp210x converter now attached to ttyUSB0" && say "PASS: driver bound" || { say "FAIL: driver not bound"; fail=1; }
+
+if [ "$test" = break ]; then
+	say "@@ BREAK-NOW"
+	check sertool brkin $T 15
+	dmesg | grep -iE "cp210x|ttyUSB" | tail -5 | sed 's/^/dmesg: /'
+	say "=== guest done, fail=$fail"; say "@@ DONE"; sleep 1; poweroff -f
+fi
+
+say "@@ ECHO-ON"
+for b in 300 9600 57600 115200 230400 460800 921600 1000000; do
+	check sertool echo $T $b 4096
+done
+check sertool echo $T 115200 262144
+check sertool echo $T 921600 262144
+
+say "=== line settings"
+for l in 7O2 5N1 6E1 8M1 8S1 7E1 8N2 8N1; do check sertool line $T $l; done
+
+say "=== flow control and event insertion"
+stty -F $T 115200 crtscts && say "crtscts on"
+stty -F $T 115200 -crtscts ixon ixoff && say "xon/xoff on"
+stty -F $T 115200 -ixon -ixoff inpck && say "inpck (event insertion) on"
+# the escape character 0xec must come through event insertion unchanged
+check sertool esc $T
+stty -F $T -inpck
+
+say "=== modem lines"
+check sertool mset $T both
+check sertool mclr $T dtr
+check sertool mclr $T rts
+check sertool mget $T
+check sertool break $T
+check sertool hangup $T 115200
+say "@@ ECHO-OFF"
+
+say "=== unplug and replug"
+for f in /proc/[0-9]*/fd/*; do case $(readlink $f) in *ttyUSB*) say "open: $f";; esac; done
+say "@@ UNPLUG"
+if wait_tty absent 15; then say "PASS: $T gone after device_del"; else say "FAIL: $T still there"; fail=1; fi
+dmesg | grep -iE "cp210x|ttyUSB" | tail -3 | sed 's/^/dmesg: /'
+say "@@ REPLUG"
+if wait_tty present 15; then say "PASS: $T back after device_add"; else say "FAIL: $T not back"; fail=1; fi
+dmesg | grep -iE "cp210x|ttyUSB" | tail -3 | sed 's/^/dmesg: /'
+say "@@ ECHO-ON"
+check sertool echo $T 115200 4096
+say "@@ ECHO-OFF"
+say "=== guest done, fail=$fail"
+say "@@ DONE"
+sleep 1
+poweroff -f
