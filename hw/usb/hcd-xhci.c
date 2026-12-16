@@ -1945,6 +1945,18 @@ static bool xhci_slot_ok(XHCIState *xhci, int slotid)
             xhci->slots[slotid - 1].uport->dev->attached);
 }
 
+static bool xhci_xfer_is_noop(XHCITransfer *xfer)
+{
+    int i;
+
+    for (i = 0; i < xfer->trb_count; i++) {
+        if (TRB_TYPE(xfer->trbs[i]) != TR_NOOP) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
 {
     XHCIState *xhci = epctx->xhci;
@@ -2055,7 +2067,18 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
         }
         xfer->streamid = streamid;
 
-        if (epctx->epid == 1) {
+        if (xhci_xfer_is_noop(xfer)) {
+            /*
+             * A TD of No Op TRBs moves no data (4.11.7), so the device must
+             * not see it: a 0-byte IN packet is NAKed by most devices and
+             * would hold up the ring for ever. Linux leaves one on the ring
+             * for each URB it cancels behind the one the endpoint was on.
+             */
+            trace_usb_xhci_xfer_noop(xfer, epctx->slotid, epctx->epid);
+            xfer->status = CC_SUCCESS;
+            xhci_xfer_report(xfer);
+            xfer->complete = 1;
+        } else if (epctx->epid == 1) {
             xhci_fire_ctl_transfer(xhci, xfer);
         } else {
             xhci_fire_transfer(xhci, xfer, epctx);

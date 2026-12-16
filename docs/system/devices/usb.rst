@@ -175,6 +175,20 @@ option or the ``device_add`` monitor command. Available devices are:
    Serial converter. This emulates an FTDI FT232BM chip connected to
    host character device id.
 
+``usb-cp210x,chardev=id``
+   Serial converter. This emulates a Silicon Labs CP210x USB to UART
+   bridge (10c4:ea60) connected to host character device id: the vendor
+   requests of Silicon Labs' AN571 (line settings, modem lines, flow
+   control, event insertion, purge, status), with the line settings passed
+   on to a serial backend. ``partnum`` picks the part the device reports
+   (1 to 4 for the CP2101 to CP2104, default 2). Like ``usb-serial``, the
+   device is plugged in while the backend is open, or always with
+   ``always-plugged=on``.
+
+``usb-cp2105,chardev=id[,chardev2=id2]``
+   The dual UART CP2105 (10c4:ea70): the first interface goes to
+   ``chardev``, the second to ``chardev2``.
+
 ``usb-braille,chardev=id``
    Braille device. This emulates a Baum Braille device USB port. id has to
    specify a character device defined with ``-chardev …,id=id``.  One will
