@@ -105,6 +105,11 @@ config USB_SERIAL
     default y
     depends on USB
 
+config USB_CP210X
+    bool
+    default y
+    depends on USB
+
 config USB_NETWORK
     bool
     default y
