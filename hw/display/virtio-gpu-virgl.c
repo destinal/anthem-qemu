@@ -106,6 +106,7 @@ static void virtio_gpu_virgl_resume_cmdq_bh(void *opaque)
         return;
     }
 
+    virtio_gpu_virgl_answer_displayed(g);
     virtio_gpu_process_cmdq(g);
 }
 
@@ -1074,7 +1075,8 @@ static int virgl_create_global_fence(VirtIOGPU *g,
 static bool virgl_global_fence_passed(struct virtio_gpu_ctrl_command *cmd,
                                       uint32_t fence)
 {
-    return cmd->global_fence && (int32_t)(cmd->global_fence - fence) <= 0;
+    return cmd->global_fence && !cmd->fence_passed &&
+           (int32_t)(cmd->global_fence - fence) <= 0;
 }
 
 #if VIRGL_VERSION_MAJOR >= 1
@@ -1086,7 +1088,7 @@ static bool virgl_ring_fence_passed(struct virtio_gpu_ctrl_command *cmd,
                                     uint32_t ctx_id, uint32_t ring_idx,
                                     uint64_t fence_id)
 {
-    return !cmd->global_fence &&
+    return !cmd->global_fence && !cmd->fence_passed &&
            (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) &&
            cmd->cmd_hdr.ctx_id == ctx_id &&
            cmd->cmd_hdr.ring_idx == ring_idx &&
@@ -1232,6 +1234,69 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
     }
 }
 
+static bool virgl_display_busy(VirtIOGPU *g)
+{
+    int i;
+
+    for (i = 0; i < g->parent_obj.conf.max_outputs; i++) {
+        QemuConsole *con = g->parent_obj.scanout[i].con;
+
+        if (con && qemu_console_is_gl_blocked(con)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * The command's fence has passed: answer it. One that shows something is
+ * answered only once the displays have taken the frame (they block the
+ * console until then): a guest that flips between its own buffers draws into
+ * the previous one when that answer comes, so it must not come while a
+ * display may still read it. The device without GL does the same
+ * (virtio_gpu_process_fenceq).
+ */
+static void virgl_fence_passed(VirtIOGPU *g,
+                               struct virtio_gpu_ctrl_command *cmd)
+{
+    switch (cmd->cmd_hdr.type) {
+    case VIRTIO_GPU_CMD_RESOURCE_FLUSH:
+    case VIRTIO_GPU_CMD_SET_SCANOUT:
+    case VIRTIO_GPU_CMD_SET_SCANOUT_BLOB:
+        if (virgl_display_busy(g)) {
+            cmd->fence_passed = true;
+            return;
+        }
+        break;
+    default:
+        break;
+    }
+
+    trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
+    virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+    QTAILQ_REMOVE(&g->fenceq, cmd, next);
+    g_free(cmd);
+}
+
+/*
+ * Answers what waited for the displays. Besides their unblocking, the fence
+ * poll calls it (every 10 ms while there are fences): the renderer may be
+ * blocked by something else too (a blob being unmapped) when they unblock.
+ */
+void virtio_gpu_virgl_answer_displayed(VirtIOGPU *g)
+{
+    struct virtio_gpu_ctrl_command *cmd, *tmp;
+
+    if (virgl_display_busy(g)) {
+        return;
+    }
+    QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
+        if (cmd->fence_passed) {
+            virgl_fence_passed(g, cmd);
+        }
+    }
+}
+
 static void virgl_write_fence(void *opaque, uint32_t fence)
 {
     VirtIOGPU *g = opaque;
@@ -1241,10 +1306,7 @@ static void virgl_write_fence(void *opaque, uint32_t fence)
         if (!virgl_global_fence_passed(cmd, fence)) {
             continue;
         }
-        trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
-        virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
-        QTAILQ_REMOVE(&g->fenceq, cmd, next);
-        g_free(cmd);
+        virgl_fence_passed(g, cmd);
         g->inflight--;
         if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
             trace_virtio_gpu_dec_inflight_fences(g->inflight);
@@ -1260,10 +1322,7 @@ static void virgl_write_context_fence(void *opaque, uint32_t ctx_id,
 
     QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
         if (virgl_ring_fence_passed(cmd, ctx_id, ring_idx, fence_id)) {
-            trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
-            virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
-            QTAILQ_REMOVE(&g->fenceq, cmd, next);
-            g_free(cmd);
+            virgl_fence_passed(g, cmd);
             g->inflight--;
             if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
                 trace_virtio_gpu_dec_inflight_fences(g->inflight);
@@ -1314,12 +1373,9 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
                                          f->fence_id)) {
                 continue;
             }
-            virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
-            QTAILQ_REMOVE(&g->fenceq, cmd, next);
-            g_free(cmd);
+            virgl_fence_passed(g, cmd);
         }
 
-        trace_virtio_gpu_fence_resp(f->fence_id);
         g_free(f);
         g->inflight--;
         if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
@@ -1439,6 +1495,7 @@ static void virtio_gpu_fence_poll(void *opaque)
     }
 
     virgl_renderer_poll();
+    virtio_gpu_virgl_answer_displayed(g);
     virtio_gpu_process_cmdq(g);
     if (!QTAILQ_EMPTY(&g->cmdq) || !QTAILQ_EMPTY(&g->fenceq)) {
         timer_mod(gl->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);

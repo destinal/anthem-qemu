@@ -143,6 +143,8 @@ struct virtio_gpu_ctrl_command {
     bool finished;
     /* virgl: the number of its fence on the global timeline, 0 for none */
     uint32_t global_fence;
+    /* virgl: its fence has passed, its answer waits for the display */
+    bool fence_passed;
     QTAILQ_ENTRY(virtio_gpu_ctrl_command) next;
 };
 
@@ -411,6 +413,7 @@ void virtio_gpu_disable_scanout(VirtIOGPU *g, int scanout_id);
 void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
                                   struct virtio_gpu_ctrl_command *cmd);
 void virtio_gpu_virgl_fence_poll(VirtIOGPU *g);
+void virtio_gpu_virgl_answer_displayed(VirtIOGPU *g);
 void virtio_gpu_virgl_reset_scanout(VirtIOGPU *g);
 GArray *virtio_gpu_virgl_get_capsets(VirtIOGPU *g);
 void virtio_gpu_virgl_reset_async_fences(VirtIOGPU *g);
