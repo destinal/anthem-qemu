@@ -103,8 +103,22 @@ static void virtio_input_handle_event(DeviceState *dev, QemuConsole *src,
                                       ? 1 : -1);
             virtio_input_send(vinput, &event);
         } else if (keymap_button[evt->btn.button]) {
+            unsigned short code = keymap_button[evt->btn.button];
+
+            /*
+             * macOS's AppleVirtIOInput (27.3) turns BTN_RIGHT into the third
+             * (middle) button and BTN_MIDDLE into the secondary click, so a
+             * macOS guest needs the two swapped to see a right click.
+             */
+            if (VIRTIO_INPUT_HID(dev)->macos_buttons) {
+                if (code == BTN_RIGHT) {
+                    code = BTN_MIDDLE;
+                } else if (code == BTN_MIDDLE) {
+                    code = BTN_RIGHT;
+                }
+            }
             event.type  = cpu_to_le16(EV_KEY);
-            event.code  = cpu_to_le16(keymap_button[evt->btn.button]);
+            event.code  = cpu_to_le16(code);
             event.value = cpu_to_le32(evt->btn.down ? 1 : 0);
             virtio_input_send(vinput, &event);
         } else {
@@ -222,6 +236,7 @@ static void virtio_input_hid_handle_status(VirtIOInput *vinput,
 static const Property virtio_input_hid_properties[] = {
     DEFINE_PROP_STRING("display", VirtIOInputHID, display),
     DEFINE_PROP_UINT32("head", VirtIOInputHID, head, 0),
+    DEFINE_PROP_BOOL("macos-buttons", VirtIOInputHID, macos_buttons, false),
 };
 
 static void virtio_input_hid_class_init(ObjectClass *klass, const void *data)
