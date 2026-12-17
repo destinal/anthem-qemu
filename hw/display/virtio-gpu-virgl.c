@@ -1052,6 +1052,48 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
 }
 #endif
 
+/*
+ * virglrenderer's global timeline takes 32-bit fence numbers, the guest's
+ * fence ids have 64 bits and may be any: the global fences are numbered here,
+ * in the order they are made. The renderer passes them in that order, so a
+ * passed fence answers every command up to it (the difference, not the
+ * values: the count may wrap).
+ */
+static int virgl_create_global_fence(VirtIOGPU *g,
+                                     struct virtio_gpu_ctrl_command *cmd)
+{
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+
+    if (++gl->last_global_fence == 0) {
+        ++gl->last_global_fence;
+    }
+    cmd->global_fence = gl->last_global_fence;
+    return virgl_renderer_create_fence(cmd->global_fence, 0);
+}
+
+static bool virgl_global_fence_passed(struct virtio_gpu_ctrl_command *cmd,
+                                      uint32_t fence)
+{
+    return cmd->global_fence && (int32_t)(cmd->global_fence - fence) <= 0;
+}
+
+#if VIRGL_VERSION_MAJOR >= 1
+/*
+ * the guest can end up emitting fences out of order
+ * so we should check all fenced cmds not just the first one.
+ */
+static bool virgl_ring_fence_passed(struct virtio_gpu_ctrl_command *cmd,
+                                    uint32_t ctx_id, uint32_t ring_idx,
+                                    uint64_t fence_id)
+{
+    return !cmd->global_fence &&
+           (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) &&
+           cmd->cmd_hdr.ctx_id == ctx_id &&
+           cmd->cmd_hdr.ring_idx == ring_idx &&
+           cmd->cmd_hdr.fence_id <= fence_id;
+}
+#endif
+
 void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
                                       struct virtio_gpu_ctrl_command *cmd)
 {
@@ -1164,10 +1206,16 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
                                                   cmd->cmd_hdr.fence_id);
         if (ret) {
             qemu_log_mask(LOG_GUEST_ERROR,
-                          "%s: virgl_renderer_context_create_fence error: %s",
+                          "%s: virgl_renderer_context_create_fence error: %s\n",
                           __func__, strerror(-ret));
+        } else {
+            return;
         }
-        return;
+        /*
+         * No such ring (context 0 has none, or the context is gone): the
+         * command has run, so it is answered in its place on the global
+         * timeline, rather than never.
+         */
     }
 #endif
 
@@ -1175,11 +1223,12 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
      * Unlike other virglrenderer functions, this one returns a positive
      * error code.
      */
-    ret = virgl_renderer_create_fence(cmd->cmd_hdr.fence_id, 0);
+    ret = virgl_create_global_fence(g, cmd);
     if (ret) {
         qemu_log_mask(LOG_GUEST_ERROR,
-                      "%s: virgl_renderer_create_fence error: %s",
+                      "%s: virgl_renderer_create_fence error: %s\n",
                       __func__, strerror(ret));
+        virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
     }
 }
 
@@ -1189,16 +1238,7 @@ static void virgl_write_fence(void *opaque, uint32_t fence)
     struct virtio_gpu_ctrl_command *cmd, *tmp;
 
     QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
-        /*
-         * the guest can end up emitting fences out of order
-         * so we should check all fenced cmds not just the first one.
-         */
-#if VIRGL_VERSION_MAJOR >= 1
-        if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) {
-            continue;
-        }
-#endif
-        if (cmd->cmd_hdr.fence_id > fence) {
+        if (!virgl_global_fence_passed(cmd, fence)) {
             continue;
         }
         trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
@@ -1219,9 +1259,7 @@ static void virgl_write_context_fence(void *opaque, uint32_t ctx_id,
     struct virtio_gpu_ctrl_command *cmd, *tmp;
 
     QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
-        if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX &&
-            cmd->cmd_hdr.ctx_id == ctx_id && cmd->cmd_hdr.ring_idx == ring_idx &&
-            cmd->cmd_hdr.fence_id <= fence_id) {
+        if (virgl_ring_fence_passed(cmd, ctx_id, ring_idx, fence_id)) {
             trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
             virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
             QTAILQ_REMOVE(&g->fenceq, cmd, next);
@@ -1270,20 +1308,11 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
         QSLIST_REMOVE_HEAD(&async_fenceq, next);
 
         QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
-            /*
-             * the guest can end up emitting fences out of order
-             * so we should check all fenced cmds not just the first one.
-             */
-            if (cmd->cmd_hdr.fence_id > f->fence_id) {
+            if (f->ring_idx == UINT32_MAX ?
+                !virgl_global_fence_passed(cmd, f->fence_id) :
+                !virgl_ring_fence_passed(cmd, f->ctx_id, f->ring_idx,
+                                         f->fence_id)) {
                 continue;
-            }
-            if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) {
-                if (cmd->cmd_hdr.ring_idx != f->ring_idx) {
-                    continue;
-                }
-                if (cmd->cmd_hdr.ctx_id != f->ctx_id) {
-                    continue;
-                }
             }
             virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
             QTAILQ_REMOVE(&g->fenceq, cmd, next);
