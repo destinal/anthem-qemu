@@ -89,6 +89,7 @@ struct VirtIOInputHID {
     const QemuInputHandler            *handler;
     QemuInputHandlerState             *hs;
     int                               ledstate;
+    bool                              macos_buttons;
 };
 
 struct VirtIOInputHost {
