@@ -195,7 +195,13 @@ static VGPUDMABuf
                           struct virtio_gpu_rect *r)
 {
     VGPUDMABuf *dmabuf;
-    uint32_t offset = 0;
+    /*
+     * where the scanout's buffer begins in the blob (SET_SCANOUT_BLOB's
+     * offsets[0]): fb->offset is that plus the rectangle's corner, which the
+     * dmabuf carries apart (x, y)
+     */
+    uint32_t offset = fb->offset - r->y * fb->stride -
+                      r->x * (PIXMAN_FORMAT_BPP(fb->format) / 8);
 
     if (res->dmabuf_fd < 0) {
         return NULL;

@@ -48,6 +48,8 @@ struct virtio_gpu_virgl_resource {
     struct virtio_gpu_simple_resource base;
     MemoryRegion *mr;
     void *map_fixed;
+    /* base.dmabuf_fd is a udmabuf of the guest's pages, made here (not virgl's) */
+    bool udmabuf;
 };
 
 static struct virtio_gpu_virgl_resource *
@@ -423,6 +425,10 @@ virtio_gpu_virgl_resource_unref(VirtIOGPU *g,
         return 0;
     }
 #endif
+
+    if (res->udmabuf) {
+        virtio_gpu_fini_udmabuf(g, &res->base);
+    }
 
     virgl_renderer_resource_detach_iov(res->base.resource_id,
                                        &res_iovs,
@@ -898,6 +904,19 @@ static void virgl_cmd_resource_create_blob(VirtIOGPU *g,
     }
 
     res->base.dmabuf_fd = info.fd;
+
+    /*
+     * A blob of the guest's own memory has no dma-buf from virgl. Made of its
+     * pages here (guest RAM in a memfd, /dev/udmabuf), as the device without
+     * GL does, so that SET_SCANOUT_BLOB can show it: the display takes the
+     * guest's buffer as it is, with no copy.
+     */
+    if (res->base.dmabuf_fd < 0 &&
+        cblob.blob_mem == VIRTIO_GPU_BLOB_MEM_GUEST &&
+        virtio_gpu_have_udmabuf()) {
+        virtio_gpu_init_udmabuf(&res->base);
+        res->udmabuf = res->base.dmabuf_fd >= 0;
+    }
 
     /* Now live, cleaned up in virtio_gpu_virgl_resource_unref */
     QTAILQ_INSERT_HEAD(&g->reslist, &res->base, next);
