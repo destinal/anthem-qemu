@@ -270,6 +270,48 @@ static void dpy_gfx_update_texture(QemuConsole *con, DisplaySurface *surface,
     }
 }
 
+static void displaychangelistener_gl_scanout(DisplayChangeListener *dcl)
+{
+    QemuConsole *con = dcl->con;
+
+    if (con->scanout.kind == SCANOUT_DMABUF &&
+        displaychangelistener_has_dmabuf(dcl)) {
+        dcl->ops->dpy_gl_scanout_dmabuf(dcl, con->scanout.dmabuf);
+    } else if (con->scanout.kind == SCANOUT_TEXTURE &&
+               dcl->ops->dpy_gl_scanout_texture) {
+        dcl->ops->dpy_gl_scanout_texture(dcl,
+                                         con->scanout.texture.backing_id,
+                                         con->scanout.texture.backing_y_0_top,
+                                         con->scanout.texture.backing_width,
+                                         con->scanout.texture.backing_height,
+                                         con->scanout.texture.x,
+                                         con->scanout.texture.y,
+                                         con->scanout.texture.width,
+                                         con->scanout.texture.height,
+                                         con->scanout.texture.d3d_tex2d);
+    }
+}
+
+void qemu_console_listener_resend(DisplayChangeListener *dcl)
+{
+    if (!dcl->ds || !dcl->con) {
+        return;
+    }
+    switch (dcl->con->scanout.kind) {
+    case SCANOUT_SURFACE:
+        displaychangelistener_gfx_switch(dcl, dcl->con->surface, TRUE);
+        break;
+    case SCANOUT_NONE:
+        if (dcl->ops->dpy_gl_scanout_disable) {
+            dcl->ops->dpy_gl_scanout_disable(dcl);
+        }
+        break;
+    default:
+        displaychangelistener_gl_scanout(dcl);
+        break;
+    }
+}
+
 static void displaychangelistener_display_console(DisplayChangeListener *dcl,
                                                   Error **errp)
 {
@@ -292,23 +334,7 @@ static void displaychangelistener_display_console(DisplayChangeListener *dcl,
     dpy_gfx_create_texture(con, con->surface);
     displaychangelistener_gfx_switch(dcl, con->surface,
                                      con->scanout.kind == SCANOUT_SURFACE);
-
-    if (con->scanout.kind == SCANOUT_DMABUF &&
-        displaychangelistener_has_dmabuf(dcl)) {
-        dcl->ops->dpy_gl_scanout_dmabuf(dcl, con->scanout.dmabuf);
-    } else if (con->scanout.kind == SCANOUT_TEXTURE &&
-               dcl->ops->dpy_gl_scanout_texture) {
-        dcl->ops->dpy_gl_scanout_texture(dcl,
-                                         con->scanout.texture.backing_id,
-                                         con->scanout.texture.backing_y_0_top,
-                                         con->scanout.texture.backing_width,
-                                         con->scanout.texture.backing_height,
-                                         con->scanout.texture.x,
-                                         con->scanout.texture.y,
-                                         con->scanout.texture.width,
-                                         con->scanout.texture.height,
-                                         con->scanout.texture.d3d_tex2d);
-    }
+    displaychangelistener_gl_scanout(dcl);
 }
 
 void qemu_text_console_put_keysym(QemuTextConsole *s, int keysym)

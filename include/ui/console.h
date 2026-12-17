@@ -289,6 +289,8 @@ void qemu_console_register_listener(QemuConsole *con,
 void qemu_console_listener_set_refresh(DisplayChangeListener *dcl,
                                        uint64_t interval);
 void qemu_console_unregister_listener(DisplayChangeListener *dcl);
+/* Gives a listener that skipped changes the console's current scanout again */
+void qemu_console_listener_resend(DisplayChangeListener *dcl);
 
 bool qemu_console_ui_info_supported(const QemuConsole *con);
 const QemuUIInfo *qemu_console_get_ui_info(const QemuConsole *con);
