@@ -98,7 +98,23 @@ struct _DBusDisplayListener {
      * scanout, freed after the switch to a new blob) is not a disable.
      */
     QemuDmaBuf *guest_dmabuf;
+
+#ifdef CONFIG_OPENGL
+    /*
+     * The renderer waits for the listener's answer to each update (see
+     * ddl_update_sent), for UPDATE_WAIT_MS at most: then the listener is
+     * late, and is given nothing but is waited for by nothing either until it
+     * answers; it gets the current picture again then.
+     */
+    QEMUTimer *late_timer;
+    int updates_unanswered;
+    int updates_waited_for;
+    bool late;
+    bool missed;
+#endif
 };
+
+#define UPDATE_WAIT_MS 50
 
 G_DEFINE_TYPE(DBusDisplayListener, dbus_display_listener, G_TYPE_OBJECT)
 
@@ -122,11 +138,98 @@ static void ddl_discard_cursor_messages(DBusDisplayListener *ddl)
 }
 
 #ifdef CONFIG_OPENGL
+static void dbus_call_update_gl(DisplayChangeListener *dcl,
+                                int x, int y, int w, int h);
+static void dbus_send_update_gl(DBusDisplayListener *ddl,
+                                int x, int y, int w, int h);
+
+/* Whether the listener is late, and so misses this change of the picture */
+static bool ddl_misses(DBusDisplayListener *ddl)
+{
+    if (ddl->late) {
+        ddl->missed = true;
+    }
+    return ddl->late;
+}
+
+/* An update goes to the listener: the renderer waits for its answer. */
+static void ddl_update_sent(DBusDisplayListener *ddl)
+{
+    ddl->updates_unanswered++;
+    if (ddl->late) {
+        return;
+    }
+    if (ddl->updates_waited_for++ == 0) {
+        timer_mod(ddl->late_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + UPDATE_WAIT_MS);
+    }
+    qemu_console_hw_gl_block(ddl->dcl.con, true);
+}
+
+static void ddl_late(void *opaque)
+{
+    DBusDisplayListener *ddl = opaque;
+    int n = ddl->updates_waited_for;
+
+    trace_dbus_listener_late(ddl->bus_name ?: "p2p");
+    ddl->late = true;
+    ddl->updates_waited_for = 0;
+    /* (unblocking may run the guest's next commands at once) */
+    while (n--) {
+        qemu_console_hw_gl_block(ddl->dcl.con, false);
+    }
+}
+
+/* An update's call has ended: answered, or failed (@err). */
+static void ddl_update_answered(DBusDisplayListener *ddl, GError *err)
+{
+    int w, h;
+
+    ddl->updates_unanswered--;
+
+    if (!ddl->late) {
+        if (--ddl->updates_waited_for == 0) {
+            timer_del(ddl->late_timer);
+        } else {
+            timer_mod(ddl->late_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + UPDATE_WAIT_MS);
+        }
+        qemu_console_hw_gl_block(ddl->dcl.con, false);
+        return;
+    }
+
+    if (ddl->updates_unanswered || g_dbus_connection_is_closed(ddl->conn)) {
+        return;
+    }
+
+    w = qemu_console_get_width(ddl->dcl.con, 0);
+    h = qemu_console_get_height(ddl->dcl.con, 0);
+    if (g_error_matches(err, G_IO_ERROR, G_IO_ERROR_TIMED_OUT)) {
+        /* ask again, with one small message a second and no file descriptor */
+        ddl->missed = true;
+        dbus_send_update_gl(ddl, 0, 0, w, h);
+        return;
+    }
+
+    trace_dbus_listener_back(ddl->bus_name ?: "p2p", ddl->missed);
+    ddl->late = false;
+    if (ddl->missed) {
+        ddl->missed = false;
+        qemu_console_listener_resend(&ddl->dcl);
+        if (w && h) {
+            dbus_call_update_gl(&ddl->dcl, 0, 0, w, h);
+        }
+    }
+}
+
 static void dbus_scanout_disable(DisplayChangeListener *dcl)
 {
     DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
 
     ddl->guest_dmabuf = NULL;
+    if (ddl_misses(ddl)) {
+        return;
+    }
     ddl_discard_display_messages(ddl);
 
     qemu_dbus_display1_listener_call_disable(
@@ -232,7 +335,7 @@ static void dbus_update_gl_cb(GObject *source_object,
 #ifdef CONFIG_GBM
     success = qemu_dbus_display1_listener_call_update_dmabuf_finish(
         ddl->proxy, res, &gerr);
-    if (!success) {
+    if (!success && !ddl->late) {
         error_report("Failed to call update: %s", gerr->message);
     }
 #endif
@@ -249,7 +352,7 @@ static void dbus_update_gl_cb(GObject *source_object,
     }
 #endif
 
-    qemu_console_hw_gl_block(ddl->dcl.con, false);
+    ddl_update_answered(ddl, gerr);
     g_object_unref(ddl);
 }
 #endif
@@ -257,15 +360,21 @@ static void dbus_update_gl_cb(GObject *source_object,
 static void dbus_call_update_gl(DisplayChangeListener *dcl,
                                 int x, int y, int w, int h)
 {
-#if defined(CONFIG_GBM) || defined(WIN32)
     DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
-#endif
 
+    if (!ddl_misses(ddl)) {
+        dbus_send_update_gl(ddl, x, y, w, h);
+    }
+}
+
+static void dbus_send_update_gl(DBusDisplayListener *ddl,
+                                int x, int y, int w, int h)
+{
     trace_dbus_update_gl(x, y, w, h);
 
     glFlush();
 #ifdef CONFIG_GBM
-    qemu_console_hw_gl_block(ddl->dcl.con, true);
+    ddl_update_sent(ddl);
     qemu_dbus_display1_listener_call_update_dmabuf(ddl->proxy,
         x, y, w, h,
         G_DBUS_CALL_FLAGS_NONE,
@@ -278,13 +387,13 @@ static void dbus_call_update_gl(DisplayChangeListener *dcl,
     switch (ddl->ds_share) {
     case SHARE_KIND_MAPPED:
         egl_fb_read_rect(ddl->ds, &ddl->fb, x, y, w, h);
-        dbus_gfx_update(dcl, x, y, w, h);
+        dbus_gfx_update(&ddl->dcl, x, y, w, h);
         break;
     case SHARE_KIND_D3DTEX: {
         Error *err = NULL;
         assert(ddl->d3d_texture);
 
-        qemu_console_hw_gl_block(ddl->dcl.con, true);
+        ddl_update_sent(ddl);
         if (!d3d_texture2d_release0(ddl->d3d_texture, &err)) {
             error_report_err(err);
             return;
@@ -600,6 +709,9 @@ static void dbus_scanout_texture(DisplayChangeListener *dcl,
     trace_dbus_scanout_texture(tex_id, backing_y_0_top,
                                backing_width, backing_height, x, y, w, h);
     container_of(dcl, DBusDisplayListener, dcl)->guest_dmabuf = NULL;
+    if (ddl_misses(container_of(dcl, DBusDisplayListener, dcl))) {
+        return;
+    }
 #ifdef CONFIG_GBM
     g_autoptr(QemuDmaBuf) dmabuf = NULL;
     int fd[DMABUF_MAX_PLANES], num_planes;
@@ -697,8 +809,10 @@ static void dbus_gl_scanout_dmabuf(DisplayChangeListener *dcl,
 {
     DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
 
-    dbus_scanout_dmabuf(dcl, dmabuf);
     ddl->guest_dmabuf = dmabuf;
+    if (!ddl_misses(ddl)) {
+        dbus_scanout_dmabuf(dcl, dmabuf);
+    }
 }
 
 static void dbus_release_dmabuf(DisplayChangeListener *dcl,
@@ -987,6 +1101,9 @@ dbus_display_listener_dispose(GObject *object)
     DBusDisplayListener *ddl = DBUS_DISPLAY_LISTENER(object);
 
     qemu_console_unregister_listener(&ddl->dcl);
+#ifdef CONFIG_OPENGL
+    g_clear_pointer(&ddl->late_timer, timer_free);
+#endif
     g_clear_object(&ddl->conn);
     g_clear_pointer(&ddl->bus_name, g_free);
     g_clear_object(&ddl->proxy);
@@ -1020,6 +1137,9 @@ dbus_display_listener_init(DBusDisplayListener *ddl)
 {
 #ifdef CONFIG_PIXMAN
     pixman_region32_init(&ddl->gl_damage);
+#endif
+#ifdef CONFIG_OPENGL
+    ddl->late_timer = timer_new_ms(QEMU_CLOCK_REALTIME, ddl_late, ddl);
 #endif
 }
 

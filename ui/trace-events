@@ -189,6 +189,8 @@ vdagent_cb_serial_discard(uint32_t current, uint32_t received) "current=%u, rece
 # dbus.c
 dbus_registered_listener(const char *bus_name) "peer %s"
 dbus_listener_vanished(const char *bus_name) "peer %s"
+dbus_listener_late(const char *bus_name) "peer %s"
+dbus_listener_back(const char *bus_name, bool missed) "peer %s, missed changes: %d"
 dbus_kbd_press(unsigned int keycode) "keycode %u"
 dbus_kbd_release(unsigned int keycode) "keycode %u"
 dbus_mouse_press(unsigned int button) "button %u"
