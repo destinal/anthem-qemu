@@ -144,3 +144,20 @@ Linux maps it at 0x400000000.
 
 Not reachable on the mock without a test hook in NVClean: the BAR1 test after the GPU start (and so the large-BAR1
 detection), `nvc_gsponly`, the display start, `nvc_stop`/`nvc_pause` and the hand-over.
+
+### NVClean's nvc_mock=1 hook (build 4b118e45d56b, destinal/anathema agent/nvclean-blackwell 38dd5bd), 2026-12-18
+
+`macos/tests-mock.sh`: 30 boots plus reruns; NVClean's record is fetched with adb (`BRIDGE=`), the device's scanout
+follows the surface the driver logs (`SCANOUT_FROM_LOG=1`).
+
+| Test | Result |
+|---|---|
+| tu116, gb206, gb203, BAR1 256 MiB | GB20x told by PMC_BOOT_42 (0x1b6a1000, 0x1b3a1000); BAR1 test 10 of 10 offsets PASSED, also through PRAMIN; surface at BAR1+0x7f0000 lit; with the scanout there the console's cursor shows on it; `result ok` |
+| bar1-drop-from=4M, all three | 0x10000, 1M, 2M pass, 4M FAILED (PRAMIN shows the write never reached video memory): "did not reach video memory inside RM's window", display not started, undo, `result failed` |
+| gb206 / gb203, BAR1 1 GiB, drop from 300 MiB | offsets 300M+ FAILED, outside RM's 256 MB window: recorded, display started, `result ok` |
+| BAR1 2 GiB (tu116, gb206) | macOS gives BAR1 an unusable address (0x608000000000); "has no address assigned", card left alone |
+| nvc_mock_fail = start, bar1test, surface, pattern, modeset | each fails at its stage and undoes, `result failed` |
+| nvc_mock_hang = each stage, nvc_timeout=10 | time limit fires at 10 s, BAR1 left physical, drawing released, the late start undoes itself, `result failed` |
+| nvc_stop = 1, 5, 11, 13, 15 | stops after that step (inside the BAR1 test or before surface / test writes / mode set), undo, `result failed` |
+| nvc_pause=300 | 15 steps, 4.5 s of pauses, `result ok` |
+| nvc_mock off | TU116 as before (RM fails at the VBIOS); GB206/GB203 now taken as Blackwell and stopped for the missing gsp_ga10x/ucodes_ga10x firmware files, boot screen kept |

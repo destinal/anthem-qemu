@@ -6,7 +6,10 @@ import collections, os, re, sys
 KEY = re.compile(r'nvclean [0-9.]+: (10de:|BAR[013] |the boot screen|showing|not taking|not a Turing|built for|off \(|'
                  r'GPU (up|not started)|stage failed|BAR1 block|time limit|interrupts|RM does not|state file|'
                  r'.*FAILED|.*refused|.*panic)', re.I)
-for run in sys.argv[1:]:
+record = '--record' in sys.argv
+REC = re.compile(r'^(build|result|stage) |mock BAR1 test:|mock BAR1 \+0x[0-9a-f]+: FAILED|display: (mock surface|lit|not started|mock:|surface at|stopped|mode set failed|undoing)|'
+                 r'nvc_mock_(fail|hang)|nvc_stop: stopping|time limit|came back after|display steps: \d+ taken|BAR1 block 0x.* was|PMC_BOOT_42.*(Turing|Blackwell)|firmware.*(not found|missing)')
+for run in [a for a in sys.argv[1:] if a != '--record']:
     name = os.path.basename(run.rstrip('/'))
     log = open(os.path.join(run, 'serial.log'), 'rb').read().decode('utf-8', 'replace')
     print('=== %s' % name)
@@ -23,6 +26,19 @@ for run in sys.argv[1:]:
                 seen.add(t); print('  ', t[:150])
     if 'panic(' in log:
         i = log.index('panic('); print('   PANIC:', log[i:i + 200].splitlines()[0])
+    st = os.path.join(run, 'nvclean.state')
+    if record:
+        if not os.path.exists(st):
+            print('   (no record fetched)')
+        else:
+            seen2 = set()
+            for line in open(st, errors='replace').read().split('\ntrace:')[0].splitlines():
+                l = re.sub(r'^\s*[0-9.]+ ', '', line).strip()
+                if REC.search(l) and l not in seen2:
+                    seen2.add(l); print('   rec:', l[:170])
+        sc = os.path.join(run, 'scanout.txt')
+        if os.path.exists(sc):
+            print('   ' + open(sc).read().splitlines()[0] + ' (scanout pointed at the logged surface)')
     tr = os.path.join(run, 'nvmock.trace')
     if os.path.exists(tr):
         c = collections.Counter(); maps = []
