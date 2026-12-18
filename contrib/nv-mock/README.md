@@ -161,3 +161,14 @@ follows the surface the driver logs (`SCANOUT_FROM_LOG=1`).
 | nvc_stop = 1, 5, 11, 13, 15 | stops after that step (inside the BAR1 test or before surface / test writes / mode set), undo, `result failed` |
 | nvc_pause=300 | 15 steps, 4.5 s of pauses, `result ok` |
 | nvc_mock off | TU116 as before (RM fails at the VBIOS); GB206/GB203 now taken as Blackwell and stopped for the missing gsp_ga10x/ucodes_ga10x firmware files, boot screen kept |
+
+### NVClean 533f7d2 (build a2fbf9208b9b): the record fixes, and a loader that shrinks BAR1, 2026-12-18
+
+| Test | Result |
+|---|---|
+| gb206 and tu116, BAR1 256 MiB | 10 of 10 offsets "passed, up to 0xfff0000", surface lit, `result ok` |
+| gb206, BAR1 1 GiB, writes dropped from 4 MiB | every offset now written: 4M..1G-64K all FAILED (PRAMIN: never reached video memory); summary "3 of 12 passed; all passed up to 0x200000, first failure at 0x400000, highest passing 0x200000"; display not started |
+| gb206, BAR1 1 GiB, writes dropped from 300 MiB | "10 of 13 passed; all passed up to 0x10000000, first failure at 0x12c00000"; failures outside RM's 256 MB window, display lit |
+| gb206 fail / hang at start and bar1test | labelled "injected failure/hang at stage X"; hangs end at the 10 s limit; `result failed` |
+| gb206 nvc_stop=1 | stops after step 1; "at least 12408 bytes of stack never used" (was 0) |
+| gb206, firmware BAR1 16 GiB, `XBOOT=` the resizable-BAR-shrinking loader | loader: "BAR1 16 GiB -> 256 MiB at 0x800000000"; macOS moves the 256 MiB BAR1 to 0x90000000; NVClean takes it, 10 of 10 offsets, lit. A reset after it (QEMU system_reset) brings BAR1 back to 16 GiB (the mock now resets its resizable BAR control with the function, as the card does), the loader shrinks it again, the second boot lights too |

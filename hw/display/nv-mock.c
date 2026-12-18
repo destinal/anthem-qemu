@@ -211,6 +211,7 @@ struct NvMockState {
     char *card_name;
     uint32_t device_id, subsys_vendor, subsys_id, revision;
     uint64_t bar0_size, bar1_size, bar3_size, vram_size;
+    uint64_t bar1_size_reset;   /* BAR1's size at power-on: a reset undoes a resize, as on the card */
     uint64_t bar1_drop_from;
     bool bar1_trace;
     uint32_t unimpl_value;
@@ -884,6 +885,7 @@ static void nv_mock_realize(PCIDevice *d, Error **errp)
     s->bar1_size = s->bar1_size ? s->bar1_size : c->bar1_size;
     s->bar3_size = s->bar3_size ? s->bar3_size : c->bar3_size;
     s->vram_size = s->vram_size ? s->vram_size : c->vram_size;
+    s->bar1_size_reset = s->bar1_size;
     if (!check_pow2("bar0-size", s->bar0_size, 16 * MiB, errp) ||
         !check_pow2("bar1-size", s->bar1_size, 64 * MiB, errp) ||
         !check_pow2("bar3-size", s->bar3_size, 1 * MiB, errp)) {
@@ -1059,6 +1061,14 @@ static void nv_mock_exit(PCIDevice *d)
 static void nv_mock_reset(DeviceState *dev)
 {
     NvMockState *s = NV_MOCK(dev);
+    PCIDevice *d = PCI_DEVICE(dev);
+    if (s->rebar_pos && s->bar1_size != s->bar1_size_reset) {
+        /* the resizable BAR control register is reset with the function (PCIe base spec, Resizable BAR) */
+        uint32_t ctrl = pci_get_long(d->config + s->rebar_pos + PCI_REBAR_CTRL) & ~PCI_REBAR_CTRL_BAR_SIZE;
+        pci_set_long(d->config + s->rebar_pos + PCI_REBAR_CTRL,
+                     ctrl | (ctz64(s->bar1_size_reset) - 20) << PCI_REBAR_CTRL_BAR_SHIFT);
+        bar1_set_size(s, s->bar1_size_reset);
+    }
     regs_reset(s);
     msix_reset(PCI_DEVICE(dev));
     trace_nv_mock_reset();

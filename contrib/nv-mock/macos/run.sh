@@ -10,6 +10,7 @@
 #   SHOTS       seconds between screendumps (default 30)
 #   INJECT_AT   regex: once the serial log matches it, wait INJECT_DELAY s (default 3) and send the HMP command
 #               INJECT_HMP (e.g. a machine check, "mce 0 9 0xb200000000000000 0x5 0x0 0x0", to make the guest panic)
+#   XBOOT       a loader to put on the stick as EFI/BOOT/BOOTX64.EFI (its boot.log is copied back)
 #   BRIDGE      adb-serial-bridge.py (tools/m27/adbd in Anathema): with it, a VirtIO console for the image's
 #               nocry-adbd, and at the end PULL (default /private/var/db/nvclean.state) is fetched with adb into the
 #               run folder. ADB_PORT (default 6655): the bridge's port on 127.0.0.1
@@ -26,6 +27,8 @@ OUT=${OUT:-$here/out}; R=$OUT/$name; rm -rf "$R"; mkdir -p "$R"
 OVMF_CODE=${OVMF_CODE:-/usr/share/edk2/x64/OVMF_CODE.4m.fd}; OVMF_VARS=${OVMF_VARS:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}
 cp --reflink=auto "$BASE_STICK" "$R/stick.img"
 mcopy -o -i "$R/stick.img" "$kc" ::/anathema/xkc.bin
+# XBOOT: a loader under test, in place of the stick's BOOTX64.EFI
+if [ -n "${XBOOT:-}" ]; then mcopy -o -i "$R/stick.img" "$XBOOT" ::/EFI/BOOT/BOOTX64.EFI; fi
 printf '%s %s' "$(mtype -i "$BASE_STICK" ::/anathema/xargs.txt)" "$bootargs" > "$R/xargs.txt"
 mcopy -o -i "$R/stick.img" "$R/xargs.txt" ::/anathema/xargs.txt
 qemu-img create -q -f qcow2 -b "$(realpath "$BASE_TARGET")" -F qcow2 "$R/target.qcow2"
@@ -79,7 +82,7 @@ while kill -0 "$pid" 2>/dev/null; do
 done
 python3 -I "$here/qmp.py" "$R/qmp.sock" screendump "$R/shot-end.png" 2>/dev/null || true
 # (no record without a driver start that got as far as the Data volume: then no waiting for adb)
-if [ -n "$bpid" ] && grep -a -q "${PULL_IF:-state file ready}" "$R/serial.log" 2>/dev/null; then
+if [ -n "$bpid" ] && grep -a -q -E "${PULL_IF:-nvclean.*(state file|GPU|lit on|display|did not start)}" "$R/serial.log" 2>/dev/null; then
 	a=127.0.0.1:${ADB_PORT:-6655}
 	for _ in $(seq "${ADB_WAIT:-15}"); do
 		adb connect "$a" >/dev/null 2>&1 || true
@@ -92,6 +95,7 @@ fi
 python3 -I "$here/qmp.py" "$R/qmp.sock" quit 2>/dev/null || true
 for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
 kill -0 "$pid" 2>/dev/null && kill "$pid"
+mcopy -o -i "$R/stick.img" ::/anathema/boot.log "$R/boot.log" 2>/dev/null || true
 rm -f "$R/stick.img" "$R/target.qcow2" "$R/vars.fd" "$R/qmp.sock" "$R/qemu.pid" "$R/adb.sock"
 echo "ran $(( $(date +%s) - t0 )) s; results in $R"
 grep -a -E "nvclean|panic\(" "$R/serial.log" | head -60 || true
