@@ -1,0 +1,146 @@
+# nv-mock: a mock NVIDIA GPU for testing drivers' early paths
+
+`-device nv-mock` (`hw/display/nv-mock.c`) is a PCI Express function that looks like an NVIDIA card to a driver's
+probe, BAR mapping and chip checks, without a GPU behind it: no falcons, no GSP, no display engine. A driver that
+tries to boot the GPU fails, by design, and every register the model lacks is answered and traced as such, so a test
+shows what a driver expects that the model does not have.
+
+It was made to test NVClean (Anathema's clean-room display driver for macOS 27.3) without a card. The model is built
+from NVIDIA's own published material and real cards, never from the driver under test: see "Where the values come
+from". NVIDIA's own Linux driver is the oracle (`linux-oracle/`): it probes the mock as it probes a real card.
+
+    -device pcie-root-port,id=rp0,chassis=1,slot=0
+    -device nv-mock,bus=rp0,card=tu116,gop=nv-mock-gop.efi        # and -vga none: the card is the boot display
+
+## The device
+
+**Cards** (`card=`): `tu116` (GeForce GTX 1650, 10de:2188), `gb206` (GeForce RTX 5060 Ti, 10de:2d04, subsystem
+196e:1441), `gb203` (RTX PRO 4000 Blackwell, 10de:2c34, subsystem 10de:2052). Each sets the IDs, class 030000,
+revision a1, the chip ID registers, BAR sizes, video memory size, capabilities and the BAR0 register set of its family.
+`device-id`, `subsystem-vendor-id`, `subsystem-id`, `revision`, `bar0-size`, `bar1-size`, `bar3-size`, `vram-size`
+override them.
+
+**BARs**, as the real cards: BAR0 registers (32-bit; 16 MiB Turing, 64 MiB Blackwell), BAR1 video memory window
+(64-bit, prefetchable, 256 MiB by default, any power of two up to 64 GiB), BAR3 (64-bit, prefetchable, 32 MiB, plain
+storage), an I/O BAR of 128 bytes (not modelled: reads 0), and a 128 KiB expansion ROM when `gop=` is given.
+
+**Configuration space.** Blackwell cards: the RTX 5060 Ti's layout (PM 0x40, MSI 0x48 with 16 maskable 64-bit
+vectors, PCIe 0x60 Legacy Endpoint with FLR, MSI-X 0xb0 with 9 vectors, table and PBA in BAR0 at 0xb90000/0xba0000;
+extended: secondary PCIe 0x100, LTR 0x12c, resizable BAR 0x134, AER 0x1b8, serial number 0x2f4). The resizable BAR
+capability offers BAR1 sizes 64 MiB to 16 GiB (GB206; GB203 to 32 GiB) and really resizes BAR1 when a driver writes
+the control register. Turing: MSI 0x68, PCIe 0x78, MSI-X 0xc8 (6 vectors), VC 0x100, AER 0x420; no resizable BAR.
+Not modelled: SR-IOV, ARI, VF resizable BAR, the vendor-specific capabilities, physical layer 16/32 GT/s, lane
+margining, power budgeting. Link and device capability values are QEMU's.
+
+**Video memory** is sparse RAM of `vram-size` (16 GiB GB206, 24 GiB GB203, 4 GiB TU116): only the pages written cost
+host memory. **BAR1 is in physical mode** (BAR1 offset = video memory offset) whatever the BAR1 block register says:
+page tables (virtual mode) are not modelled.
+
+**BAR0 registers** (offsets, all 32-bit):
+
+| Offset | Register | Model |
+|---|---|---|
+| 0x000000 | NV_PMC_BOOT_0 | architecture, implementation and revision of the card (TU116 0x168000a1, GB206 0x1b6000a1, GB203 0x1b3000a1) |
+| 0x000004 | NV_PMC_BOOT_1 | 0 (a physical function, not virtual) |
+| 0x000a00 | NV_PMC_BOOT_42 | chip ID and revision (TU116 0x168a1000, GB206 0x1b6a1000, GB203 0x1b3a1000) |
+| 0x000100-0x000184 | NV_PMC_INTR(i), _EN(i), _EN_SET(i), _EN_CLEAR(i) (Turing) | nothing pending; set/clear change the enables |
+| 0x001100 | NV_PBUS_INTR_0 (Turing) | 0 |
+| 0x001700 | NV_PBUS_BAR0_WINDOW (Turing) | BASE 23:0, TARGET 25:24; reset 0 |
+| 0x001704 | NV_PBUS_BAR1_BLOCK (Turing) | PTR 27:0, TARGET 29:28, MODE 31; reset 0 (physical, video memory) |
+| 0x001714 | NV_PBUS_BAR2_BLOCK (Turing) | reset 0x40000000 |
+| 0x021c04 | NV_FUSE_STATUS_OPT_DISPLAY (Turing) | 0: display enabled |
+| 0x088000-0x088fff | NV_PCFG (Turing) | the configuration space itself |
+| 0x092000-0x092fff | NV_EP_PCFGM (Blackwell) | the configuration space itself |
+| 0x100c10 | NV_PFB_NISO_FLUSH_SYSMEM_ADDR (Turing) | read/write, reset 0 |
+| 0x10f100 | NV_XAL_EP_ZB_INTR_0 (Blackwell) | 0 |
+| 0x10fd40 | NV_XAL_EP_ZB_BAR0_WINDOW (Blackwell) | BASE 22:0 (always video memory); reset 0 |
+| 0x300000-0x3fffff | NV_PROM_DATA (Turing) | the expansion ROM's bytes (0xff without `gop=`) |
+| 0x700000-0x7fffff | NV_PRAMIN | video memory at the window's base (`BASE << 16`) + offset |
+| 0x82074c | NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS (Blackwell) | 1 (production part) |
+| 0x820c04 | NV_FUSE_ZB_STATUS_OPT_DISPLAY (Blackwell) | 0: display enabled |
+| 0xad00bc | NV_THERM_I2CS_SCRATCH (Blackwell) | 0xff: the card's FSP finished booting |
+| 0xb80f40 / f48 / f50 | NV_VIRTUAL_FUNCTION_PRIV_BAR1_BLOCK / BAR2_BLOCK / BIND_STATUS (Turing) | as 0x1704/0x1714 (two separate registers); binds complete at once, BIND_STATUS reads 0 |
+| 0xb80f60 / f64 / f70 / f74 | NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR1/BAR2_BLOCK_LOW/HIGH_ADDR (Blackwell) | LOW: MODE 9, TARGET 11:10, PTR 31:12, PENDING/OUTSTANDING 1:0 read 0 |
+| 0xb81000-0xb8161f | NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_* | storage; nothing ever pends |
+| 0xb83080-0xb83094 | NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_ADDR_LO/HI, INST_LO/HI, INFO, STATUS | 0 (no fault is ever raised); STATUS bits 7:0 and 31 write-1-to-clear |
+| 0xb90000 / 0xba0000 | MSI-X table / PBA | QEMU's MSI-X |
+| anything else | | reads **0xbadf1100** (a PRI decode error, which NVIDIA's driver recognises), writes are dropped; both traced as UNMODELLED |
+
+On Blackwell the Turing-only addresses (0x1700, 0x1704, 0x1714, 0xb80f40, 0xb80f48, 0xb80f50) are answered as
+unmodelled: NVIDIA's GB20x code uses the Blackwell registers above instead. Whether real GB20x silicon returns a PRI
+error there is an assumption until a register trace of a real card confirms it.
+
+`regs="OFF=VAL[/WMASK][:NAME];..."` and `regs-file=FILE` (same syntax, one per line) add registers or change reset
+values, e.g. from a real card's trace (`trace-check.py regs`). `unmodelled-value=` changes 0xbadf1100.
+
+**The boot display.** With `gop=nv-mock-gop.efi` (`gop/`, built with clang and lld-link) the expansion ROM carries an
+EFI graphics output driver, as a card's VBIOS does: the firmware's console and an OS loader's boot screen are in BAR1
+at offset 0 (video memory 0), 32 bits per pixel, `xres` x `yres` (default 1920x1080). QEMU shows video memory from
+offset 0 as the device's console. The ROM also carries an EDID (QEMU's generated EDID, monitor "NV-MOCK"), which the
+GOP publishes as EFI EDID Discovered/Active. The mock has no display engine: nothing a driver writes to BAR0 changes
+what is shown. `scanout=OFFSET,WIDTH,HEIGHT,PITCH` (also at run time with `qom-set`) shows another part of video
+memory, for a test that knows where a driver put its surface.
+
+**Fault injection.**
+- `bar1-drop-from=OFFSET`: CPU writes to BAR1 at or beyond OFFSET never reach video memory (reads return what is
+  there): the "lost writes far into a large BAR1" seen on one PC. Each dropped write is traced
+  (`nv_mock_bar1_write_dropped`).
+- `bar0-read-delay-us=N`: every BAR0 read takes N microseconds (a slow register bus), to make a driver's start long
+  enough for its time limits to fire or for a panic to be injected during it.
+- From the test side: a machine check (`mce` in QEMU's monitor) panics the guest at a chosen moment.
+
+**Tracing.** `-trace "nv_mock_*,file=F"`: configuration reads and writes, BAR placement changes, every BAR0 access
+with the register's name (or UNMODELLED), PRAMIN accesses with the video memory address, BAR1/BAR2 binds, ROM
+creation, resizes, scanout changes. BAR1 accesses below `bar1-drop-from` go straight to RAM and are not traced;
+`bar1-trace=on` traps and traces all of BAR1 (slow).
+
+## Where the values come from
+
+NVIDIA's open-gpu-kernel-modules (620.70.06 and 620.85.02, dual MIT/GPL-2.0, read under MIT): the README's device
+table (IDs), `src/common/inc/swref/published` (register offsets, fields, reset values: nv_ref.h, tu102/gm107
+dev_bus, dev_vm, dev_pmc, dev_fb, dev_fuse, dev_nv_xve, dev_ext_devices, dev_ram; gh100/gb100/gb202 dev_vm,
+dev_nv_xal_ep_zb, dev_xtl_ep_pri, dev_fuse(_zb), dev_therm(_addendum), hwproject) and the generated HAL tables (which
+functions GB20x uses). The RTX 5060 Ti's configuration space (`lspci -vvvxxxx`, read only) and `nvidia-smi` for its
+memory size. Assumptions are marked: TU116 BAR sizes and PM/MSI details (no dump of a GTX 1650 yet), everything about
+the GB203 beyond its IDs, the FSP-booted scratch value, the GSP debug fuse of a retail card. A register trace of
+NVIDIA's driver on a real card (Linux mmiotrace) can be checked against the model with `trace-check.py compare`, and
+its first values turned into `regs-file=` with `trace-check.py regs`.
+
+## The oracle: NVIDIA's Linux driver against the mock
+
+`linux-oracle/build.sh` packs the host's kernel and NVIDIA open module (and its GSP firmware) with busybox into an
+initramfs; `run.sh NAME PROPERTIES` boots it against the mock and records the console and the trace.
+
+## macOS harness
+
+`macos/`: `mkkc.sh` links a kernel collection like an Anathema stick's plus extra kexts (NVClean), `run.sh` boots an
+installed 27.3 disk once (copy-on-write) with nv-mock as the only display, records the kernel log, the trace and
+screenshots, and can inject a machine check; `tests.sh` runs the NVClean matrix; `summarize.py` prints what the driver
+decided and what it did to the device.
+
+## Results (2026-12-18)
+
+**NVIDIA's driver** (open module 620.85.02 on Linux 7.3.7) on the mock: it probes TU116 and GB206 as real cards
+("GeForce GTX 1650" in /proc/driver/nvidia), accepts them as supported, asks for the right GSP firmware family
+(tu10x / ga10x), and enters RmInitAdapter. Up to there it reads only modelled registers, except
+NV_PBUS_SW_SCRATCH(30) (0x1478, written by a real card's VBIOS). It then stops where a mock must: TU116 at the VBIOS
+(no FWSEC image in the ROM), GB206 at the FSP (no FSP answers), both "RmInitAdapter: Cannot initialize GSP firmware
+RM". With `NVreg_EnableResizableBar=1` it resizes the GB206's BAR1 from 256 MiB to 16 GiB through the capability, and
+Linux maps it at 0x400000000.
+
+**NVClean** (build 8487728b4d03) in macOS 27.3 (26C62), with the mock as the only display:
+
+| Test | Device | What NVClean did |
+|---|---|---|
+| family | tu116 (2188), 1f82 | takes the card; BARs checked against _CRS and MCFG; GPU start; RM fails (no VBIOS); failure path; boot screen kept |
+| family | gb206 (2d04), gb203 (2c34), 2204 | "is not a Turing GPU: not taking it"; no BAR0 access at all |
+| BAR placement | firmware above 4 GiB | macOS moves BAR1/BAR3 below 4 GiB and the console with them; NVClean reads the moved BARs from config space and IOKit alike and uses them |
+| BAR1 2 GiB to 32 GiB | tu116, gb206 16 GiB | macOS's PCI configurator writes BAR1's upper half with values like 0xf2000000 (BAR1 at 0xf200000000000000, outside the CPU's address space); NVClean: "BAR1 has no address assigned: leaving the card to the firmware framebuffer" |
+| BAR1 left virtual | regs: 0xb80f40, 0x1704 = 0x80000000 | after the failed start NVClean writes both back to 0 (physical, video memory) |
+| time limit | bar0-read-delay-us=10000, nvc_timeout=10 | the limit fires at 10 s ("back to the boot screen"), RM comes back failed 22 s in, the late start undoes itself |
+| panic during start | machine check | NVClean's panic screen on the boot screen: BAR1 mode registers, "boot screen write reaches its video memory: yes" (checked through PRAMIN), the panic log, restart held 60 s |
+| nvc=0 | | driver off, BAR0 untouched |
+| lost writes | bar1-drop-from=4 MiB | firmware, console and NVClean's screen clear lose 6.2 million writes beyond 4 MiB; nothing in the start notices (its BAR1 test needs RM) |
+
+Not reachable on the mock without a test hook in NVClean: the BAR1 test after the GPU start (and so the large-BAR1
+detection), `nvc_gsponly`, the display start, `nvc_stop`/`nvc_pause` and the hand-over.

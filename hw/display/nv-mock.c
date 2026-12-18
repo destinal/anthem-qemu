@@ -61,6 +61,8 @@ typedef struct NvMockCard {
     uint8_t msi_vectors;
     bool msi_maskable;
     unsigned msix_vectors;
+    /* the PCI Express capability's device, device 2 and link capabilities as the real card has them (0: QEMU's) */
+    uint32_t devcap, devcap2, lnkcap;
 } NvMockCard;
 
 static const NvMockCard nv_mock_cards[] = {
@@ -72,10 +74,12 @@ static const NvMockCard nv_mock_cards[] = {
       0x60, 0x68, 0x78, 0xc8, 1, false, 6 },
     /* RTX 5060 Ti (GB206): IDs, BAR sizes, ReBAR sizes and MSI-X count from a real card's config space */
     { "gb206", FAM_BLACKWELL, 0x2d04, 0x196e, 0x1441, 0xa1, 0x1b6,
-      64 * MiB, 256 * MiB, 32 * MiB, 16 * GiB, 0x0007fc00, 0x40, 0x48, 0x60, 0xb0, 16, true, 9 },
+      64 * MiB, 256 * MiB, 32 * MiB, 16 * GiB, 0x0007fc00, 0x40, 0x48, 0x60, 0xb0, 16, true, 9,
+      0x112c8e21, 0x00070993, 0x00457905 },
     /* RTX PRO 4000 Blackwell (GB203): 2C34 10DE:2052 from ogkm README; the rest assumed as GB206 until dumped */
     { "gb203", FAM_BLACKWELL, 0x2c34, 0x10de, 0x2052, 0xa1, 0x1b3,
-      64 * MiB, 256 * MiB, 32 * MiB, 24 * GiB, 0x000ffc00, 0x40, 0x48, 0x60, 0xb0, 16, true, 9 },
+      64 * MiB, 256 * MiB, 32 * MiB, 24 * GiB, 0x000ffc00, 0x40, 0x48, 0x60, 0xb0, 16, true, 9,
+      0x112c8e21, 0x00070993, 0x00457905 },
 };
 
 /* ---- BAR0 registers ----------------------------------------------------------------------------------------------
@@ -198,7 +202,7 @@ typedef struct QEMU_PACKED NvMockGopInfo {
     uint8_t edid[256];
 } NvMockGopInfo;
 
-#define MAX_EXTRA_REGS 256
+#define MAX_EXTRA_REGS 4096
 
 struct NvMockState {
     PCIDevice parent_obj;
@@ -210,8 +214,10 @@ struct NvMockState {
     uint64_t bar1_drop_from;
     bool bar1_trace;
     uint32_t unimpl_value;
+    uint32_t read_delay_us;
     char *gop_file;
     char *regs_spec;
+    char *regs_file;
     qemu_edid_info edid_info;
     bool enable_edid;
 
@@ -372,13 +378,13 @@ static bool range_write(NvMockState *s, hwaddr addr, unsigned size, uint64_t v)
     return true;
 }
 
-/* regs="OFF=VAL[/WMASK][:NAME],...": registers the table lacks, or other reset values (e.g. from a real card's
- * trace). Without /WMASK a register is read-only. */
+/* regs="OFF=VAL[/WMASK][:NAME];...": registers the table lacks, or other reset values (e.g. from a real card's
+ * trace). Without /WMASK a new register is read-only and a known one keeps its writable bits. */
 static bool regs_parse(NvMockState *s, const char *spec, Error **errp)
 {
-    g_auto(GStrv) items = g_strsplit(spec, ",", -1);
+    g_auto(GStrv) items = g_strsplit_set(spec, ",;", -1);     /* ";" on a -device line, where "," separates properties */
     for (char **it = items; *it; it++) {
-        uint64_t off, val, wmask = 0;
+        uint64_t off, val, wmask = UINT64_MAX;
         const char *p = *it, *end;
         const char *name = NULL;
         char *colon;
@@ -402,11 +408,18 @@ static bool regs_parse(NvMockState *s, const char *spec, Error **errp)
         }
         int i = reg_index(s, off);
         if (i < 0) {
+            /* insert in order: the file is searched by bisection */
+            unsigned at = 0;
             if (s->nregs >= ARRAY_SIZE(s->reg)) {
                 error_setg(errp, "nv-mock: regs: more than %d registers", MAX_EXTRA_REGS);
                 return false;
             }
-            i = s->nregs++;
+            while (at < s->nregs && s->reg[at].off < off) {
+                at++;
+            }
+            memmove(&s->reg[at + 1], &s->reg[at], (s->nregs - at) * sizeof(s->reg[0]));
+            s->nregs++;
+            i = at;
             s->reg[i] = (NvMockReg){ (uint32_t)off, 0, 0, 0, R_PLAIN, 0, name ? name : "regs=" };
         }
         /* a given value replaces the computed one: R_BOOT* become plain registers */
@@ -414,11 +427,12 @@ static bool regs_parse(NvMockState *s, const char *spec, Error **errp)
             s->reg[i].kind = R_PLAIN;
         }
         s->reg[i].reset = (uint32_t)val;
-        s->reg[i].wmask = (uint32_t)wmask;
+        if (wmask != UINT64_MAX) {
+            s->reg[i].wmask = (uint32_t)wmask;
+        }
         if (name) {
             s->reg[i].name = name;
         }
-        qsort(s->reg, s->nregs, sizeof(s->reg[0]), reg_cmp);
     }
     return true;
 }
@@ -463,6 +477,10 @@ static uint64_t nv_mock_bar0_read(void *opaque, hwaddr addr, unsigned size)
     uint64_t v;
     int i;
 
+    if (s->read_delay_us) {
+        /* fault injection: a slow register bus, so that a driver's start takes long (its time limits fire) */
+        g_usleep(s->read_delay_us);
+    }
     if (addr >= NV_PRAMIN_BASE && addr < NV_PRAMIN_BASE + NV_PRAMIN_SIZE) {
         unsigned target;
         uint64_t fb = window_base(s, &target) + (addr - NV_PRAMIN_BASE);
@@ -889,6 +907,17 @@ static void nv_mock_realize(PCIDevice *d, Error **errp)
         }
     }
     qsort(s->reg, s->nregs, sizeof(s->reg[0]), reg_cmp);
+    if (s->regs_file) {
+        g_autofree char *text = NULL;
+        if (!g_file_get_contents(s->regs_file, &text, NULL, NULL)) {
+            error_setg(errp, "nv-mock: regs-file=%s cannot be read", s->regs_file);
+            return;
+        }
+        g_strdelimit(text, "\n\r\t ", ',');
+        if (!regs_parse(s, text, errp)) {
+            return;
+        }
+    }
     if (s->regs_spec && !regs_parse(s, s->regs_spec, errp)) {
         return;
     }
@@ -954,6 +983,11 @@ static void nv_mock_realize(PCIDevice *d, Error **errp)
         return;
     }
     pcie_cap_flr_init(d);
+    if (c->devcap) {
+        pci_set_long(cfg + c->pcie_pos + PCI_EXP_DEVCAP, c->devcap);
+        pci_set_long(cfg + c->pcie_pos + PCI_EXP_DEVCAP2, c->devcap2);
+        pci_set_long(cfg + c->pcie_pos + PCI_EXP_LNKCAP, c->lnkcap);
+    }
     if (msix_init(d, c->msix_vectors, &s->bar0, 0, NV_MSIX_TABLE, &s->bar0, 0, NV_MSIX_PBA, c->msix_pos, errp) < 0) {
         return;
     }
@@ -1055,8 +1089,10 @@ static const Property nv_mock_properties[] = {
     DEFINE_PROP_SIZE("bar1-drop-from", NvMockState, bar1_drop_from, 0),
     DEFINE_PROP_BOOL("bar1-trace", NvMockState, bar1_trace, false),
     DEFINE_PROP_UINT32("unmodelled-value", NvMockState, unimpl_value, NV_PRI_DECODE),
+    DEFINE_PROP_UINT32("bar0-read-delay-us", NvMockState, read_delay_us, 0),
     DEFINE_PROP_STRING("gop", NvMockState, gop_file),
     DEFINE_PROP_STRING("regs", NvMockState, regs_spec),
+    DEFINE_PROP_STRING("regs-file", NvMockState, regs_file),
     DEFINE_PROP_BOOL("edid", NvMockState, enable_edid, true),
     DEFINE_EDID_PROPERTIES(NvMockState, edid_info),
 };
