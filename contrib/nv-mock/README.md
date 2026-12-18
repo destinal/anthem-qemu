@@ -14,8 +14,10 @@ from". NVIDIA's own Linux driver is the oracle (`linux-oracle/`): it probes the 
 
 ## The device
 
-**Cards** (`card=`): `tu116` (GeForce GTX 1650, 10de:2188), `gb206` (GeForce RTX 5060 Ti, 10de:2d04, subsystem
-196e:1441), `gb203` (RTX PRO 4000 Blackwell, 10de:2c34, subsystem 10de:2052). Each sets the IDs, class 030000,
+**Cards** (`card=`): `tu116` (GeForce GTX 1650, 10de:2188), `ga102` (RTX 3090, 2204), `ga104` (RTX 3070, 2484),
+`ga106` (RTX 3060, 2503), `ad102` (RTX 4090, 2684), `ad104` (RTX 4070 Ti, 2782), `ad106` (RTX 4060 Ti, 2803), `ad107`
+(RTX 4060, 2882), `gb206` (GeForce RTX 5060 Ti, 10de:2d04, subsystem 196e:1441), `gb203` (RTX PRO 4000 Blackwell,
+10de:2c34, subsystem 10de:2052). Each sets the IDs, class 030000,
 revision a1, the chip ID registers, BAR sizes, video memory size, capabilities and the BAR0 register set of its family.
 `device-id`, `subsystem-vendor-id`, `subsystem-id`, `revision`, `bar0-size`, `bar1-size`, `bar3-size`, `vram-size`
 override them.
@@ -172,3 +174,51 @@ follows the surface the driver logs (`SCANOUT_FROM_LOG=1`).
 | gb206 fail / hang at start and bar1test | labelled "injected failure/hang at stage X"; hangs end at the 10 s limit; `result failed` |
 | gb206 nvc_stop=1 | stops after step 1; "at least 12408 bytes of stack never used" (was 0) |
 | gb206, firmware BAR1 16 GiB, `XBOOT=` the resizable-BAR-shrinking loader | loader: "BAR1 16 GiB -> 256 MiB at 0x800000000"; macOS moves the 256 MiB BAR1 to 0x90000000; NVClean takes it, 10 of 10 offsets, lit. A reset after it (QEMU system_reset) brings BAR1 back to 16 GiB (the mock now resets its resizable BAR control with the function, as the card does), the loader shrinks it again, the second boot lights too |
+
+## More scenarios (tests-ext.sh), NVClean 3c21c27 (build of PR #334), 2026-12-18
+
+New device properties, and where their behaviour comes from:
+
+- **Ampere and Ada cards** (`ga102 ga104 ga106 ad102 ad104 ad106 ad107`): IDs from ogkm's README table; BOOT_0/42 from
+  ctrl2080mc.h (ARCHITECTURE_GA100 0x17, AD100 0x19; IMPLEMENTATION GA102 2, GA104 4, GA106 6, AD102 2, AD104 4, AD106
+  6, AD107 7) with revision a1, e.g. GA102 0x172000a1 / 0x172a1000. They keep the Turing register set: the generated
+  HAL tables give them the GM107 BAR0 window and the TU102 BAR1 bind; ga102/ad102 dev_nv_pcfg_xve_regmap.h put their
+  configuration mirror at 0x88000. Their own: NV_FUSE_STATUS_OPT_DISPLAY at 0x820c04 (ga100 dev_fuse.h) and
+  NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI 0x100c40 (ga100 dev_fb.h). Assumptions until real dumps: the configuration layout
+  (Turing's offsets, consistent with the regmaps' valid-register maps), the extended capabilities (as the 5060 Ti),
+  BAR sizes, video memory (public specifications) and resizable BAR sizes (up to the memory size).
+  Also new for every Turing-register card: NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK 0x118128 (readable) and
+  GROUP_05(0) 0x118234 GFW_BOOT = 0xff COMPLETED (tu102/ga102 dev_gc6_island.h/_addendum.h): a powered-on card's VBIOS
+  has finished; NVIDIA's driver waits on it. NVIDIA's driver on the GA102 and AD104 mocks: "GeForce RTX 4070 Ti",
+  stops at the VBIOS (GSP), and before that reads nothing unmodelled but SW_SCRATCH 0x1478.
+- **`fallen=on`** (also `qom-set` at run time): the card falls off the bus. Configuration reads return all-ones,
+  BAR reads all-ones, writes are lost, MSI-X goes with it (what a surprise-removed PCIe function does).
+- **AER**: QEMU's own `pcie_aer_inject_error ID ERROR` on the card's AER capability.
+- **`bar-stuck-zero=MASK`**: the BARs in MASK (bit = BAR index) never take an address (sizing still works): what the
+  firmware leaving a BAR unassigned looks like, and the OS cannot fix it either.
+- **`bar0-size`** down to 1 MiB (no MSI-X capability when the table no longer fits).
+- **No expansion ROM**: leave out `gop=`.
+- **Displays**: `edid-preset=1080p60|1440p144|4k60` sets the EDID and the boot mode; `connector=dp|hdmi|dvi` sets the
+  EDID's digital interface (byte 0x14, EDID 1.4); `edid=off` is no monitor; `monitor=none|PRESET` (`qom-set` at run
+  time) unplugs, plugs or changes the monitor. Without a display engine only the EDID changes.
+
+| Test | What NVClean did |
+|---|---|
+| two cards: TU116 (boot display) + GB206 with its own GOP | took the TU116 (lit, `result ok`), refused the GB206: "boot screen is not in this card's BAR1" |
+| two cards: GB206 boot display + GB206 without ROM | took the first, refused the second |
+| std VGA boot display + GB206; virtio-gpu boot display + TU116; std VGA + AD107 without ROM or EDID (laptop-like) | refused the NVIDIA card each time, boot display left alone. With virtio-gpu (a GOP without a linear framebuffer) the refusal prints garbage: "boot screen (0xffffffa034e78db0, 10426176 bpp)" |
+| card falls off the bus after probe, before the GPU start | NVIDIA's own check: "has fallen off the bus and is not responding"; supported-device check fails; `result failed` |
+| falls off during rm_init_adapter (slow registers) | RM fails; BAR1 restore sees 0xffffffff "the GPU does not answer; left alone"; the screen clear then writes 8.4 million bytes to the dead card |
+| falls off during the nvc_mock BAR1 test | offsets from 4M read 0xffffffff (BAR1 and PRAMIN); display not started; the undo's screen clear runs past the 100 s time limit in the mock (every write to a dead card traps); no panic, `result failed` |
+| AER non-fatal (UNSUP) and fatal (MALF_TLP) during the start | no effect anywhere: macOS logs nothing (its AER handling is off with this boot line), NVClean lights, `result ok` |
+| BAR0 reads 300 ms each, nvc_timeout=10 | time limit at 10 s, late start not used, `result failed` |
+| BAR1 stuck at 0 (std VGA boot display) | "BAR1 reads as address 0 … IOKit says 0x80000000": refused |
+| BAR0 stuck at 0 | "BAR0 reads as address 0": refused |
+| BAR0 only 8 MiB (no MSI-X), nvc_mock | everything NVClean's mock path touches is below 8 MiB: lit, MSI |
+| no ROM and no other display | "boot screen (0xfffffff317b90db0, 10426176 bpp) is not in this card's BAR1": refused, garbage values again |
+| GA102, GA106, AD102, AD107 by default | "is Ampere/Ada … boot with nvc_untested=1 to try it": refused |
+| the same with nvc_untested=1 nvc_mock=1 | 10 of 10 offsets, lit, `result ok` (the record names no family for them) |
+| GA102, AD107 with nvc_untested=1 (RM path) | stopped for the missing gsp_ga10x/ucodes_ga10x files, boot screen kept |
+| EDID 4K60 DP, 1440p144 HDMI, 1080p60 DP | boot mode followed: surfaces 3840x2160 pitch 15360 at BAR1+0x1fb0000, 2560x1440 pitch 10240 at +0xe10000, 1920x1080; all lit |
+| no monitor (no EDID) | lit 1920x1080 anyway: the mock path never reads an EDID |
+| hot-plug after lit: monitor changed to 4K60, or unplugged | no reaction (nothing in NVClean watches for it; the mock has no display engine to raise one) |

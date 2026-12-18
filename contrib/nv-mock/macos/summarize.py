@@ -5,7 +5,7 @@ import collections, os, re, sys
 
 KEY = re.compile(r'nvclean [0-9.]+: (10de:|BAR[013] |the boot screen|showing|not taking|not a Turing|built for|off \(|'
                  r'GPU (up|not started)|stage failed|BAR1 block|time limit|interrupts|RM does not|state file|'
-                 r'.*FAILED|.*refused|.*panic)', re.I)
+                 r'.*FAILED|.*refused|.*panic|.*untested|.*no address|.*address 0|.*not in this card|.*does not answer|.*0xffffffff|.*not usable)', re.I)
 record = '--record' in sys.argv
 REC = re.compile(r'^(build|result|stage) |mock BAR1 test:|mock BAR1 \+0x[0-9a-f]+: FAILED|display: (mock surface|lit|not started|mock:|surface at|stopped|mode set failed|undoing)|'
                  r'nvc_mock_(fail|hang)|nvc_stop: stopping|time limit|came back after|display steps: \d+ taken|BAR1 block 0x.* was|PMC_BOOT_42.*(Turing|Blackwell)|firmware.*(not found|missing)')
@@ -32,7 +32,11 @@ for run in [a for a in sys.argv[1:] if a != '--record']:
             print('   (no record fetched)')
         else:
             seen2 = set()
-            for line in open(st, errors='replace').read().split('\ntrace:')[0].splitlines():
+            text = open(st, errors='replace').read()
+            errs = text.split('\nerrors:', 1)[1].split('\ntrace:')[0].strip().splitlines()[:6] if '\nerrors:' in text else []
+            for line in errs:
+                print('   err:', re.sub(r'^\s*[0-9.]+ ', '', line).strip()[:170])
+            for line in text.split('\ntrace:')[0].split('\nerrors:')[0].splitlines():
                 l = re.sub(r'^\s*[0-9.]+ ', '', line).strip()
                 if REC.search(l) and l not in seen2:
                     seen2.add(l); print('   rec:', l[:170])

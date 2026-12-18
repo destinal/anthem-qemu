@@ -255,3 +255,7 @@ nv_mock_scanout(uint64_t off, uint32_t w, uint32_t h, uint32_t pitch) "fb 0x%"PR
 nv_mock_rom(const char *file, uint64_t len, uint64_t size) "GOP driver %s (%"PRIu64" bytes) in a 0x%"PRIx64" byte ROM"
 nv_mock_bar0_range_read(uint64_t addr, unsigned size, uint64_t val, const char *name) "0x%06"PRIx64"/%u -> 0x%08"PRIx64" %s"
 nv_mock_bar0_range_write(uint64_t addr, unsigned size, uint64_t val, const char *name) "0x%06"PRIx64"/%u <- 0x%08"PRIx64" %s"
+nv_mock_fallen(bool fallen) "off the bus: %d"
+nv_mock_fallen_access(const char *what, uint64_t addr) "%s 0x%"PRIx64" while off the bus (all-ones)"
+nv_mock_bar_stuck_zero(int bar) "BAR register %d kept at address 0"
+nv_mock_monitor(const char *value) "monitor now %s"

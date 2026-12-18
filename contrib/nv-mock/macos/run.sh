@@ -2,7 +2,7 @@
 # run.sh NAME KC "NV-MOCK PROPERTIES" ["EXTRA BOOT ARGS"]: boots an Anathema 27.3 disk once with the given kernel
 # collection and nv-mock as the only display (its GOP driver in the ROM), headless, and records what happened.
 #   QEMU        qemu-system-x86_64 with nv-mock (required)
-#   GOP         nv-mock-gop.efi (required: macOS's boot screen must be the card's, in its BAR1)
+#   GOP         nv-mock-gop.efi (the card's boot screen in its BAR1, as a VBIOS GOP makes it); empty: no ROM
 #   BASE_STICK  an Anathema stick image (its xargs.txt is the base of the boot line)                       (required)
 #   BASE_TARGET the installed system disk (qcow2); the run writes to an overlay of it, deleted afterwards  (required)
 #   OVMF_CODE, OVMF_VARS  (default /usr/share/edk2/x64/OVMF_{CODE,VARS}.4m.fd)
@@ -22,7 +22,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 name=$1 kc=$2 props=$3 bootargs=${4:-}   # props "": no nv-mock (QEMU_EXTRA gives another display)
-: "${QEMU:?}" "${GOP:?}" "${BASE_STICK:?}" "${BASE_TARGET:?}"
+: "${QEMU:?}" "${BASE_STICK:?}" "${BASE_TARGET:?}"
 OUT=${OUT:-$here/out}; R=$OUT/$name; rm -rf "$R"; mkdir -p "$R"
 OVMF_CODE=${OVMF_CODE:-/usr/share/edk2/x64/OVMF_CODE.4m.fd}; OVMF_VARS=${OVMF_VARS:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}
 cp --reflink=auto "$BASE_STICK" "$R/stick.img"
@@ -42,7 +42,7 @@ fi
 	-m "${MEM:-3G}" -smp "${SMP:-2}" -vga none -display none -daemonize -pidfile "$R/qemu.pid" \
 	-serial "file:$R/serial.log" -qmp "unix:$R/qmp.sock,server=on,wait=off" \
 	-drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" -drive "if=pflash,format=raw,file=$R/vars.fd" \
-	-device pcie-root-port,id=rp0,chassis=1,slot=0 ${props:+-device "nv-mock,id=gpu,bus=rp0,gop=$GOP,$props"} \
+	-device pcie-root-port,id=rp0,chassis=1,slot=0 ${props:+-device "nv-mock,id=gpu,bus=rp0,${GOP:+gop=$GOP,}$props"} \
 	-device qemu-xhci,id=xhci -drive "file=$R/stick.img,format=raw,if=none,id=stick" \
 	-device usb-storage,bus=xhci.0,port=1,drive=stick,bootindex=0 \
 	-drive "file=$R/target.qcow2,format=qcow2,if=none,id=target" -device nvme,serial=nvmock,drive=target \
