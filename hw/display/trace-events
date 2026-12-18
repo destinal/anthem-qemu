@@ -227,3 +227,31 @@ apple_gfx_iosfc_unmap_memory(void *a, void *b, void *c, void *d, void *e, void *
 apple_gfx_iosfc_unmap_memory_region(void* mem, void *region) "unmapping @ %p from memory region %p"
 apple_gfx_iosfc_raise_irq(uint32_t vector) "vector=0x%x"
 
+
+# nv-mock.c
+nv_mock_realize(const char *card, uint32_t device, uint64_t bar0, uint64_t bar1, uint64_t bar3, uint64_t vram, uint64_t drop, unsigned nregs) "card %s device 0x%04x bar0 0x%"PRIx64" bar1 0x%"PRIx64" bar3 0x%"PRIx64" vram 0x%"PRIx64" bar1-drop-from 0x%"PRIx64" regs %u"
+nv_mock_reset(void) ""
+nv_mock_cfg_read(uint32_t addr, int len, uint32_t val) "0x%03x/%d -> 0x%x"
+nv_mock_cfg_write(uint32_t addr, int len, uint32_t val) "0x%03x/%d <- 0x%x"
+nv_mock_bar_map(int bar, uint64_t addr, uint64_t size) "region %d at 0x%"PRIx64" size 0x%"PRIx64
+nv_mock_rebar_resize(uint64_t from, uint64_t to) "BAR1 0x%"PRIx64" -> 0x%"PRIx64
+nv_mock_rebar_unsupported(unsigned idx) "BAR1 size index %u not in the capability: ignored"
+nv_mock_bar0_read(uint64_t addr, unsigned size, uint64_t val, const char *name) "0x%06"PRIx64"/%u -> 0x%08"PRIx64" %s"
+nv_mock_bar0_write(uint64_t addr, unsigned size, uint64_t val, const char *name, uint32_t old, uint32_t now) "0x%06"PRIx64"/%u <- 0x%08"PRIx64" %s (0x%08x -> 0x%08x)"
+nv_mock_bar0_unmodelled_read(uint64_t addr, unsigned size, uint32_t val) "0x%06"PRIx64"/%u -> 0x%08x UNMODELLED"
+nv_mock_bar0_unmodelled_write(uint64_t addr, unsigned size, uint64_t val) "0x%06"PRIx64"/%u <- 0x%08"PRIx64" UNMODELLED"
+nv_mock_pramin_read(uint64_t addr, uint64_t fb, unsigned target, unsigned size, uint64_t val) "0x%06"PRIx64" fb 0x%"PRIx64" target %u /%u -> 0x%"PRIx64
+nv_mock_pramin_write(uint64_t addr, uint64_t fb, unsigned target, unsigned size, uint64_t val) "0x%06"PRIx64" fb 0x%"PRIx64" target %u /%u <- 0x%"PRIx64
+nv_mock_pramin_window(uint64_t base, unsigned target) "window at fb 0x%"PRIx64" target %u"
+nv_mock_bar_bind(int bar, uint32_t val, const char *mode) "BAR%d block 0x%08x: %s"
+nv_mock_bar1_read(uint64_t off, unsigned size, uint64_t val) "0x%"PRIx64"/%u -> 0x%"PRIx64
+nv_mock_bar1_write(uint64_t off, unsigned size, uint64_t val) "0x%"PRIx64"/%u <- 0x%"PRIx64
+nv_mock_bar1_write_dropped(uint64_t off, unsigned size, uint64_t val) "0x%"PRIx64"/%u <- 0x%"PRIx64" DROPPED"
+nv_mock_bar3_read(uint64_t off, unsigned size, uint64_t val) "0x%"PRIx64"/%u -> 0x%"PRIx64
+nv_mock_bar3_write(uint64_t off, unsigned size, uint64_t val) "0x%"PRIx64"/%u <- 0x%"PRIx64
+nv_mock_io_read(uint64_t addr, unsigned size) "I/O 0x%"PRIx64"/%u (not modelled, reads 0)"
+nv_mock_io_write(uint64_t addr, unsigned size, uint64_t val) "I/O 0x%"PRIx64"/%u <- 0x%"PRIx64" (not modelled)"
+nv_mock_scanout(uint64_t off, uint32_t w, uint32_t h, uint32_t pitch) "fb 0x%"PRIx64" %ux%u pitch %u"
+nv_mock_rom(const char *file, uint64_t len, uint64_t size) "GOP driver %s (%"PRIu64" bytes) in a 0x%"PRIx64" byte ROM"
+nv_mock_bar0_range_read(uint64_t addr, unsigned size, uint64_t val, const char *name) "0x%06"PRIx64"/%u -> 0x%08"PRIx64" %s"
+nv_mock_bar0_range_write(uint64_t addr, unsigned size, uint64_t val, const char *name) "0x%06"PRIx64"/%u <- 0x%08"PRIx64" %s"

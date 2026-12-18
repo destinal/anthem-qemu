@@ -1,0 +1,1101 @@
+/*
+ * nv-mock: a mock NVIDIA GPU for testing guest drivers' early paths (PCI probe, BAR mapping, chip ID checks,
+ * failure paths) without a card.
+ *
+ * It is not a GPU. It models the PCI function as real cards present it (IDs, BARs, capabilities, resizable BAR1),
+ * a small set of BAR0 registers whose layout and reset values come from NVIDIA's open-gpu-kernel-modules headers
+ * (dual MIT/GPL-2.0, used under MIT), video memory seen through BAR1 (physical mode) and BAR0's PRAMIN window, a
+ * console showing the boot framebuffer at video memory offset 0, and an optional UEFI GOP driver in the expansion ROM
+ * (contrib/nv-mock/gop) as a card's VBIOS would carry. No falcon, no GSP, no display engine: a driver that tries to
+ * boot the GPU fails, by design. Every register it does not model reads as a PRI decode error (0xbadf1100) and is
+ * traced as unmodelled, so a test sees what a driver expects that the model lacks.
+ *
+ * Fault injection: bar1-drop-from=OFFSET drops CPU writes to BAR1 at or beyond OFFSET (they never reach video
+ * memory; reads return what is there), the "lost writes far into a large BAR1" seen on one PC.
+ *
+ * Every guest access goes to trace events (nv_mock_*), BAR1 too when bar1-trace=on (slow: each access traps).
+ * docs/nv-mock.md lists the model and where every value comes from.
+ *
+ * This work is licensed under the terms of the GNU GPL, version 2 or later.
+ * See the COPYING file in the top-level directory.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/module.h"
+#include "qemu/units.h"
+#include "qemu/error-report.h"
+#include "qemu/cutils.h"
+#include "hw/pci/pci_device.h"
+#include "hw/pci/pcie.h"
+#include "hw/pci/msi.h"
+#include "hw/pci/msix.h"
+#include "hw/pci/pcie_aer.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/display/edid.h"
+#include "migration/vmstate.h"
+#include "qapi/error.h"
+#include "qapi/visitor.h"
+#include "ui/console.h"
+#include "ui/qemu-pixman.h"
+#include "qom/object.h"
+#include "trace.h"
+
+#define TYPE_NV_MOCK "nv-mock"
+OBJECT_DECLARE_SIMPLE_TYPE(NvMockState, NV_MOCK)
+
+#define NV_VENDOR_ID 0x10de
+
+enum { FAM_TURING, FAM_BLACKWELL };
+
+/* What differs between the cards the mock can be. Sources: docs/nv-mock.md, "Sources of truth". */
+typedef struct NvMockCard {
+    const char *name;
+    int family;
+    uint16_t device_id, subsys_vendor, subsys_id;
+    uint8_t revision;
+    uint16_t chip_id;           /* NV_PMC_BOOT_42_CHIP_ID: architecture << 4 | implementation */
+    uint64_t bar0_size, bar1_size, bar3_size, vram_size;
+    uint32_t rebar_sizes;       /* PCI_REBAR_CAP for BAR1 (0: no resizable BAR capability) */
+    /* capability offsets: power management, MSI, PCI Express, MSI-X */
+    uint8_t pm_pos, msi_pos, pcie_pos, msix_pos;
+    uint8_t msi_vectors;
+    bool msi_maskable;
+    unsigned msix_vectors;
+} NvMockCard;
+
+static const NvMockCard nv_mock_cards[] = {
+    /* GTX 1650 (TU116): 2188 from ogkm README; chip 0x168 = ARCHITECTURE_TU100 0x16, IMPLEMENTATION_TU116 8 */
+    { "tu116", FAM_TURING, 0x2188, 0x10de, 0x0000, 0xa1, 0x168,
+      16 * MiB, 256 * MiB, 32 * MiB, 4 * GiB, 0,
+      /* MSI 0x68 (NV_XVE_MSI_CTRL), PCIe 0x78 (DEVICE_CAPABILITY 0x7c, LINK_CAPABILITIES 0x84), MSI-X 0xc8
+       * (NV_XVE_MSIX_CAP_HDR): gm107/tu102 dev_nv_xve.h; PM 0x60 and MSI's 1 vector unverified */
+      0x60, 0x68, 0x78, 0xc8, 1, false, 6 },
+    /* RTX 5060 Ti (GB206): IDs, BAR sizes, ReBAR sizes and MSI-X count from a real card's config space */
+    { "gb206", FAM_BLACKWELL, 0x2d04, 0x196e, 0x1441, 0xa1, 0x1b6,
+      64 * MiB, 256 * MiB, 32 * MiB, 16 * GiB, 0x0007fc00, 0x40, 0x48, 0x60, 0xb0, 16, true, 9 },
+    /* RTX PRO 4000 Blackwell (GB203): 2C34 10DE:2052 from ogkm README; the rest assumed as GB206 until dumped */
+    { "gb203", FAM_BLACKWELL, 0x2c34, 0x10de, 0x2052, 0xa1, 0x1b3,
+      64 * MiB, 256 * MiB, 32 * MiB, 24 * GiB, 0x000ffc00, 0x40, 0x48, 0x60, 0xb0, 16, true, 9 },
+};
+
+/* ---- BAR0 registers ----------------------------------------------------------------------------------------------
+ * A register keeps a value: reads return it, writes change the bits in wmask and clear the bits in w1c that are
+ * written as 1. kind gives the few with behaviour. */
+enum {
+    R_PLAIN,
+    R_BOOT0,        /* NV_PMC_BOOT_0, from the chip ID and revision */
+    R_BOOT42,       /* NV_PMC_BOOT_42 */
+    R_WINDOW,       /* the PRAMIN window: video memory address >> 16 */
+    R_BAR1_BLOCK,   /* binds BAR1 (mode, target, instance block); the bind completes at once */
+    R_BAR2_BLOCK,
+    R_EN_SET,       /* writes set bits in the register at offset 'reset' */
+    R_EN_CLEAR,     /* writes clear them */
+    R_ARRAY,        /* (ranges only) plain storage, reset 0 */
+    R_PCFG,         /* (ranges only) the PCI configuration space, mirrored in BAR0 */
+    R_PROM,         /* (ranges only) the expansion ROM's contents, byte-wide */
+};
+
+/* Ranges of BAR0 with one behaviour. */
+typedef struct NvMockRange {
+    uint32_t start, end;        /* [start, end) */
+    uint8_t kind;
+    uint8_t fam_mask;
+    const char *name;
+} NvMockRange;
+
+typedef struct NvMockReg {
+    uint32_t off;
+    uint32_t reset, wmask, w1c;
+    uint8_t kind;
+    uint8_t fam_mask;           /* 1 << FAM_*: the families that have it */
+    const char *name;
+} NvMockReg;
+
+#define TU (1 << FAM_TURING)
+#define BW (1 << FAM_BLACKWELL)
+
+/* Sorted by offset. Field layouts and reset values: ogkm-620.70.06/620.85.02 src/common/inc/swref/published. */
+static const NvMockReg nv_mock_regs[] = {
+    { 0x000000, 0, 0, 0, R_BOOT0, TU | BW, "NV_PMC_BOOT_0" },
+    { 0x000004, 0, 0, 0, R_PLAIN, TU | BW, "NV_PMC_BOOT_1" },             /* VGPU 17:16 = REAL (0) */
+    /* tu102 dev_pmc.h: pending interrupts (none), enables (set/clear arrays below) */
+    { 0x000100, 0, 0, 0, R_PLAIN, TU, "NV_PMC_INTR(0)" },
+    { 0x000104, 0, 0, 0, R_PLAIN, TU, "NV_PMC_INTR(1)" },
+    { 0x000140, 0, 0, 0, R_PLAIN, TU, "NV_PMC_INTR_EN(0)" },
+    { 0x000144, 0, 0, 0, R_PLAIN, TU, "NV_PMC_INTR_EN(1)" },
+    { 0x000160, 0x000140, 0, 0, R_EN_SET, TU, "NV_PMC_INTR_EN_SET(0)" },
+    { 0x000164, 0x000144, 0, 0, R_EN_SET, TU, "NV_PMC_INTR_EN_SET(1)" },
+    { 0x000180, 0x000140, 0, 0, R_EN_CLEAR, TU, "NV_PMC_INTR_EN_CLEAR(0)" },
+    { 0x000184, 0x000144, 0, 0, R_EN_CLEAR, TU, "NV_PMC_INTR_EN_CLEAR(1)" },
+    { 0x000a00, 0, 0, 0, R_BOOT42, TU | BW, "NV_PMC_BOOT_42" },
+    /* gm107 dev_bus.h: no PRI or bus errors pending */
+    { 0x001100, 0, 0, 0xffffffff, R_PLAIN, TU, "NV_PBUS_INTR_0" },
+    /* maxwell/gm107/dev_bus.h (the TU1xx HAL uses it): BASE 23:0, TARGET 25:24, init 0 */
+    { 0x001700, 0, 0x03ffffff, 0, R_WINDOW, TU, "NV_PBUS_BAR0_WINDOW" },
+    /* turing/tu102/dev_bus.h: PTR 27:0, TARGET 29:28, MODE 31, init 0 */
+    { 0x001704, 0, 0xbfffffff, 0, R_PLAIN, TU, "NV_PBUS_BAR1_BLOCK" },
+    /* turing/tu102/dev_bus.h: as BAR1, plus DEBUG_CYA 30 init 1 */
+    { 0x001714, 0x40000000, 0xffffffff, 0, R_PLAIN, TU, "NV_PBUS_BAR2_BLOCK" },
+    /* hopper/gh100/hwproject.h NV_XAL_BASE_ADDRESS 0x10f000 (kbusConstructXalApertures_GH100, used for GB20x)
+     * + blackwell/gb100/dev_nv_xal_ep_zb.h BAR0_WINDOW 0xd40: BASE 22:0, init 0, shift 16 */
+    { 0x10fd40, 0, 0x007fffff, 0, R_WINDOW, BW, "NV_XAL_EP_ZB_BAR0_WINDOW" },
+    /* gm107 dev_fb.h: ADR_39_08 31:0, init 0 */
+    { 0x100c10, 0, 0xffffffff, 0, R_PLAIN, TU, "NV_PFB_NISO_FLUSH_SYSMEM_ADDR" },
+    /* gb100 dev_nv_xal_ep_zb.h (XAL base 0x10f000): no PRI errors pending */
+    { 0x10f100, 0, 0, 0xffffffff, R_PLAIN, BW, "NV_XAL_EP_ZB_INTR_0" },
+    /* gm107 dev_fuse.h: DATA 0 = display ENABLE (both cards have display outputs) */
+    { 0x021c04, 0, 0, 0, R_PLAIN, TU, "NV_FUSE_STATUS_OPT_DISPLAY" },
+    /* gh100 dev_fuse.h: DATA 1 = YES, debug disabled, as on production silicon (assumed: retail cards) */
+    { 0x82074c, 1, 0, 0, R_PLAIN, BW, "NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS" },
+    /* gb100 dev_fuse_zb.h NV_FUSE_ZB_STATUS_OPT_DISPLAY 0xc04 in FUSE_ZB (0x820000): 0 = display enabled */
+    { 0x820c04, 0, 0, 0, R_PLAIN, BW, "NV_FUSE_ZB_STATUS_OPT_DISPLAY" },
+    /* gb202 dev_therm.h + dev_therm_addendum.h: FSP_BOOT_COMPLETE STATUS 0xff = SUCCESS. The hardware resets it
+     * to 0 and the card's own FSP firmware sets it at power-on; the mock has no FSP and shows it as booted */
+    { 0xad00bc, 0xff, 0xffffffff, 0, R_PLAIN, BW, "NV_THERM_I2CS_SCRATCH" },
+    /* turing/tu102/dev_vm.h, NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET 0xb80000 + 0xf40 */
+    { 0xb80f40, 0, 0xbfffffff, 0, R_BAR1_BLOCK, TU, "NV_VIRTUAL_FUNCTION_PRIV_BAR1_BLOCK" },
+    { 0xb80f48, 0x40000000, 0xffffffff, 0, R_BAR2_BLOCK, TU, "NV_VIRTUAL_FUNCTION_PRIV_BAR2_BLOCK" },
+    { 0xb80f50, 0, 0, 0, R_PLAIN, TU, "NV_VIRTUAL_FUNCTION_PRIV_BIND_STATUS" },
+    /* hopper/gh100/dev_vm.h (kbusBar1InstBlkBind_GH100, used for GB20x): PENDING 0, OUTSTANDING 1 (read-only),
+     * MODE 9, TARGET 11:10, PTR 31:12; HIGH: PTR 31:0 */
+    { 0xb80f60, 0, 0xfffffe00, 0, R_BAR1_BLOCK, BW, "NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR1_BLOCK_LOW_ADDR" },
+    { 0xb80f64, 0, 0xffffffff, 0, R_PLAIN, BW, "NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR1_BLOCK_HIGH_ADDR" },
+    { 0xb80f70, 0, 0xfffffe00, 0, R_BAR2_BLOCK, BW, "NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR2_BLOCK_LOW_ADDR" },
+    { 0xb80f74, 0, 0x000fffff, 0, R_PLAIN, BW, "NV_VIRTUAL_FUNCTION_PRIV_FUNC_BAR2_BLOCK_HIGH_ADDR" },
+    /* tu102 and gb100 dev_vm.h: the MMU's last fault outside a fault buffer (read-only, reset 0); STATUS: DROPPED_*
+     * 7:0 and VALID 31 are write 1 to clear */
+    { 0xb83080, 0, 0, 0, R_PLAIN, TU | BW, "NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_ADDR_LO" },
+    { 0xb83084, 0, 0, 0, R_PLAIN, TU | BW, "NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_ADDR_HI" },
+    { 0xb83088, 0, 0, 0, R_PLAIN, TU | BW, "NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_INST_LO" },
+    { 0xb8308c, 0, 0, 0, R_PLAIN, TU | BW, "NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_INST_HI" },
+    { 0xb83090, 0, 0, 0, R_PLAIN, TU | BW, "NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_INFO" },
+    { 0xb83094, 0, 0, 0x800000ff, R_PLAIN, TU | BW, "NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_STATUS" },
+};
+
+static const NvMockRange nv_mock_ranges[] = {
+    /* tu102 dev_nv_xve.h NV_PCFG 0x88fff:0x88000; gh100 dev_xtl_ep_pri.h NV_EP_PCFGM 0x92fff:0x92000 (GB20x reads its
+     * PCIe capability and SR-IOV headers there): the configuration space, as seen from BAR0 */
+    { 0x088000, 0x089000, R_PCFG, TU, "NV_PCFG" },
+    { 0x092000, 0x093000, R_PCFG, BW, "NV_EP_PCFGM" },
+    /* tu102 dev_ext_devices.h NV_PROM_DATA(i) 0x300000+i: the ROM, byte-wide */
+    { 0x300000, 0x400000, R_PROM, TU, "NV_PROM_DATA" },
+    /* tu102 dev_vm.h (FULL_PHYS_OFFSET 0xb80000): CPU_INTR_LEAF(i) 0x1000, _EN_SET(i) 0x1200, _EN_CLEAR(i) 0x1400,
+     * TOP(i) 0x1600, TOP_EN_SET/CLEAR 0x1608/0x1610: interrupt tree, storage only (nothing ever pends) */
+    { 0xb81000, 0xb81620, R_ARRAY, TU | BW, "NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR" },
+};
+
+#define NV_PRAMIN_BASE  0x700000    /* NV_PRAMIN 0x7fffff:0x700000 (tu102, gb202 dev_ram.h) */
+#define NV_PRAMIN_SIZE  0x100000
+#define NV_MSIX_TABLE   0xb90000    /* FULL_PHYS_OFFSET 0xb80000 + NV_VIRTUAL_FUNCTION_PRIV_MSIX_TABLE 0x10000 */
+#define NV_MSIX_PBA     0xba0000    /* + NV_VIRTUAL_FUNCTION_PRIV_MSIX_PBA 0x20000 */
+#define NV_PRI_DECODE   0xbadf1100u /* NV_PPRIV_SYS_PRI_ERROR_CODE_FECS_PRI_DECODE 0xBADF11 << 8 */
+
+/* The expansion ROM's data block for the GOP driver (contrib/nv-mock/gop/gop.c reads it from its own ROM). */
+#define GOP_MAGIC "NVMKGOP1"
+typedef struct QEMU_PACKED NvMockGopInfo {
+    char magic[8];
+    uint32_t version, width, height, pitch, fb_bar, fb_offset, edid_len;
+    uint8_t edid[256];
+} NvMockGopInfo;
+
+#define MAX_EXTRA_REGS 256
+
+struct NvMockState {
+    PCIDevice parent_obj;
+
+    /* configuration */
+    char *card_name;
+    uint32_t device_id, subsys_vendor, subsys_id, revision;
+    uint64_t bar0_size, bar1_size, bar3_size, vram_size;
+    uint64_t bar1_drop_from;
+    bool bar1_trace;
+    uint32_t unimpl_value;
+    char *gop_file;
+    char *regs_spec;
+    qemu_edid_info edid_info;
+    bool enable_edid;
+
+    const NvMockCard *card;
+
+    /* BARs and memory */
+    MemoryRegion vram;          /* video memory (RAM, sparse) */
+    MemoryRegion bar0, regs;
+    MemoryRegion bar1, bar1_ram, bar1_io;
+    MemoryRegion bar3;
+    MemoryRegion bar5;
+    MemoryRegion rom;
+    uint8_t *vram_ptr;
+    uint8_t *bar3_mem;
+    uint64_t bar1_lim;          /* BAR1 offsets below this go straight to video memory */
+
+    /* BAR0 register file: the table's registers for this family, then extra ones from regs= */
+    unsigned nregs;
+    NvMockReg reg[ARRAY_SIZE(nv_mock_regs) + MAX_EXTRA_REGS];
+    uint32_t val[ARRAY_SIZE(nv_mock_regs) + MAX_EXTRA_REGS];
+    int window_reg;             /* index of the PRAMIN window register, -1: none */
+    GHashTable *array;          /* R_ARRAY storage: offset -> value */
+
+    /* display */
+    QemuConsole *con;
+    uint64_t scan_off;
+    uint32_t scan_w, scan_h, scan_pitch;
+    bool scan_changed;
+    uint8_t edid_blob[256];
+
+    uint16_t rebar_pos;
+};
+
+/* ---- register file ---------------------------------------------------------------------------------------------- */
+static int reg_index(NvMockState *s, uint32_t off)
+{
+    int lo = 0, hi = s->nregs - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (s->reg[mid].off == off) {
+            return mid;
+        }
+        if (s->reg[mid].off < off) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return -1;
+}
+
+static int reg_cmp(const void *a, const void *b)
+{
+    const NvMockReg *x = a, *y = b;
+    return x->off < y->off ? -1 : x->off > y->off;
+}
+
+static uint32_t reg_reset_value(NvMockState *s, const NvMockReg *r)
+{
+    const NvMockCard *c = s->card;
+    uint32_t arch = c->chip_id >> 4, impl = c->chip_id & 0xf;
+    uint32_t major = s->revision >> 4, minor = s->revision & 0xf;
+    switch (r->kind) {
+    case R_BOOT0:
+        /* nv_ref.h: ARCHITECTURE_1 8, ARCHITECTURE_0 28:24, IMPLEMENTATION 23:20, MAJOR 7:4, MINOR 3:0 */
+        return ((arch >> 5) & 1) << 8 | (arch & 0x1f) << 24 | impl << 20 | major << 4 | minor;
+    case R_BOOT42:
+        /* nv_ref.h: CHIP_ID 29:20 (ARCHITECTURE 29:24, IMPLEMENTATION 23:20), MAJOR 19:16, MINOR 15:12 */
+        return (uint32_t)c->chip_id << 20 | major << 16 | minor << 12;
+    default:
+        return r->reset;
+    }
+}
+
+static void regs_reset(NvMockState *s)
+{
+    for (unsigned i = 0; i < s->nregs; i++) {
+        bool en = s->reg[i].kind == R_EN_SET || s->reg[i].kind == R_EN_CLEAR;
+        s->val[i] = en ? 0 : reg_reset_value(s, &s->reg[i]);
+    }
+    if (s->array) {
+        g_hash_table_remove_all(s->array);
+    }
+}
+
+static const NvMockRange *range_of(NvMockState *s, hwaddr addr)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(nv_mock_ranges); i++) {
+        const NvMockRange *r = &nv_mock_ranges[i];
+        if (addr >= r->start && addr < r->end && (r->fam_mask & (1 << s->card->family))) {
+            return r;
+        }
+    }
+    return NULL;
+}
+
+static uint32_t nv_mock_config_read(PCIDevice *d, uint32_t addr, int len);
+static void nv_mock_config_write(PCIDevice *d, uint32_t addr, uint32_t val, int len);
+
+/* the ranges' behaviour: true if addr is in one */
+static bool range_read(NvMockState *s, hwaddr addr, unsigned size, uint64_t *v)
+{
+    const NvMockRange *r = range_of(s, addr);
+    uint32_t off;
+    if (!r) {
+        return false;
+    }
+    off = addr - r->start;
+    switch (r->kind) {
+    case R_PCFG:
+        *v = off + size <= PCIE_CONFIG_SPACE_SIZE ? nv_mock_config_read(PCI_DEVICE(s), off, size) : 0;
+        break;
+    case R_PROM:
+        /* the ROM BAR's contents; none (no gop=): an erased part reads 0xff */
+        *v = 0;
+        for (unsigned i = 0; i < size; i++) {
+            uint64_t a = off + i;
+            uint8_t b = memory_region_is_ram(&s->rom) && a < memory_region_size(&s->rom) ?
+                        ((uint8_t *)memory_region_get_ram_ptr(&s->rom))[a] : 0xff;
+            *v |= (uint64_t)b << (8 * i);
+        }
+        break;
+    default:
+        *v = GPOINTER_TO_UINT(g_hash_table_lookup(s->array, GUINT_TO_POINTER(addr & ~3u))) >> ((addr & 3) * 8);
+        if (size < 4) {
+            *v &= (1u << (size * 8)) - 1;
+        }
+        break;
+    }
+    trace_nv_mock_bar0_range_read(addr, size, *v, r->name);
+    return true;
+}
+
+static bool range_write(NvMockState *s, hwaddr addr, unsigned size, uint64_t v)
+{
+    const NvMockRange *r = range_of(s, addr);
+    uint32_t off, old, mask;
+    if (!r) {
+        return false;
+    }
+    off = addr - r->start;
+    trace_nv_mock_bar0_range_write(addr, size, v, r->name);
+    switch (r->kind) {
+    case R_PCFG:
+        if (off + size <= PCIE_CONFIG_SPACE_SIZE) {
+            nv_mock_config_write(PCI_DEVICE(s), off, v, size);
+        }
+        break;
+    case R_PROM:
+        break;
+    default:
+        old = GPOINTER_TO_UINT(g_hash_table_lookup(s->array, GUINT_TO_POINTER(addr & ~3u)));
+        mask = (size >= 4 ? 0xffffffffu : (1u << (size * 8)) - 1) << ((addr & 3) * 8);
+        old = (old & ~mask) | (((uint32_t)v << ((addr & 3) * 8)) & mask);
+        g_hash_table_insert(s->array, GUINT_TO_POINTER(addr & ~3u), GUINT_TO_POINTER(old));
+        break;
+    }
+    return true;
+}
+
+/* regs="OFF=VAL[/WMASK][:NAME],...": registers the table lacks, or other reset values (e.g. from a real card's
+ * trace). Without /WMASK a register is read-only. */
+static bool regs_parse(NvMockState *s, const char *spec, Error **errp)
+{
+    g_auto(GStrv) items = g_strsplit(spec, ",", -1);
+    for (char **it = items; *it; it++) {
+        uint64_t off, val, wmask = 0;
+        const char *p = *it, *end;
+        const char *name = NULL;
+        char *colon;
+        if (!*p) {
+            continue;
+        }
+        colon = strchr(*it, ':');
+        if (colon) {
+            *colon = 0;
+            name = g_strdup(colon + 1);
+        }
+        if (qemu_strtou64(p, &end, 0, &off) || *end != '=' ||
+            qemu_strtou64(end + 1, &end, 0, &val) ||
+            (*end == '/' && qemu_strtou64(end + 1, &end, 0, &wmask)) || *end) {
+            error_setg(errp, "nv-mock: regs: cannot parse '%s'", *it);
+            return false;
+        }
+        if (off >= s->bar0_size || (off & 3)) {
+            error_setg(errp, "nv-mock: regs: 0x%" PRIx64 " is not a 32-bit register in BAR0", off);
+            return false;
+        }
+        int i = reg_index(s, off);
+        if (i < 0) {
+            if (s->nregs >= ARRAY_SIZE(s->reg)) {
+                error_setg(errp, "nv-mock: regs: more than %d registers", MAX_EXTRA_REGS);
+                return false;
+            }
+            i = s->nregs++;
+            s->reg[i] = (NvMockReg){ (uint32_t)off, 0, 0, 0, R_PLAIN, 0, name ? name : "regs=" };
+        }
+        /* a given value replaces the computed one: R_BOOT* become plain registers */
+        if (s->reg[i].kind == R_BOOT0 || s->reg[i].kind == R_BOOT42) {
+            s->reg[i].kind = R_PLAIN;
+        }
+        s->reg[i].reset = (uint32_t)val;
+        s->reg[i].wmask = (uint32_t)wmask;
+        if (name) {
+            s->reg[i].name = name;
+        }
+        qsort(s->reg, s->nregs, sizeof(s->reg[0]), reg_cmp);
+    }
+    return true;
+}
+
+/* ---- video memory --------------------------------------------------------------------------------------------- */
+static uint64_t vram_read(NvMockState *s, uint64_t addr, unsigned size)
+{
+    if (addr + size > s->vram_size) {
+        return 0;
+    }
+    return ldn_le_p(s->vram_ptr + addr, size);
+}
+
+static void vram_write(NvMockState *s, uint64_t addr, uint64_t val, unsigned size)
+{
+    if (addr + size > s->vram_size) {
+        return;
+    }
+    stn_le_p(s->vram_ptr + addr, size, val);
+    memory_region_set_dirty(&s->vram, addr, size);
+}
+
+static uint64_t window_base(NvMockState *s, unsigned *target)
+{
+    uint32_t v;
+    *target = 0;
+    if (s->window_reg < 0) {
+        return 0;
+    }
+    v = s->val[s->window_reg];
+    if (s->card->family == FAM_TURING) {
+        *target = (v >> 24) & 3;                /* TARGET 25:24 */
+        return (uint64_t)(v & 0xffffff) << 16;  /* BASE 23:0, shift 16 */
+    }
+    return (uint64_t)(v & 0x7fffff) << 16;      /* BASE 22:0 (always video memory) */
+}
+
+/* ---- BAR0 ------------------------------------------------------------------------------------------------------ */
+static uint64_t nv_mock_bar0_read(void *opaque, hwaddr addr, unsigned size)
+{
+    NvMockState *s = opaque;
+    uint64_t v;
+    int i;
+
+    if (addr >= NV_PRAMIN_BASE && addr < NV_PRAMIN_BASE + NV_PRAMIN_SIZE) {
+        unsigned target;
+        uint64_t fb = window_base(s, &target) + (addr - NV_PRAMIN_BASE);
+        v = target ? s->unimpl_value : vram_read(s, fb, size);
+        trace_nv_mock_pramin_read(addr, fb, target, size, v);
+        return v;
+    }
+    i = reg_index(s, addr & ~3ULL);
+    if (i < 0) {
+        if (range_read(s, addr, size, &v)) {
+            return v;
+        }
+        trace_nv_mock_bar0_unmodelled_read(addr, size, s->unimpl_value);
+        return s->unimpl_value;
+    }
+    v = s->val[i] >> ((addr & 3) * 8);
+    if (size < 4) {
+        v &= (1ULL << (size * 8)) - 1;
+    }
+    trace_nv_mock_bar0_read(addr, size, v, s->reg[i].name);
+    return v;
+}
+
+static void nv_mock_bar0_write(void *opaque, hwaddr addr, uint64_t data, unsigned size)
+{
+    NvMockState *s = opaque;
+    const NvMockReg *r;
+    uint32_t old, val, shift, mask;
+    int i;
+
+    if (addr >= NV_PRAMIN_BASE && addr < NV_PRAMIN_BASE + NV_PRAMIN_SIZE) {
+        unsigned target;
+        uint64_t fb = window_base(s, &target) + (addr - NV_PRAMIN_BASE);
+        trace_nv_mock_pramin_write(addr, fb, target, size, data);
+        if (!target) {
+            vram_write(s, fb, data, size);
+        }
+        return;
+    }
+    i = reg_index(s, addr & ~3ULL);
+    if (i < 0) {
+        if (!range_write(s, addr, size, data)) {
+            trace_nv_mock_bar0_unmodelled_write(addr, size, data);
+        }
+        return;
+    }
+    r = &s->reg[i];
+    shift = (addr & 3) * 8;
+    mask = (size >= 4 ? 0xffffffffu : ((1u << (size * 8)) - 1)) << shift;
+    old = s->val[i];
+    val = (uint32_t)(data << shift);
+    s->val[i] = (old & ~(r->wmask & mask)) | (val & r->wmask & mask);
+    s->val[i] &= ~(val & r->w1c & mask);
+    trace_nv_mock_bar0_write(addr, size, data, r->name, old, s->val[i]);
+
+    switch (r->kind) {
+    case R_EN_SET:
+    case R_EN_CLEAR: {
+        int t = reg_index(s, r->reset);
+        if (t >= 0) {
+            s->val[t] = r->kind == R_EN_SET ? s->val[t] | val : s->val[t] & ~val;
+        }
+        s->val[i] = 0;
+        break;
+    }
+    case R_WINDOW: {
+        unsigned target;
+        uint64_t base = window_base(s, &target);
+        trace_nv_mock_pramin_window(base, target);
+        break;
+    }
+    case R_BAR1_BLOCK:
+    case R_BAR2_BLOCK: {
+        /* the bind completes at once: BIND_STATUS / PENDING / OUTSTANDING stay 0. Mode is bit 31 on Turing, 9 later */
+        bool virt = s->card->family == FAM_TURING ? s->val[i] >> 31 : (s->val[i] >> 9) & 1;
+        trace_nv_mock_bar_bind(r->kind == R_BAR1_BLOCK ? 1 : 2, s->val[i], virt ? "virtual" : "physical");
+        break;
+    }
+    }
+}
+
+static const MemoryRegionOps nv_mock_bar0_ops = {
+    .read = nv_mock_bar0_read,
+    .write = nv_mock_bar0_write,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+/* ---- BAR1: video memory in physical mode (BAR1 offset = video memory offset) -------------------------------------
+ * Below bar1_lim BAR1 is the video memory's RAM (fast, not traced). From bar1_lim on every access comes here: traced,
+ * and with bar1-drop-from writes from that offset on are dropped. Virtual mode (page tables) is not modelled: BAR1
+ * keeps mapping video memory linearly whatever the BAR1 block register says. */
+static uint64_t nv_mock_bar1_read(void *opaque, hwaddr addr, unsigned size)
+{
+    NvMockState *s = opaque;
+    uint64_t off = s->bar1_lim + addr;
+    uint64_t v = vram_read(s, off, size);
+    trace_nv_mock_bar1_read(off, size, v);
+    return v;
+}
+
+static void nv_mock_bar1_write(void *opaque, hwaddr addr, uint64_t data, unsigned size)
+{
+    NvMockState *s = opaque;
+    uint64_t off = s->bar1_lim + addr;
+    if (s->bar1_drop_from && off >= s->bar1_drop_from) {
+        trace_nv_mock_bar1_write_dropped(off, size, data);
+        return;
+    }
+    trace_nv_mock_bar1_write(off, size, data);
+    vram_write(s, off, data, size);
+}
+
+static const MemoryRegionOps nv_mock_bar1_ops = {
+    .read = nv_mock_bar1_read,
+    .write = nv_mock_bar1_write,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 8,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 8,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+/* ---- BAR3 (RM's BAR2 aperture, "instance memory"): plain storage, traced --------------------------------------- */
+static uint64_t nv_mock_bar3_read(void *opaque, hwaddr addr, unsigned size)
+{
+    NvMockState *s = opaque;
+    uint64_t v = ldn_le_p(s->bar3_mem + addr, size);
+    trace_nv_mock_bar3_read(addr, size, v);
+    return v;
+}
+
+static void nv_mock_bar3_write(void *opaque, hwaddr addr, uint64_t data, unsigned size)
+{
+    NvMockState *s = opaque;
+    trace_nv_mock_bar3_write(addr, size, data);
+    stn_le_p(s->bar3_mem + addr, size, data);
+}
+
+static const MemoryRegionOps nv_mock_bar3_ops = {
+    .read = nv_mock_bar3_read,
+    .write = nv_mock_bar3_write,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 8,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 8,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+/* ---- BAR5: the I/O BAR, not modelled ---------------------------------------------------------------------------- */
+static uint64_t nv_mock_bar5_read(void *opaque, hwaddr addr, unsigned size)
+{
+    trace_nv_mock_io_read(addr, size);
+    return 0;
+}
+
+static void nv_mock_bar5_write(void *opaque, hwaddr addr, uint64_t data, unsigned size)
+{
+    trace_nv_mock_io_write(addr, size, data);
+}
+
+static const MemoryRegionOps nv_mock_bar5_ops = {
+    .read = nv_mock_bar5_read,
+    .write = nv_mock_bar5_write,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+/* ---- PCI configuration space ------------------------------------------------------------------------------------ */
+static void bar1_set_size(NvMockState *s, uint64_t size)
+{
+    PCIDevice *d = PCI_DEVICE(s);
+    PCIIORegion *r = &d->io_regions[1];
+    uint64_t bar = pci_get_quad(d->config + PCI_BASE_ADDRESS_1);
+
+    trace_nv_mock_rebar_resize(r->size, size);
+    memory_region_transaction_begin();
+    memory_region_set_size(&s->bar1, size);
+    r->size = size;
+    pci_set_quad(d->wmask + PCI_BASE_ADDRESS_1, ~(size - 1));
+    pci_set_quad(d->config + PCI_BASE_ADDRESS_1, bar & (~(size - 1) | 0xf));
+    memory_region_transaction_commit();
+    s->bar1_size = size;
+    /* the command register's write maps the BARs again (pci_update_mappings) */
+    pci_default_write_config(d, PCI_COMMAND, pci_get_word(d->config + PCI_COMMAND), 2);
+}
+
+static uint32_t nv_mock_config_read(PCIDevice *d, uint32_t addr, int len)
+{
+    uint32_t v = pci_default_read_config(d, addr, len);
+    trace_nv_mock_cfg_read(addr, len, v);
+    return v;
+}
+
+static void nv_mock_config_write(PCIDevice *d, uint32_t addr, uint32_t val, int len)
+{
+    NvMockState *s = NV_MOCK(d);
+    pcibus_t before[PCI_NUM_REGIONS];
+
+    for (int i = 0; i < PCI_NUM_REGIONS; i++) {
+        before[i] = d->io_regions[i].addr;
+    }
+    trace_nv_mock_cfg_write(addr, len, val);
+    pci_default_write_config(d, addr, val, len);
+
+    /* resizable BAR1: a new size in the control register's size field */
+    if (s->rebar_pos && ranges_overlap(addr, len, s->rebar_pos + PCI_REBAR_CTRL, 4)) {
+        uint32_t ctrl = pci_get_long(d->config + s->rebar_pos + PCI_REBAR_CTRL);
+        unsigned idx = (ctrl & PCI_REBAR_CTRL_BAR_SIZE) >> PCI_REBAR_CTRL_BAR_SHIFT;
+        uint64_t size = (uint64_t)MiB << idx;
+        if (!(s->card->rebar_sizes & (1u << (idx + 4)))) {
+            trace_nv_mock_rebar_unsupported(idx);
+        } else if (size != s->bar1_size) {
+            bar1_set_size(s, size);
+        }
+    }
+    for (int i = 0; i < PCI_NUM_REGIONS; i++) {
+        if (d->io_regions[i].size && d->io_regions[i].addr != before[i]) {
+            trace_nv_mock_bar_map(i, d->io_regions[i].addr, d->io_regions[i].size);
+        }
+    }
+}
+
+/* ---- display: the boot framebuffer at video memory offset 0 (BAR1 offset 0 in physical mode) ------------------ */
+static bool nv_mock_gfx_update(void *opaque)
+{
+    NvMockState *s = opaque;
+    DisplaySurface *ds;
+    DirtyBitmapSnapshot *snap;
+    uint64_t size = (uint64_t)s->scan_pitch * s->scan_h;
+    int y, ys = -1;
+
+    if (!s->scan_w || !s->scan_h || s->scan_off + size > s->vram_size) {
+        return true;
+    }
+    if (s->scan_changed) {
+        s->scan_changed = false;
+        ds = qemu_create_displaysurface_from(s->scan_w, s->scan_h, PIXMAN_x8r8g8b8, s->scan_pitch,
+                                             s->vram_ptr + s->scan_off);
+        qemu_console_set_surface(s->con, ds);
+        qemu_console_update_full(s->con);
+        trace_nv_mock_scanout(s->scan_off, s->scan_w, s->scan_h, s->scan_pitch);
+        return true;
+    }
+    snap = memory_region_snapshot_and_clear_dirty(&s->vram, s->scan_off, size, DIRTY_MEMORY_VGA);
+    for (y = 0; y < s->scan_h; y++) {
+        bool dirty = memory_region_snapshot_get_dirty(&s->vram, snap, s->scan_off + (uint64_t)s->scan_pitch * y,
+                                                      s->scan_pitch);
+        if (dirty && ys < 0) {
+            ys = y;
+        }
+        if (!dirty && ys >= 0) {
+            qemu_console_update(s->con, 0, ys, s->scan_w, y - ys);
+            ys = -1;
+        }
+    }
+    if (ys >= 0) {
+        qemu_console_update(s->con, 0, ys, s->scan_w, y - ys);
+    }
+    g_free(snap);
+    return true;
+}
+
+static const GraphicHwOps nv_mock_gfx_ops = {
+    .gfx_update = nv_mock_gfx_update,
+};
+
+/* scanout="OFFSET,WIDTH,HEIGHT,PITCH" at run time (qom-set): what the monitor would show if a driver lit a mode.
+ * The mock has no display engine, so a test sets it from outside. */
+static void nv_mock_get_scanout(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    NvMockState *s = NV_MOCK(obj);
+    g_autofree char *str = g_strdup_printf("0x%" PRIx64 ",%u,%u,%u", s->scan_off, s->scan_w, s->scan_h, s->scan_pitch);
+    visit_type_str(v, name, &str, errp);
+}
+
+static void nv_mock_set_scanout(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    NvMockState *s = NV_MOCK(obj);
+    g_autofree char *str = NULL;
+    uint64_t off;
+    unsigned w, h, p;
+    if (!visit_type_str(v, name, &str, errp)) {
+        return;
+    }
+    if (sscanf(str, "%" SCNi64 ",%u,%u,%u", &off, &w, &h, &p) != 4 || p < w * 4 || !w || !h) {
+        error_setg(errp, "nv-mock: scanout is OFFSET,WIDTH,HEIGHT,PITCH");
+        return;
+    }
+    s->scan_off = off; s->scan_w = w; s->scan_h = h; s->scan_pitch = p;
+    s->scan_changed = true;
+}
+
+/* ---- expansion ROM: an EFI GOP driver, as a card's VBIOS carries one --------------------------------------------- */
+static void put16(uint8_t *p, uint16_t v) { stw_le_p(p, v); }
+
+static bool rom_build(NvMockState *s, Error **errp)
+{
+    PCIDevice *d = PCI_DEVICE(s);
+    g_autofree uint8_t *efi = NULL;
+    gsize efi_len;
+    uint64_t img_off = 0x200, info_off, total, rom_size;
+    uint8_t *rom;
+    NvMockGopInfo info = { 0 };
+
+    if (!g_file_get_contents(s->gop_file, (gchar **)&efi, &efi_len, NULL) || efi_len < 0x100 ||
+        efi[0] != 'M' || efi[1] != 'Z') {
+        error_setg(errp, "nv-mock: gop=%s is not a readable EFI image", s->gop_file);
+        return false;
+    }
+    info_off = QEMU_ALIGN_UP(img_off + efi_len, 16);
+    total = QEMU_ALIGN_UP(info_off + sizeof(info), 512);
+    rom_size = MAX(pow2ceil(total), 128 * KiB);     /* the real cards' expansion ROM is 128 KiB */
+
+    if (!memory_region_init_rom(&s->rom, OBJECT(s), "nv-mock.rom", rom_size, errp)) {
+        return false;
+    }
+    rom = memory_region_get_ram_ptr(&s->rom);
+    memset(rom, 0xff, rom_size);
+    memset(rom, 0, total);
+    /* EFI PCI expansion ROM header (UEFI spec 2.10, 14.4.2) */
+    put16(rom + 0x00, 0xaa55);
+    put16(rom + 0x02, total / 512);         /* InitializationSize */
+    stl_le_p(rom + 0x04, 0x0ef1);           /* EfiSignature */
+    put16(rom + 0x08, 11);                  /* EfiSubsystem: boot service driver */
+    put16(rom + 0x0a, 0x8664);              /* EfiMachineType: x64 */
+    put16(rom + 0x0c, 0);                   /* CompressionType: none */
+    put16(rom + 0x16, img_off);             /* EfiImageHeaderOffset */
+    put16(rom + 0x18, 0x1c);                /* PcirOffset */
+    /* PCI data structure, revision 3 (PCI Firmware Spec 3.0) */
+    memcpy(rom + 0x1c, "PCIR", 4);
+    put16(rom + 0x20, NV_VENDOR_ID);
+    put16(rom + 0x22, s->device_id);
+    put16(rom + 0x26, 0x1c);                /* Length */
+    rom[0x28] = 3;                          /* Revision */
+    rom[0x29] = 0x00; rom[0x2a] = 0x00; rom[0x2b] = 0x03;  /* class 030000 */
+    put16(rom + 0x2c, total / 512);         /* ImageLength */
+    rom[0x30] = 3;                          /* CodeType: EFI */
+    rom[0x31] = 0x80;                       /* Indicator: last image */
+    memcpy(rom + img_off, efi, efi_len);
+
+    memcpy(info.magic, GOP_MAGIC, 8);
+    info.version = 1;
+    info.width = s->scan_w;
+    info.height = s->scan_h;
+    info.pitch = s->scan_pitch;
+    info.fb_bar = 1;
+    info.fb_offset = 0;
+    info.edid_len = s->enable_edid ? sizeof(s->edid_blob) : 0;
+    memcpy(info.edid, s->edid_blob, sizeof(info.edid));
+    memcpy(rom + info_off, &info, sizeof(info));
+
+    pci_register_bar(d, PCI_ROM_SLOT, 0, &s->rom);
+    trace_nv_mock_rom(s->gop_file, efi_len, rom_size);
+    return true;
+}
+
+/* ---- realize ---------------------------------------------------------------------------------------------------- */
+static const NvMockCard *card_by_name(const char *name)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(nv_mock_cards); i++) {
+        if (!strcmp(nv_mock_cards[i].name, name)) {
+            return &nv_mock_cards[i];
+        }
+    }
+    return NULL;
+}
+
+static bool check_pow2(const char *what, uint64_t v, uint64_t min, Error **errp)
+{
+    if (!is_power_of_2(v) || v < min) {
+        error_setg(errp, "nv-mock: %s must be a power of 2 of at least %" PRIu64 " bytes", what, min);
+        return false;
+    }
+    return true;
+}
+
+static void nv_mock_realize(PCIDevice *d, Error **errp)
+{
+    NvMockState *s = NV_MOCK(d);
+    Object *obj = OBJECT(d);
+    const NvMockCard *c;
+    uint8_t *cfg = d->config;
+    uint16_t pos;
+
+    c = s->card = card_by_name(s->card_name ? s->card_name : "tu116");
+    if (!c) {
+        error_setg(errp, "nv-mock: card=%s unknown (tu116, gb206, gb203)", s->card_name);
+        return;
+    }
+    /* a property left at 0 takes the card's value */
+    s->device_id = s->device_id ? s->device_id : c->device_id;
+    s->subsys_vendor = s->subsys_vendor ? s->subsys_vendor : c->subsys_vendor;
+    s->subsys_id = s->subsys_id ? s->subsys_id : c->subsys_id;
+    s->revision = s->revision ? s->revision : c->revision;
+    s->bar0_size = s->bar0_size ? s->bar0_size : c->bar0_size;
+    s->bar1_size = s->bar1_size ? s->bar1_size : c->bar1_size;
+    s->bar3_size = s->bar3_size ? s->bar3_size : c->bar3_size;
+    s->vram_size = s->vram_size ? s->vram_size : c->vram_size;
+    if (!check_pow2("bar0-size", s->bar0_size, 16 * MiB, errp) ||
+        !check_pow2("bar1-size", s->bar1_size, 64 * MiB, errp) ||
+        !check_pow2("bar3-size", s->bar3_size, 1 * MiB, errp)) {
+        return;
+    }
+    if (s->vram_size < 64 * MiB || s->vram_size & (64 * KiB - 1)) {
+        error_setg(errp, "nv-mock: vram-size must be at least 64 MiB, in 64 KiB units");
+        return;
+    }
+    if (s->bar1_drop_from && s->bar1_drop_from >= s->bar1_size) {
+        warn_report("nv-mock: bar1-drop-from 0x%" PRIx64 " is beyond BAR1 (0x%" PRIx64 ") at start",
+                    s->bar1_drop_from, s->bar1_size);
+    }
+
+    /* the register file: this family's registers, then regs= */
+    s->nregs = 0;
+    s->window_reg = -1;
+    for (unsigned i = 0; i < ARRAY_SIZE(nv_mock_regs); i++) {
+        if (nv_mock_regs[i].fam_mask & (1 << c->family) && nv_mock_regs[i].off < s->bar0_size) {
+            s->reg[s->nregs++] = nv_mock_regs[i];
+        }
+    }
+    qsort(s->reg, s->nregs, sizeof(s->reg[0]), reg_cmp);
+    if (s->regs_spec && !regs_parse(s, s->regs_spec, errp)) {
+        return;
+    }
+    s->array = g_hash_table_new(NULL, NULL);
+    for (unsigned i = 0; i < s->nregs; i++) {
+        if (s->reg[i].kind == R_WINDOW) {
+            s->window_reg = i;
+        }
+    }
+    regs_reset(s);
+
+    /* config space: IDs and class as the real card's */
+    pci_set_word(cfg + PCI_DEVICE_ID, s->device_id);
+    pci_set_word(cfg + PCI_SUBSYSTEM_VENDOR_ID, s->subsys_vendor);
+    pci_set_word(cfg + PCI_SUBSYSTEM_ID, s->subsys_id);
+    pci_set_byte(cfg + PCI_REVISION_ID, s->revision);
+    pci_set_byte(cfg + PCI_INTERRUPT_PIN, 1);
+
+    /* video memory: sparse RAM, so a 24 GiB card costs only the pages touched */
+    if (!memory_region_init_ram_flags_nomigrate(&s->vram, obj, "nv-mock.vram", s->vram_size, RAM_NORESERVE, errp)) {
+        return;
+    }
+    s->vram_ptr = memory_region_get_ram_ptr(&s->vram);
+    memory_region_set_log(&s->vram, true, DIRTY_MEMORY_VGA);
+
+    /* BAR0: registers, PRAMIN, MSI-X table and PBA */
+    memory_region_init(&s->bar0, obj, "nv-mock.bar0", s->bar0_size);
+    memory_region_init_io(&s->regs, obj, &nv_mock_bar0_ops, s, "nv-mock.regs", s->bar0_size);
+    memory_region_add_subregion_overlap(&s->bar0, 0, &s->regs, -1);
+    pci_register_bar(d, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar0);
+
+    /* BAR1: video memory (64-bit, prefetchable) */
+    s->bar1_lim = s->bar1_trace ? 0 : MIN(s->vram_size, s->bar1_drop_from ? s->bar1_drop_from : UINT64_MAX);
+    memory_region_init(&s->bar1, obj, "nv-mock.bar1", s->bar1_size);
+    if (s->bar1_lim) {
+        memory_region_init_alias(&s->bar1_ram, obj, "nv-mock.bar1-vram", &s->vram, 0, s->bar1_lim);
+        memory_region_add_subregion(&s->bar1, 0, &s->bar1_ram);
+    }
+    /* the traced part: everything from bar1_lim up to the largest BAR1 the capability allows */
+    memory_region_init_io(&s->bar1_io, obj, &nv_mock_bar1_ops, s, "nv-mock.bar1-io", 64 * GiB);
+    memory_region_add_subregion(&s->bar1, s->bar1_lim, &s->bar1_io);
+    pci_register_bar(d, 1, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64 |
+                     PCI_BASE_ADDRESS_MEM_PREFETCH, &s->bar1);
+
+    /* BAR3 (config 0x1c, 64-bit, prefetchable) */
+    s->bar3_mem = g_malloc0(s->bar3_size);
+    memory_region_init_io(&s->bar3, obj, &nv_mock_bar3_ops, s, "nv-mock.bar3", s->bar3_size);
+    pci_register_bar(d, 3, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64 |
+                     PCI_BASE_ADDRESS_MEM_PREFETCH, &s->bar3);
+
+    /* BAR5: 128 bytes of I/O */
+    memory_region_init_io(&s->bar5, obj, &nv_mock_bar5_ops, s, "nv-mock.io", 128);
+    pci_register_bar(d, 5, PCI_BASE_ADDRESS_SPACE_IO, &s->bar5);
+
+    /* capabilities at the real card's offsets */
+    if (pci_pm_init(d, c->pm_pos, errp) < 0) {
+        return;
+    }
+    if (msi_init(d, c->msi_pos, c->msi_vectors, true, c->msi_maskable, errp) < 0) {
+        return;
+    }
+    if (pcie_cap_init(d, c->pcie_pos, PCI_EXP_TYPE_LEG_END, 0, errp) < 0) {
+        return;
+    }
+    pcie_cap_flr_init(d);
+    if (msix_init(d, c->msix_vectors, &s->bar0, 0, NV_MSIX_TABLE, &s->bar0, 0, NV_MSIX_PBA, c->msix_pos, errp) < 0) {
+        return;
+    }
+    if (c->family == FAM_TURING) {
+        /* gm107 dev_nv_xve.h: VC 0x100 (NV_XVE_VCCAP_HDR), AER 0x420 (NV_XVE_AER_UNCORR_ERR 0x424) */
+        pcie_add_capability(d, PCI_EXT_CAP_ID_VC, 1, 0x100, 0x20);
+        if (pcie_aer_init(d, PCI_ERR_VER, 0x420, PCI_ERR_SIZEOF, errp) < 0) {
+            return;
+        }
+        goto ext_done;
+    }
+    /* the RTX 5060 Ti's: secondary PCIe 0x100, LTR 0x12c, resizable BAR 0x134, AER 0x1b8, serial number 0x2f4 */
+    pcie_add_capability(d, PCI_EXT_CAP_ID_SECPCI, 1, 0x100, 0x2c);
+    pcie_add_capability(d, PCI_EXT_CAP_ID_LTR, 1, 0x12c, 8);
+    pci_set_long(cfg + 0x12c + 4, 0x08460846);     /* max snoop / no-snoop latency 71680 ns, as the real card */
+    if (c->rebar_sizes) {
+        int idx = ctz64(s->bar1_size) - 20;
+        if (!(c->rebar_sizes & (1u << (idx + 4)))) {
+            error_setg(errp, "nv-mock: bar1-size 0x%" PRIx64 " is not a size this card's BAR1 can take",
+                       s->bar1_size);
+            return;
+        }
+        pos = s->rebar_pos = 0x134;
+        pcie_add_capability(d, PCI_EXT_CAP_ID_REBAR, 1, pos, 0xc);
+        pci_set_long(cfg + pos + PCI_REBAR_CAP, c->rebar_sizes);
+        pci_set_long(cfg + pos + PCI_REBAR_CTRL, 1 | 1 << PCI_REBAR_CTRL_NBAR_SHIFT | idx << PCI_REBAR_CTRL_BAR_SHIFT);
+        pci_set_long(d->wmask + pos + PCI_REBAR_CTRL, PCI_REBAR_CTRL_BAR_SIZE);
+    }
+    if (pcie_aer_init(d, PCI_ERR_VER, 0x1b8, PCI_ERR_SIZEOF, errp) < 0) {
+        return;
+    }
+    pcie_dev_ser_num_init(d, 0x2f4, 0x4e564d4f434b0001ULL);    /* "NVMOCK" 1: not a real card's */
+ext_done:
+
+    /* display and EDID */
+    s->scan_w = s->edid_info.prefx ? s->edid_info.prefx : 1920;
+    s->scan_h = s->edid_info.prefy ? s->edid_info.prefy : 1080;
+    s->scan_pitch = s->scan_w * 4;
+    s->scan_off = 0;
+    s->scan_changed = true;
+    s->edid_info.prefx = s->scan_w;
+    s->edid_info.prefy = s->scan_h;
+    if (!s->edid_info.name) {
+        s->edid_info.name = "NV-MOCK";
+    }
+    qemu_edid_generate(s->edid_blob, sizeof(s->edid_blob), &s->edid_info);
+    s->con = qemu_graphic_console_create(DEVICE(d), 0, &nv_mock_gfx_ops, s);
+
+    if (s->gop_file && !rom_build(s, errp)) {
+        return;
+    }
+    trace_nv_mock_realize(c->name, s->device_id, s->bar0_size, s->bar1_size, s->bar3_size, s->vram_size,
+                          s->bar1_drop_from, s->nregs);
+}
+
+static void nv_mock_exit(PCIDevice *d)
+{
+    NvMockState *s = NV_MOCK(d);
+    qemu_graphic_console_close(s->con);
+    msix_uninit(d, &s->bar0, &s->bar0);
+    msi_uninit(d);
+    pcie_aer_exit(d);
+    g_free(s->bar3_mem);
+    if (s->array) {
+        g_hash_table_destroy(s->array);
+    }
+}
+
+static void nv_mock_reset(DeviceState *dev)
+{
+    NvMockState *s = NV_MOCK(dev);
+    regs_reset(s);
+    msix_reset(PCI_DEVICE(dev));
+    trace_nv_mock_reset();
+}
+
+/* video memory is a sparse RAM of up to tens of GiB: not migrated */
+static const VMStateDescription vmstate_nv_mock = {
+    .name = "nv-mock",
+    .unmigratable = 1,
+};
+
+static void nv_mock_instance_init(Object *obj)
+{
+    PCI_DEVICE(obj)->cap_present |= QEMU_PCI_CAP_EXPRESS;
+    object_property_add(obj, "scanout", "str", nv_mock_get_scanout, nv_mock_set_scanout, NULL, NULL);
+}
+
+static const Property nv_mock_properties[] = {
+    DEFINE_PROP_STRING("card", NvMockState, card_name),
+    DEFINE_PROP_UINT32("device-id", NvMockState, device_id, 0),
+    DEFINE_PROP_UINT32("subsystem-vendor-id", NvMockState, subsys_vendor, 0),
+    DEFINE_PROP_UINT32("subsystem-id", NvMockState, subsys_id, 0),
+    DEFINE_PROP_UINT32("revision", NvMockState, revision, 0),
+    DEFINE_PROP_SIZE("bar0-size", NvMockState, bar0_size, 0),
+    DEFINE_PROP_SIZE("bar1-size", NvMockState, bar1_size, 0),
+    DEFINE_PROP_SIZE("bar3-size", NvMockState, bar3_size, 0),
+    DEFINE_PROP_SIZE("vram-size", NvMockState, vram_size, 0),
+    DEFINE_PROP_SIZE("bar1-drop-from", NvMockState, bar1_drop_from, 0),
+    DEFINE_PROP_BOOL("bar1-trace", NvMockState, bar1_trace, false),
+    DEFINE_PROP_UINT32("unmodelled-value", NvMockState, unimpl_value, NV_PRI_DECODE),
+    DEFINE_PROP_STRING("gop", NvMockState, gop_file),
+    DEFINE_PROP_STRING("regs", NvMockState, regs_spec),
+    DEFINE_PROP_BOOL("edid", NvMockState, enable_edid, true),
+    DEFINE_EDID_PROPERTIES(NvMockState, edid_info),
+};
+
+static void nv_mock_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+
+    k->vendor_id = NV_VENDOR_ID;
+    k->device_id = 0x2188;
+    k->class_id = PCI_CLASS_DISPLAY_VGA;
+    k->realize = nv_mock_realize;
+    k->exit = nv_mock_exit;
+    k->config_read = nv_mock_config_read;
+    k->config_write = nv_mock_config_write;
+    device_class_set_legacy_reset(dc, nv_mock_reset);
+    dc->desc = "mock NVIDIA GPU (PCI function, ID and BAR registers only; no GPU)";
+    dc->hotpluggable = false;
+    dc->vmsd = &vmstate_nv_mock;
+    device_class_set_props(dc, nv_mock_properties);
+    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
+}
+
+static const TypeInfo nv_mock_info = {
+    .name = TYPE_NV_MOCK,
+    .parent = TYPE_PCI_DEVICE,
+    .instance_size = sizeof(NvMockState),
+    .instance_init = nv_mock_instance_init,
+    .class_init = nv_mock_class_init,
+    .interfaces = (const InterfaceInfo[]) {
+        { INTERFACE_PCIE_DEVICE },
+        { },
+    },
+};
+
+static void nv_mock_register_types(void)
+{
+    type_register_static(&nv_mock_info);
+}
+
+type_init(nv_mock_register_types)

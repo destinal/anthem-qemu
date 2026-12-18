@@ -1,0 +1,25 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: MIT
+# Linux oracle guest: load NVIDIA's module, let it probe the mock, open the GPU once (that starts RM and GSP), print
+# what the driver said, power off. Kernel cmdline: nvreg="NVreg_X=Y ..." (module options), open=0 (probe only).
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null
+open=1; nvreg=""
+for a in $(cat /proc/cmdline); do case $a in open=*) open=${a#open=} ;; nvreg=*) nvreg="$nvreg ${a#nvreg=}" ;; esac; done
+echo "=== oracle: kernel $(uname -r), nvidia $(cat /nvidia-version)"
+for d in /sys/bus/pci/devices/*; do [ "$(cat $d/vendor)" = 0x10de ] && echo "=== PCI $(basename $d) $(cat $d/vendor):$(cat $d/device) class $(cat $d/class) sub $(cat $d/subsystem_vendor):$(cat $d/subsystem_device)" && cat $d/resource | head -7; done
+echo "=== insmod nvidia.ko$nvreg"
+insmod /lib/modules/nvidia.ko $nvreg; echo "insmod rc=$?"
+sleep 2
+for d in /sys/bus/pci/devices/*; do [ "$(cat $d/vendor)" = 0x10de ] && echo "=== driver bound to $(basename $d): $(basename $(readlink $d/driver) 2>/dev/null || echo none)"; done
+cat /proc/driver/nvidia/gpus/*/information 2>/dev/null
+if [ "$open" = 1 ]; then
+	mknod -m 666 /dev/nvidiactl c 195 255; mknod -m 666 /dev/nvidia0 c 195 0
+	echo "=== open /dev/nvidia0 (starts RM: rm_init_adapter, GSP)"
+	t0=$(cut -d' ' -f1 /proc/uptime)
+	( exec 3</dev/nvidia0 && echo "open succeeded" ) 2>&1
+	echo "open took $(awk -v a=$t0 -v b=$(cut -d' ' -f1 /proc/uptime) 'BEGIN{print b-a}') s"
+fi
+echo "=== dmesg (NVRM)"; dmesg | grep -iE "nvrm|nvidia" | tail -200
+echo "=== oracle done"
+poweroff -f
