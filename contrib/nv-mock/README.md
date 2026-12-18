@@ -222,3 +222,35 @@ New device properties, and where their behaviour comes from:
 | EDID 4K60 DP, 1440p144 HDMI, 1080p60 DP | boot mode followed: surfaces 3840x2160 pitch 15360 at BAR1+0x1fb0000, 2560x1440 pitch 10240 at +0xe10000, 1920x1080; all lit |
 | no monitor (no EDID) | lit 1920x1080 anyway: the mock path never reads an EDID |
 | hot-plug after lit: monitor changed to 4K60, or unplugged | no reaction (nothing in NVClean watches for it; the mock has no display engine to raise one) |
+
+## Maxwell GM204 (GTX 970), first stage, 2026-12-18
+
+`card=gm204`, `vbios=FILE` (a legacy image put before the GOP image, or alone without `gop=`). For the nouveau-based
+AnathemaNouveau kext (`anv=1`), tested as a black box: only its TESTPLAN.md and hub posts were read.
+
+| What | Value | Source |
+|---|---|---|
+| PCI ID | 10de:13c2, class 030000, revision a1 | NVIDIA 580.196.11 `supportedchips.html` (13C2 "GeForce GTX 970"); revision assumed |
+| BOOT_0 / BOOT_42 | 0x124000a1 / 0x124a1000 | nv_ref.h field layout, ARCHITECTURE_GM200 0x12; nv_arch.h GPU_IMPLEMENTATION_GM204 4 |
+| Configuration space | PM 0x60, MSI 0x68 (1 vector), PCIe 0x78, VC 0x100, AER 0x420; no MSI-X, no FLR | gm107 dev_nv_xve.h (no MSI-X header, no FLR field there); PM offset and MSI count assumed |
+| BARs | BAR0 16 MiB, BAR1 256 MiB, BAR3 32 MiB (64-bit pref), I/O 128, ROM 128 KiB; 4 GiB video memory | assumption (public specifications) until the real 970 is dumped |
+| Registers | BOOT_0/1/42, PMC_ENABLE 0x200 (PDISP init enabled), PBUS_INTR_0, BAR0_WINDOW 0x1700, BAR1/BAR2_BLOCK 0x1704/0x1714, BIND_STATUS 0x1710, PTIMER CFG0/CFG1 (108 MHz reference init values), TIME_0/TIME_1 (the guest's nanoseconds), GR_TICK_FREQ, UFLUSH 0x70000-0x70010 (done at once), PFB MMU_INVALIDATE(_PDB) (trigger self-clears), NISO_FLUSH_SYSMEM_ADDR, FUSE_STATUS_OPT_DISPLAY 0x21c04, NV_PCFG mirror, PROM, PRAMIN | maxwell/gm107 dev_pmc, dev_bus, dev_timer, dev_flush, dev_fb, dev_fuse, dev_nv_xve, dev_ram (ogkm, MIT) |
+| VBIOS | synthetic (contrib/nv-mock/vbios/mkvbios.py, strings say SYNTHETIC): PCIR; BIT 1.00 with 'B' (BIOSDATA, version 84.04.00.00, OEM 0xFF) and 'p' (falcon data v2 → falcon ucode table v1: DEVINIT and PRE_OS entries for the PMU with empty v1 descriptors); DCB 4.1 (DP on pad macro 0 / CCB 0 / connector 0, HDMI on pad macro 1 / CCB 1 / connector 1, heads 0-3, DP 4 lanes 5.4 Gbps); CCB 4.1; GPIO 4.1 (hot-plug A pin 16, hot-plug B pin 17); connector table 4.0 (0x46 DP, 0x61 HDMI-A) | open-gpu-doc BIOS-Information-Table and DCB-4.x-Specification; falcon table header/entry layout also in ogkm kern_vbios.c; **envytools nvbios** (not NVIDIA, outside rnndb, flagged): DCB pointer at 0x36, application ids DEVINIT 0x04 / PRE_OS 0x01, target PMU 0x01, v1 descriptor layout |
+| Register names in traces | for addresses NVIDIA does not document | envytools rnndb (`lookup -a GM204`), names only |
+
+envytools' own parser (`nvbios`) reads the synthetic image: BIT, 'p', the falcon table, DCB, GPIO and connector tables
+as built. It disagrees with NVIDIA's DCB document on two points: it expects a 5-byte CCB 4.1 header (NVIDIA: 6) and
+does not know BIT 'B' version 1/2 at these sizes.
+
+Results so far:
+- NVIDIA's 580.196.11 driver (proprietary, built for the host kernel, in the Linux oracle VM): binds the mock, then
+  "RmInitAdapter failed! (0x22:0x40:897)" after BOOT_0/1/42, PBUS 0x1070, BOOT_2 0x8, PCLOCK 0x1373a0 and PDISPLAY
+  0x610018 (rnndb names; all unmodelled, no NVIDIA documentation for them).
+- AnathemaNouveau 981f9544f01c (`anv=1`), on the boot screen (GOP) and with std VGA as the boot display (no ROM GOP):
+  identifies "NVIDIA GM204 (124000a1)", reads the whole ROM through PROM, finds the DCB, takes the no-boot-screen path
+  with std VGA, then stops at "devinit: VBIOS PMU init data not found", preinit -22, and goes back cleanly. It prints
+  "bios: version 00.00.00.00.00" for an image whose BIT_BIOSDATA says 84.04.00.00.FF.
+  **Mock vs kext disagree** on the VBIOS: the kext does not find in the synthetic image the PMU init data it needs
+  (nor, apparently, the BIOS version), although the image follows NVIDIA's BIT and falcon-table formats. NVIDIA's
+  public material does not describe Maxwell's devinit PMU data, so the mock cannot be made to match without the real
+  970's VBIOS (to be loaded locally with `vbios=`, never committed).

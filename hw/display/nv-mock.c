@@ -45,7 +45,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvMockState, NV_MOCK)
 
 #define NV_VENDOR_ID 0x10de
 
-enum { FAM_TURING, FAM_AMPERE, FAM_ADA, FAM_BLACKWELL };
+enum { FAM_MAXWELL, FAM_TURING, FAM_AMPERE, FAM_ADA, FAM_BLACKWELL };
 
 /* What differs between the cards the mock can be. Sources: docs/nv-mock.md, "Sources of truth". */
 typedef struct NvMockCard {
@@ -67,6 +67,12 @@ typedef struct NvMockCard {
 
 static const NvMockCard nv_mock_cards[] = {
     /* GTX 1650 (TU116): 2188 from ogkm README; chip 0x168 = ARCHITECTURE_TU100 0x16, IMPLEMENTATION_TU116 8 */
+    /* GTX 970 (GM204): 13C2 from NVIDIA's 580.196.11 supportedchips.html; chip 0x124 = nv_ref.h ARCHITECTURE_GM200
+     * 0x12 and nv_arch.h GPU_IMPLEMENTATION_GM204 4. Configuration layout from gm107 dev_nv_xve.h (MSI 0x68, PCIe
+     * 0x78, VC 0x100, AER 0x420; no MSI-X header, no FLR field). BAR sizes and 4 GiB of video memory: public
+     * specifications (assumption until the real 970 is dumped) */
+    { "gm204", FAM_MAXWELL, 0x13c2, 0x10de, 0x0000, 0xa1, 0x124,
+      16 * MiB, 256 * MiB, 32 * MiB, 4 * GiB, 0, 0x60, 0x68, 0x78, 0, 1, false, 0 },
     { "tu116", FAM_TURING, 0x2188, 0x10de, 0x0000, 0xa1, 0x168,
       16 * MiB, 256 * MiB, 32 * MiB, 4 * GiB, 0,
       /* MSI 0x68 (NV_XVE_MSI_CTRL), PCIe 0x78 (DEVICE_CAPABILITY 0x7c, LINK_CAPABILITIES 0x84), MSI-X 0xc8
@@ -111,6 +117,8 @@ enum {
     R_BAR1_BLOCK,   /* binds BAR1 (mode, target, instance block); the bind completes at once */
     R_BAR2_BLOCK,
     R_EN_SET,       /* writes set bits in the register at offset 'reset' */
+    R_TIME0,        /* PTIMER: the low and high halves of a nanosecond clock */
+    R_TIME1,
     R_EN_CLEAR,     /* writes clear them */
     R_ARRAY,        /* (ranges only) plain storage, reset 0 */
     R_PCFG,         /* (ranges only) the PCI configuration space, mirrored in BAR0 */
@@ -137,12 +145,13 @@ typedef struct NvMockReg {
 #define TU (1 << FAM_TURING | 1 << FAM_AMPERE | 1 << FAM_ADA)
 #define BW (1 << FAM_BLACKWELL)
 #define TO (1 << FAM_TURING)                    /* Turing only */
+#define MX (1 << FAM_MAXWELL)                   /* Maxwell (maxwell/gm107 headers) */
 #define AA (1 << FAM_AMPERE | 1 << FAM_ADA)     /* Ampere and Ada only */
 
 /* Sorted by offset. Field layouts and reset values: ogkm-620.70.06/620.85.02 src/common/inc/swref/published. */
 static const NvMockReg nv_mock_regs[] = {
-    { 0x000000, 0, 0, 0, R_BOOT0, TU | BW, "NV_PMC_BOOT_0" },
-    { 0x000004, 0, 0, 0, R_PLAIN, TU | BW, "NV_PMC_BOOT_1" },             /* VGPU 17:16 = REAL (0) */
+    { 0x000000, 0, 0, 0, R_BOOT0, MX | TU | BW, "NV_PMC_BOOT_0" },
+    { 0x000004, 0, 0, 0, R_PLAIN, MX | TU | BW, "NV_PMC_BOOT_1" },             /* VGPU 17:16 = REAL (0) */
     /* tu102 dev_pmc.h: pending interrupts (none), enables (set/clear arrays below) */
     { 0x000100, 0, 0, 0, R_PLAIN, TU, "NV_PMC_INTR(0)" },
     { 0x000104, 0, 0, 0, R_PLAIN, TU, "NV_PMC_INTR(1)" },
@@ -152,20 +161,41 @@ static const NvMockReg nv_mock_regs[] = {
     { 0x000164, 0x000144, 0, 0, R_EN_SET, TU, "NV_PMC_INTR_EN_SET(1)" },
     { 0x000180, 0x000140, 0, 0, R_EN_CLEAR, TU, "NV_PMC_INTR_EN_CLEAR(0)" },
     { 0x000184, 0x000144, 0, 0, R_EN_CLEAR, TU, "NV_PMC_INTR_EN_CLEAR(1)" },
-    { 0x000a00, 0, 0, 0, R_BOOT42, TU | BW, "NV_PMC_BOOT_42" },
+    /* gm107 dev_pmc.h: DEVICE(i) enables; PDISP 30 init ENABLED (the other bits: no init value given, 0 assumed) */
+    { 0x000200, 0x40000000, 0xffffffff, 0, R_PLAIN, MX, "NV_PMC_ENABLE" },
+    { 0x000a00, 0, 0, 0, R_BOOT42, MX | TU | BW, "NV_PMC_BOOT_42" },
+    /* gm107 dev_flush.h: FB_FLUSH, L2_* (a write starts one, reads show it done: 0) */
+    { 0x070000, 0, 0, 0, R_PLAIN, MX, "NV_UFLUSH_FB_FLUSH" },
+    { 0x070004, 0, 0, 0, R_PLAIN, MX, "NV_UFLUSH_L2_SYSMEM_INVALIDATE" },
+    { 0x070008, 0, 0, 0, R_PLAIN, MX, "NV_UFLUSH_L2_PEERMEM_INVALIDATE" },
+    { 0x07000c, 0, 0, 0, R_PLAIN, MX, "NV_UFLUSH_L2_CLEAN_COMPTAGS" },
+    { 0x070010, 0, 0, 0, R_PLAIN, MX, "NV_UFLUSH_L2_FLUSH_DIRTY" },
+    /* gm107 dev_timer.h: TIME_0 NSEC 31:5, TIME_1 NSEC 28:0 (the guest's nanoseconds); CFG0/1 the 108 MHz reference
+     * init values; GR_TICK_FREQ SELECT init 5 */
+    { 0x009300, 0x0007001b, 0x0007001f, 0, R_PLAIN, MX, "NV_PTIMER_TIMER_CFG0" },
+    { 0x009304, 0x00000009, 0x0000003f, 0, R_PLAIN, MX, "NV_PTIMER_TIMER_CFG1" },
+    { 0x009400, 0, 0, 0, R_TIME0, MX, "NV_PTIMER_TIME_0" },
+    { 0x009410, 0, 0, 0, R_TIME1, MX, "NV_PTIMER_TIME_1" },
+    { 0x009480, 5, 7, 0, R_PLAIN, MX, "NV_PTIMER_GR_TICK_FREQ" },
     /* gm107 dev_bus.h: no PRI or bus errors pending */
-    { 0x001100, 0, 0, 0xffffffff, R_PLAIN, TU, "NV_PBUS_INTR_0" },
+    { 0x001100, 0, 0, 0xffffffff, R_PLAIN, MX | TU, "NV_PBUS_INTR_0" },
     /* maxwell/gm107/dev_bus.h (the TU1xx HAL uses it): BASE 23:0, TARGET 25:24, init 0 */
-    { 0x001700, 0, 0x03ffffff, 0, R_WINDOW, TU, "NV_PBUS_BAR0_WINDOW" },
+    { 0x001700, 0, 0x03ffffff, 0, R_WINDOW, MX | TU, "NV_PBUS_BAR0_WINDOW" },
     /* turing/tu102/dev_bus.h: PTR 27:0, TARGET 29:28, MODE 31, init 0 */
-    { 0x001704, 0, 0xbfffffff, 0, R_PLAIN, TU, "NV_PBUS_BAR1_BLOCK" },
+    { 0x001704, 0, 0xbfffffff, 0, R_PLAIN, MX | TU, "NV_PBUS_BAR1_BLOCK" },
+    /* gm107 dev_bus.h: BAR1 PENDING 0, OUTSTANDING 1, BAR2 2/3; binds complete at once */
+    { 0x001710, 0, 0, 0, R_PLAIN, MX, "NV_PBUS_BIND_STATUS" },
     /* turing/tu102/dev_bus.h: as BAR1, plus DEBUG_CYA 30 init 1 */
-    { 0x001714, 0x40000000, 0xffffffff, 0, R_PLAIN, TU, "NV_PBUS_BAR2_BLOCK" },
+    { 0x001714, 0x40000000, 0xffffffff, 0, R_PLAIN, MX | TU, "NV_PBUS_BAR2_BLOCK" },
     /* hopper/gh100/hwproject.h NV_XAL_BASE_ADDRESS 0x10f000 (kbusConstructXalApertures_GH100, used for GB20x)
      * + blackwell/gb100/dev_nv_xal_ep_zb.h BAR0_WINDOW 0xd40: BASE 22:0, init 0, shift 16 */
     { 0x10fd40, 0, 0x007fffff, 0, R_WINDOW, BW, "NV_XAL_EP_ZB_BAR0_WINDOW" },
     /* gm107 dev_fb.h: ADR_39_08 31:0, init 0 */
-    { 0x100c10, 0, 0xffffffff, 0, R_PLAIN, TU, "NV_PFB_NISO_FLUSH_SYSMEM_ADDR" },
+    { 0x100c10, 0, 0xffffffff, 0, R_PLAIN, MX | TU, "NV_PFB_NISO_FLUSH_SYSMEM_ADDR" },
+    /* gm107 dev_fb.h: INVALIDATE_PDB ADDR 31:4 APERTURE 1; INVALIDATE: ALL_VA 0, ALL_PDB 1, HUBTLB_ONLY 2, TRIGGER 31
+     * (write-only, self-clearing: the invalidate completes at once) */
+    { 0x100cb8, 0, 0xfffffff2, 0, R_PLAIN, MX, "NV_PFB_PRI_MMU_INVALIDATE_PDB" },
+    { 0x100cbc, 0, 0x7fffffff, 0, R_PLAIN, MX, "NV_PFB_PRI_MMU_INVALIDATE" },
     /* ga100 dev_fb.h: ADR_63_40 23:0 */
     { 0x100c40, 0, 0x00ffffff, 0, R_PLAIN, AA, "NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI" },
     /* tu102/ga102 dev_gc6_island.h (+_addendum): the VBIOS's boot progress, readable at level 0 (READ_PROTECTION
@@ -175,7 +205,7 @@ static const NvMockReg nv_mock_regs[] = {
     /* gb100 dev_nv_xal_ep_zb.h (XAL base 0x10f000): no PRI errors pending */
     { 0x10f100, 0, 0, 0xffffffff, R_PLAIN, BW, "NV_XAL_EP_ZB_INTR_0" },
     /* gm107 dev_fuse.h: DATA 0 = display ENABLE (both cards have display outputs) */
-    { 0x021c04, 0, 0, 0, R_PLAIN, TO, "NV_FUSE_STATUS_OPT_DISPLAY" },
+    { 0x021c04, 0, 0, 0, R_PLAIN, MX | TO, "NV_FUSE_STATUS_OPT_DISPLAY" },
     /* ga100 dev_fuse.h: NV_FUSE_STATUS_OPT_DISPLAY moved to 0x820c04 from Ampere on (same register as GB's FUSE_ZB) */
     { 0x820c04, 0, 0, 0, R_PLAIN, AA, "NV_FUSE_STATUS_OPT_DISPLAY" },
     /* gh100 dev_fuse.h: DATA 1 = YES, debug disabled, as on production silicon (assumed: retail cards) */
@@ -208,10 +238,10 @@ static const NvMockReg nv_mock_regs[] = {
 static const NvMockRange nv_mock_ranges[] = {
     /* tu102 dev_nv_xve.h NV_PCFG 0x88fff:0x88000; gh100 dev_xtl_ep_pri.h NV_EP_PCFGM 0x92fff:0x92000 (GB20x reads its
      * PCIe capability and SR-IOV headers there): the configuration space, as seen from BAR0 */
-    { 0x088000, 0x089000, R_PCFG, TU, "NV_PCFG" },
+    { 0x088000, 0x089000, R_PCFG, MX | TU, "NV_PCFG" },
     { 0x092000, 0x093000, R_PCFG, BW, "NV_EP_PCFGM" },
     /* tu102 dev_ext_devices.h NV_PROM_DATA(i) 0x300000+i: the ROM, byte-wide */
-    { 0x300000, 0x400000, R_PROM, TU, "NV_PROM_DATA" },
+    { 0x300000, 0x400000, R_PROM, MX | TU, "NV_PROM_DATA" },
     /* tu102 dev_vm.h (FULL_PHYS_OFFSET 0xb80000): CPU_INTR_LEAF(i) 0x1000, _EN_SET(i) 0x1200, _EN_CLEAR(i) 0x1400,
      * TOP(i) 0x1600, TOP_EN_SET/CLEAR 0x1608/0x1610: interrupt tree, storage only (nothing ever pends) */
     { 0xb81000, 0xb81620, R_ARRAY, TU | BW, "NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR" },
@@ -249,6 +279,7 @@ struct NvMockState {
     uint32_t bar_stuck_zero;    /* bit per BAR: its address register never takes an address (sizing still works) */
     char *edid_preset, *connector;
     char *gop_file;
+    char *vbios_file;
     char *regs_spec;
     char *regs_file;
     qemu_edid_info edid_info;
@@ -533,6 +564,10 @@ static uint64_t nv_mock_bar0_read(void *opaque, hwaddr addr, unsigned size)
         }
         trace_nv_mock_bar0_unmodelled_read(addr, size, s->unimpl_value);
         return s->unimpl_value;
+    }
+    if (s->reg[i].kind == R_TIME0 || s->reg[i].kind == R_TIME1) {
+        uint64_t ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        s->val[i] = s->reg[i].kind == R_TIME0 ? (uint32_t)ns & ~0x1fu : (uint32_t)(ns >> 32) & 0x1fffffff;
     }
     v = s->val[i] >> ((addr & 3) * 8);
     if (size < 4) {
@@ -949,26 +984,54 @@ static void put16(uint8_t *p, uint16_t v) { stw_le_p(p, v); }
 static bool rom_build(NvMockState *s, Error **errp)
 {
     PCIDevice *d = PCI_DEVICE(s);
-    g_autofree uint8_t *efi = NULL;
-    gsize efi_len;
-    uint64_t img_off = 0x200, info_off, total, rom_size;
+    g_autofree uint8_t *efi = NULL, *legacy = NULL;
+    gsize efi_len, legacy_len = 0;
+    uint64_t img_off = 0x200, info_off, total, rom_size, base = 0;
     uint8_t *rom;
     NvMockGopInfo info = { 0 };
 
-    if (!g_file_get_contents(s->gop_file, (gchar **)&efi, &efi_len, NULL) || efi_len < 0x100 ||
-        efi[0] != 'M' || efi[1] != 'Z') {
+    if (s->gop_file && (!g_file_get_contents(s->gop_file, (gchar **)&efi, &efi_len, NULL) || efi_len < 0x100 ||
+        efi[0] != 'M' || efi[1] != 'Z')) {
         error_setg(errp, "nv-mock: gop=%s is not a readable EFI image", s->gop_file);
         return false;
     }
+    /* vbios=: a legacy (code type 0) image first, as on a real card, ending in its own PCIR with "not last" */
+    if (s->vbios_file) {
+        if (!g_file_get_contents(s->vbios_file, (gchar **)&legacy, &legacy_len, NULL) || legacy_len < 512 ||
+            legacy[0] != 0x55 || legacy[1] != 0xaa || legacy_len % 512) {
+            error_setg(errp, "nv-mock: vbios=%s is not a ROM image (55 AA, a multiple of 512 bytes)", s->vbios_file);
+            return false;
+        }
+        base = legacy_len;
+    }
+    if (!s->gop_file) {
+        efi_len = 0;
+    }
     info_off = QEMU_ALIGN_UP(img_off + efi_len, 16);
-    total = QEMU_ALIGN_UP(info_off + sizeof(info), 512);
-    rom_size = MAX(pow2ceil(total), 128 * KiB);     /* the real cards' expansion ROM is 128 KiB */
+    total = s->gop_file ? QEMU_ALIGN_UP(info_off + sizeof(info), 512) : 0;
+    rom_size = MAX(pow2ceil(base + total), 128 * KiB);     /* the real cards' expansion ROM is 128 KiB */
 
     if (!memory_region_init_rom(&s->rom, OBJECT(s), "nv-mock.rom", rom_size, errp)) {
         return false;
     }
     rom = memory_region_get_ram_ptr(&s->rom);
     memset(rom, 0xff, rom_size);
+    if (legacy) {
+        memcpy(rom, legacy, legacy_len);
+        if (!s->gop_file) {
+            /* nothing follows: the legacy image is the last one (PCIR indicator bit 7) */
+            uint16_t pcir = lduw_le_p(rom + 0x18);
+            if (pcir + 0x16 < legacy_len && !memcmp(rom + pcir, "PCIR", 4)) {
+                rom[pcir + 0x15] |= 0x80;
+            }
+        }
+    }
+    if (!s->gop_file) {
+        pci_register_bar(d, PCI_ROM_SLOT, 0, &s->rom);
+        trace_nv_mock_rom(s->vbios_file, legacy_len, rom_size);
+        return true;
+    }
+    rom += base;
     memset(rom, 0, total);
     /* EFI PCI expansion ROM header (UEFI spec 2.10, 14.4.2) */
     put16(rom + 0x00, 0xaa55);
@@ -1150,18 +1213,20 @@ static void nv_mock_realize(PCIDevice *d, Error **errp)
     if (pcie_cap_init(d, c->pcie_pos, PCI_EXP_TYPE_LEG_END, 0, errp) < 0) {
         return;
     }
-    pcie_cap_flr_init(d);
+    if (c->family != FAM_MAXWELL) {
+        pcie_cap_flr_init(d);       /* (Maxwell: no Function Level Reset) */
+    }
     if (c->devcap) {
         pci_set_long(cfg + c->pcie_pos + PCI_EXP_DEVCAP, c->devcap);
         pci_set_long(cfg + c->pcie_pos + PCI_EXP_DEVCAP2, c->devcap2);
         pci_set_long(cfg + c->pcie_pos + PCI_EXP_LNKCAP, c->lnkcap);
     }
     /* (a BAR0 too small to hold the table: no MSI-X capability) */
-    if (NV_MSIX_PBA + 0x1000 <= s->bar0_size &&
+    if (c->msix_pos && NV_MSIX_PBA + 0x1000 <= s->bar0_size &&
         msix_init(d, c->msix_vectors, &s->bar0, 0, NV_MSIX_TABLE, &s->bar0, 0, NV_MSIX_PBA, c->msix_pos, errp) < 0) {
         return;
     }
-    if (c->family == FAM_TURING) {
+    if (c->family == FAM_TURING || c->family == FAM_MAXWELL) {
         /* gm107 dev_nv_xve.h: VC 0x100 (NV_XVE_VCCAP_HDR), AER 0x420 (NV_XVE_AER_UNCORR_ERR 0x424) */
         pcie_add_capability(d, PCI_EXT_CAP_ID_VC, 1, 0x100, 0x20);
         if (pcie_aer_init(d, PCI_ERR_VER, 0x420, PCI_ERR_SIZEOF, errp) < 0) {
@@ -1212,7 +1277,7 @@ ext_done:
     }
     s->con = qemu_graphic_console_create(DEVICE(d), 0, &nv_mock_gfx_ops, s);
 
-    if (s->gop_file && !rom_build(s, errp)) {
+    if ((s->gop_file || s->vbios_file) && !rom_build(s, errp)) {
         return;
     }
     if (s->fallen) {
@@ -1288,6 +1353,7 @@ static const Property nv_mock_properties[] = {
     DEFINE_PROP_STRING("edid-preset", NvMockState, edid_preset),
     DEFINE_PROP_STRING("connector", NvMockState, connector),
     DEFINE_PROP_STRING("gop", NvMockState, gop_file),
+    DEFINE_PROP_STRING("vbios", NvMockState, vbios_file),
     DEFINE_PROP_STRING("regs", NvMockState, regs_spec),
     DEFINE_PROP_STRING("regs-file", NvMockState, regs_file),
     DEFINE_PROP_BOOL("edid", NvMockState, enable_edid, true),
