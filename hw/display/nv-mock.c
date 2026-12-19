@@ -25,6 +25,7 @@
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qemu/cutils.h"
+#include "qemu/timer.h"
 #include "hw/pci/pci_device.h"
 #include "hw/pci/pcie.h"
 #include "hw/pci/msi.h"
@@ -118,11 +119,18 @@ enum {
     R_BAR2_BLOCK,
     R_EN_SET,       /* writes set bits in the register at offset 'reset' */
     R_TIME0,        /* PTIMER: the low and high halves of a nanosecond clock */
+    R_PMC_INTR,     /* (Maxwell) the interrupt summary, computed */
+    R_PMC_INTR_EN,
+    R_POSTED,
     R_TIME1,
     R_EN_CLEAR,     /* writes clear them */
     R_ARRAY,        /* (ranges only) plain storage, reset 0 */
     R_PCFG,         /* (ranges only) the PCI configuration space, mirrored in BAR0 */
     R_PROM,         /* (ranges only) the expansion ROM's contents, byte-wide */
+    R_PGPIO,        /* (ranges only, Maxwell) PGPIO: I2C bit-bang ports, GPIO pins, their interrupts */
+    R_PDISP_INTR,   /* (ranges only, Maxwell) PDISP interrupt registers */
+    R_FBPA,         /* (ranges only, Maxwell) per-partition status: MEM_AMOUNT at +0x20c */
+    R_PDISP_OR,     /* (ranges only, Maxwell) output resources: DAC, SOR, PIOR */
 };
 
 /* Ranges of BAR0 with one behaviour. */
@@ -161,6 +169,13 @@ static const NvMockReg nv_mock_regs[] = {
     { 0x000164, 0x000144, 0, 0, R_EN_SET, TU, "NV_PMC_INTR_EN_SET(1)" },
     { 0x000180, 0x000140, 0, 0, R_EN_CLEAR, TU, "NV_PMC_INTR_EN_CLEAR(0)" },
     { 0x000184, 0x000144, 0, 0, R_EN_CLEAR, TU, "NV_PMC_INTR_EN_CLEAR(1)" },
+    /* NVIDIA open-gpu-doc volta/gv100 pri_mmu_both.ref.txt: NV_PFB_PRI_MMU_CTRL 0x100c80, reset PRI_FIFO_EMPTY 15 =
+     * TRUE and PRI_FIFO_SPACE 23:16 = 32 (the PRI FIFO is idle), writable 12:1, 26:24, 30:28. The same register and
+     * layout on Maxwell is an ASSUMPTION (gm107's published dev_fb.h does not list it) */
+    { 0x100c80, 0x00208000, 0x77001ffe, 0, R_PLAIN, MX, "NV_PFB_PRI_MMU_CTRL" },
+    /* rnndb pmc.xml: INTR_HOST 0x100 (computed), INTR_EN_HOST 0x140 (HARDWARE 0) */
+    { 0x000100, 0, 0, 0, R_PMC_INTR, MX, "NV_PMC_INTR_HOST" },
+    { 0x000140, 0, 0x3, 0, R_PMC_INTR_EN, MX, "NV_PMC_INTR_EN_HOST" },
     /* gm107 dev_pmc.h: DEVICE(i) enables; PDISP 30 init ENABLED (the other bits: no init value given, 0 assumed) */
     { 0x000200, 0x40000000, 0xffffffff, 0, R_PLAIN, MX, "NV_PMC_ENABLE" },
     { 0x000a00, 0, 0, 0, R_BOOT42, MX | TU | BW, "NV_PMC_BOOT_42" },
@@ -206,6 +221,40 @@ static const NvMockReg nv_mock_regs[] = {
     { 0x10f100, 0, 0, 0xffffffff, R_PLAIN, BW, "NV_XAL_EP_ZB_INTR_0" },
     /* gm107 dev_fuse.h: DATA 0 = display ENABLE (both cards have display outputs) */
     { 0x021c04, 0, 0, 0, R_PLAIN, MX | TO, "NV_FUSE_STATUS_OPT_DISPLAY" },
+    /* Memory and GPC topology, the procedure in NVIDIA open-gpu-doc pascal/gp100-fbpa.txt ("Maxwell & later"), the
+     * addresses and fields (VALUE 4:0) from open-gpu-doc turing/tu104 dev_top.ref.txt. GM204 values from NVIDIA's
+     * GTX 980/970 material: 4 GPCs of 4 SMMs, a 256-bit bus = 4 x 64-bit partitions, one FBPA per FBP before
+     * Pascal (gp100-fbpa.txt), 2 L2 slices (LTCs) per partition; the 970 has one of the 8 L2/ROP units disabled
+     * (NVIDIA, January 2015: 56 ROPs, 1792 KB L2). SLICES_PER_LTC and which LTC is fused off are ASSUMPTIONS */
+    { 0x022430, 4, 0, 0, R_PLAIN, MX, "NV_PTOP_SCAL_NUM_GPCS" },
+    { 0x022434, 4, 0, 0, R_PLAIN, MX, "NV_PTOP_SCAL_NUM_TPC_PER_GPC" },
+    { 0x022438, 4, 0, 0, R_PLAIN, MX, "NV_PTOP_SCAL_NUM_FBPS" },
+    { 0x02243c, 4, 0, 0, R_PLAIN, MX, "NV_PTOP_SCAL_NUM_FBPAS" },
+    { 0x022450, 2, 0, 0, R_PLAIN, MX, "NV_PTOP_SCAL_NUM_LTC_PER_FBP" },
+    { 0x022454, 8, 0, 0, R_PLAIN, MX, "NV_PTOP_SCAL_NUM_LTCS" },
+    { 0x022458, 1, 0, 0, R_PLAIN, MX, "NV_PTOP_SCAL_NUM_FBPA_PER_FBP" },
+    { 0x02245c, 4, 0, 0, R_PLAIN, MX, "NV_PTOP_SCAL_NUM_SLICES_PER_LTC" },
+    /* rnndb PUNITS.DESIGN_HEAD_COUNT [envytools rnndb, name only]; 4 from NVIDIA's GTX 970 spec (4 displays at once) */
+    { 0x022448, 4, 0, 0, R_PLAIN, MX, "PUNITS_DESIGN_HEAD_COUNT" },
+    { 0x021c14, 0, 0, 0, R_PLAIN, MX, "NV_FUSE_STATUS_OPT_FBIO" },
+    { 0x021d70, 0, 0, 0, R_PLAIN, MX, "NV_FUSE_STATUS_OPT_ROP_L2_FBP(0)" },
+    { 0x021d74, 0, 0, 0, R_PLAIN, MX, "NV_FUSE_STATUS_OPT_ROP_L2_FBP(1)" },
+    { 0x021d78, 0, 0, 0, R_PLAIN, MX, "NV_FUSE_STATUS_OPT_ROP_L2_FBP(2)" },
+    { 0x021d7c, 0x2, 0, 0, R_PLAIN, MX, "NV_FUSE_STATUS_OPT_ROP_L2_FBP(3)" },
+    /* rnndb pstraps.xml g80_straps0 [envytools rnndb, layout]: BAR1_SIZE 15:14 = 256MB, DEVICE_ID_0_3 13:10 = 2
+     * (0x13c2), ROM_TYPE 23:22 = SPI. RAMCFG 5:2 = 0 and the rest are ASSUMPTIONS (the board's straps are unknown) */
+    { 0x101000, 0x00408800, 0, 0, R_PLAIN, MX, "NV_PSTRAPS_STRAPS0_PRIMARY" },
+    /* interrupt enables a driver read-modify-writes: rnndb pmc.xml INTR_MASK_HOST/NRHOST, PBUS INTR_EN, PTIMER
+     * INTR_EN, g80_pdisplay.xml INTR_HOST_2_EN [envytools rnndb, names only]; plain storage, no effect modelled */
+    { 0x000640, 0, ~0u, 0, R_PLAIN, MX, "PMC_INTR_MASK_HOST" },
+    { 0x000644, 0, ~0u, 0, R_PLAIN, MX, "PMC_INTR_MASK_NRHOST" },
+    { 0x001140, 0, ~0u, 0, R_PLAIN, MX, "PBUS_INTR_EN" },
+    { 0x009140, 0, ~0u, 0, R_PLAIN, MX, "PTIMER_INTR_EN" },
+    { 0x6100b0, 0, ~0u, 0, R_PLAIN, MX, "PDISP_INTR_HOST_2_EN" },
+    /* rnndb PUNITS+0xc ("UNK00C"): no documentation anywhere. Bit 1 set = "the board firmware POSTed the card": an
+     * ASSUMPTION found by black-box runs of AnathemaNouveau (without it the driver runs the VBIOS devinit on the PMU,
+     * which a mock cannot); posted=off clears it. To be checked against the real 970's trace */
+    { 0x02240c, 0x2, 0, 0, R_POSTED, MX, "PUNITS_UNK00C" },
     /* ga100 dev_fuse.h: NV_FUSE_STATUS_OPT_DISPLAY moved to 0x820c04 from Ampere on (same register as GB's FUSE_ZB) */
     { 0x820c04, 0, 0, 0, R_PLAIN, AA, "NV_FUSE_STATUS_OPT_DISPLAY" },
     /* gh100 dev_fuse.h: DATA 1 = YES, debug disabled, as on production silicon (assumed: retail cards) */
@@ -242,6 +291,23 @@ static const NvMockRange nv_mock_ranges[] = {
     { 0x092000, 0x093000, R_PCFG, BW, "NV_EP_PCFGM" },
     /* tu102 dev_ext_devices.h NV_PROM_DATA(i) 0x300000+i: the ROM, byte-wide */
     { 0x300000, 0x400000, R_PROM, MX | TU, "NV_PROM_DATA" },
+    /* rnndb io/pnvio.xml PGPIO (GF119-): I2C[i] 0xd000+i*0x20 (BITBANG +0x14: SCL_OUT 0, SDA_OUT 1, MODE 3:2, SCL_IN 4,
+     * SDA_IN 5), GPIO[i] 0xd610+i*4 (OUT 12, OE 13, IN 14), GPIO_OUT_TRIGGER 0xd604, INTR_HOST GPIO_INTR_0/1 0xdc00/
+     * 0xdc80 (rise 15:0, fall 31:16) and their _EN at +8 [envytools rnndb, names and layout only] */
+    { 0x00d000, 0x00e000, R_PGPIO, MX, "PGPIO" },
+    /* NVIDIA disp/v02_04 dev_disp.h: NV_PDISP_DSI_RM_INTR_DISPATCH 0x610088 (HEAD i pending), INTR_HEAD(i) 0x6100bc +
+     * i*0x800 (VBLANK 0, write 1 to reset); rnndb g80_pdisplay.xml GF119-: INTR_HOST_HEAD_EN 0x6100c0 + i*0x800 */
+    { 0x610000, 0x612000, R_PDISP_INTR, MX, "PDISP_INTR" },
+    /* NVIDIA open-gpu-doc pascal/gp100-fbpa.txt: before Pascal NV_PFB_FBPA[i] is 0x110000 + i*0x1000 and
+     * _CSTATUS_RAMAMOUNT is +0x20c (the partition's memory size); the unit, MiB, is rnndb gf100_pbfb.xml
+     * MEM_AMOUNT shr=20 [envytools rnndb, field layout]. GM204 has 4 partitions (below) */
+    { 0x110000, 0x114000, R_FBPA, MX, "NV_PFB_FBPA" },
+    /* rnndb g80_pdisplay.xml GF119- [envytools rnndb, names and layout]: DAC[4] 0x61a000, SOR[4] 0x61c000, PIOR[4]
+     * 0x61e000, stride 0x800. CAP +0 (DAC_CAP RGB 0; SOR_CAP SINGLE_TMDS_A 8, _B 9, DUAL_TMDS 11, DP_A 24, DP_B 25);
+     * DAC DPMS_CTRL +4 and SOR PWR +4: bit 31 written 1 = "apply the new setting", reads 1 while pending; SOR BLANK
+     * +0x30. Which resources the board has comes from the public VBIOS dump's DCB (DAC1; SOR0-2 TMDS, SOR1-2 DP);
+     * the CAP bits per resource, the instant completion and PIOR +4/+0x30 reading idle are ASSUMPTIONS */
+    { 0x61a000, 0x620000, R_PDISP_OR, MX, "PDISP_OR" },
     /* tu102 dev_vm.h (FULL_PHYS_OFFSET 0xb80000): CPU_INTR_LEAF(i) 0x1000, _EN_SET(i) 0x1200, _EN_CLEAR(i) 0x1400,
      * TOP(i) 0x1600, TOP_EN_SET/CLEAR 0x1608/0x1610: interrupt tree, storage only (nothing ever pends) */
     { 0xb81000, 0xb81620, R_ARRAY, TU | BW, "NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR" },
@@ -276,6 +342,22 @@ struct NvMockState {
     uint32_t unimpl_value;
     uint32_t read_delay_us;
     bool fallen;                /* off the bus: config and BARs read all-ones, writes are lost */
+    /* Maxwell board: GPIO inputs, the monitor's DDC port and hot-plug pin, the PGPIO and PDISP interrupt state */
+    uint32_t gpio_in;           /* physical input level of GPIO pins 0-31 with no monitor change applied */
+    int32_t hpd_pin, ddc_port;
+    bool hpd_active_low, posted;
+    uint32_t gpio_reg[32], gpio_intr[2], gpio_intr_en[2];
+    struct NvMockI2c {
+        uint32_t reg[8];
+        bool scl, sda, slave_low;
+        int state, bit;
+        uint8_t byte, offset, segment;
+        bool rw, addressed, edid_dev;
+    } i2c[10];
+    uint32_t head_intr[4], head_intr_en[4];
+    QEMUTimer *vblank_timer;
+    uint32_t pmc_intr_en, auxch_intr_en;
+    uint32_t or_reg[12][2];     /* DAC/SOR/PIOR: +4 (power/DPMS), +0x30 (blank) */
     uint32_t bar_stuck_zero;    /* bit per BAR: its address register never takes an address (sizing still works) */
     char *edid_preset, *connector;
     char *gop_file;
@@ -368,6 +450,245 @@ static void regs_reset(NvMockState *s)
     }
 }
 
+/* ---- Maxwell board: interrupts, GPIO, I2C (DDC) ------------------------------------------------------------
+ * PMC INTR_HOST 0x100 (rnndb pmc.xml: PDISPLAY 26, PNVIO 21), INTR_EN_HOST 0x140 (HARDWARE 0): the summary the CPU
+ * sees, delivered as MSI (or INTx) while enabled and pending. */
+static uint32_t pmc_intr(NvMockState *s)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        if (s->head_intr[i] & s->head_intr_en[i]) {
+            v |= 1u << 26;
+        }
+    }
+    if ((s->gpio_intr[0] & s->gpio_intr_en[0]) || (s->gpio_intr[1] & s->gpio_intr_en[1])) {
+        v |= 1u << 21;
+    }
+    return v;
+}
+
+static void irq_update(NvMockState *s)
+{
+    PCIDevice *d = PCI_DEVICE(s);
+    bool level = (s->pmc_intr_en & 1) && pmc_intr(s) && !s->fallen;
+    if (msi_enabled(d)) {
+        if (level) {
+            msi_notify(d, 0);
+        }
+    } else {
+        pci_set_irq(d, level);
+    }
+}
+
+/* The physical level of GPIO pin i: the board's resting level, the monitor's hot-plug line on hpd_pin */
+static bool gpio_level(NvMockState *s, int i)
+{
+    if (i == s->hpd_pin) {
+        bool present = s->enable_edid;
+        return s->hpd_active_low ? !present : present;
+    }
+    return (s->gpio_in >> i) & 1;
+}
+
+/* the monitor came or went: a rise or fall on its hot-plug pin */
+static void hpd_changed(NvMockState *s, bool before)
+{
+    int i = s->hpd_pin;
+    bool now;
+    if (i < 0 || i >= 32) {
+        return;
+    }
+    now = gpio_level(s, i);
+    if (now != before) {
+        s->gpio_intr[i / 16] |= 1u << ((i % 16) + (now ? 0 : 16));
+        trace_nv_mock_hpd(i, now);
+        irq_update(s);
+    }
+}
+
+/* An I2C slave on one bit-banged port: the monitor's EDID EEPROM at 0x50 (VESA E-DDC, segment pointer 0x30). */
+enum { I2C_IDLE, I2C_RECV, I2C_RECV_ACK, I2C_SEND, I2C_SEND_ACK };
+
+static void i2c_load(NvMockState *s, struct NvMockI2c *p)
+{
+    unsigned a = p->segment * 256 + p->offset;
+    p->byte = a < sizeof(s->edid_blob) ? s->edid_blob[a] : 0xff;
+    p->offset++;
+}
+
+static void i2c_bitbang(NvMockState *s, int port, uint32_t v)
+{
+    struct NvMockI2c *p = &s->i2c[port];
+    bool scl = v & 1, sda = (v >> 1) & 1;
+    bool is_monitor = port == s->ddc_port && s->enable_edid && !s->fallen;
+    bool line_before = p->sda && !p->slave_low;
+
+    if (p->scl && scl) {
+        bool line_now = sda && !p->slave_low;
+        if (line_before && !line_now && !p->slave_low) {        /* START (or repeated START) */
+            p->state = I2C_RECV; p->bit = 0; p->byte = 0; p->addressed = false;
+        } else if (!line_before && line_now && !p->slave_low) { /* STOP */
+            p->state = I2C_IDLE; p->slave_low = false;
+        }
+    } else if (!p->scl && scl) {                                 /* rising edge: data is sampled */
+        bool line = sda && !p->slave_low;
+        if (p->state == I2C_RECV) {
+            p->byte = p->byte << 1 | line;
+            p->bit++;
+        } else if (p->state == I2C_SEND_ACK) {
+            p->rw = !line;                                     /* master's ACK (low) asks for more */
+        }
+    } else if (p->scl && !scl) {                                 /* falling edge: the slave changes SDA */
+        switch (p->state) {
+        case I2C_RECV:
+            if (p->bit == 8) {
+                bool ack = false;
+                if (!p->addressed) {
+                    p->addressed = true;
+                    p->edid_dev = (p->byte >> 1) == 0x50;
+                    if (is_monitor && ((p->byte >> 1) == 0x50 || p->byte == 0x60)) {
+                        ack = true;
+                        p->rw = p->byte & 1;
+                        p->bit = p->byte == 0x60 ? -1 : 0;     /* -1: the next byte is the segment */
+                    }
+                } else if (is_monitor) {
+                    ack = true;
+                    if (!p->edid_dev) {
+                        p->segment = p->byte;
+                    } else {
+                        p->offset = p->byte;
+                    }
+                }
+                p->slave_low = ack;
+                p->state = ack ? I2C_RECV_ACK : I2C_IDLE;
+            }
+            break;
+        case I2C_RECV_ACK:
+            p->slave_low = false;
+            if (p->rw && p->edid_dev) {
+                p->state = I2C_SEND; p->bit = 0;
+                i2c_load(s, p);
+                p->slave_low = !(p->byte & 0x80);
+            } else {
+                p->state = I2C_RECV; p->bit = 0; p->byte = 0;
+            }
+            break;
+        case I2C_SEND:
+            p->bit++;
+            if (p->bit == 8) {
+                p->slave_low = false;
+                p->state = I2C_SEND_ACK;
+            } else {
+                p->slave_low = !((p->byte << p->bit) & 0x80);
+            }
+            break;
+        case I2C_SEND_ACK:
+            if (p->rw) {
+                p->state = I2C_SEND; p->bit = 0;
+                i2c_load(s, p);
+                p->slave_low = !(p->byte & 0x80);
+            } else {
+                p->state = I2C_IDLE;
+            }
+            break;
+        }
+    }
+    p->scl = scl;
+    p->sda = sda;
+}
+
+static uint64_t pgpio_read(NvMockState *s, uint32_t off)
+{
+    if (off < 0x140) {
+        struct NvMockI2c *p = &s->i2c[off / 0x20];
+        uint32_t r = (off % 0x20) / 4;
+        if (r == 5) {       /* BITBANG: outputs as written, inputs the line levels */
+            return (p->reg[5] & 0xf) | p->scl << 4 | (p->sda && !p->slave_low) << 5;
+        }
+        return p->reg[r];
+    }
+    if (off >= 0x610 && off < 0x690) {
+        int i = (off - 0x610) / 4;
+        return (s->gpio_reg[i] & ~(1u << 14)) | (uint32_t)gpio_level(s, i) << 14;
+    }
+    switch (off) {
+    case 0xc00: return s->gpio_intr[0];
+    case 0xc08: return s->gpio_intr_en[0];
+    case 0xc80: return s->gpio_intr[1];
+    case 0xc88: return s->gpio_intr_en[1];
+    case 0xc60: return 0;                   /* AUXCH_INTR: no AUX channel is modelled, nothing pends */
+    case 0xc68: return s->auxch_intr_en;
+    case 0x600: case 0x604: case 0x608: return 0;
+    }
+    return s->unimpl_value;
+}
+
+static bool pgpio_write(NvMockState *s, uint32_t off, uint32_t v)
+{
+    if (off < 0x140) {
+        struct NvMockI2c *p = &s->i2c[off / 0x20];
+        uint32_t r = (off % 0x20) / 4;
+        p->reg[r] = v;
+        if (r == 5) {
+            i2c_bitbang(s, off / 0x20, v);
+        }
+        return true;
+    }
+    if (off >= 0x610 && off < 0x690) {
+        s->gpio_reg[(off - 0x610) / 4] = v;
+        return true;
+    }
+    switch (off) {
+    case 0xc00: s->gpio_intr[0] &= ~v; irq_update(s); return true;
+    case 0xc08: s->gpio_intr_en[0] = v; irq_update(s); return true;
+    case 0xc80: s->gpio_intr[1] &= ~v; irq_update(s); return true;
+    case 0xc88: s->gpio_intr_en[1] = v; irq_update(s); return true;
+    case 0xc60: return true;
+    case 0xc68: s->auxch_intr_en = v; return true;
+    case 0x600: case 0x604: case 0x608: return true;
+    }
+    return false;
+}
+
+static bool pdisp_intr_read(NvMockState *s, uint32_t off, uint64_t *v)
+{
+    uint32_t r = off & 0x7ff;
+    int i = (off >> 11) & 3;
+    if (off == 0x88) {      /* which heads have something pending */
+        uint32_t m = 0;
+        for (int h = 0; h < 4; h++) {
+            if (s->head_intr[h]) {
+                m |= 1u << (24 + h);
+            }
+        }
+        *v = m;
+        return true;
+    }
+    if (r == 0xbc) { *v = s->head_intr[i]; return true; }
+    if (r == 0xc0) { *v = s->head_intr_en[i]; return true; }
+    return false;
+}
+
+static bool pdisp_intr_write(NvMockState *s, uint32_t off, uint32_t v)
+{
+    uint32_t r = off & 0x7ff;
+    int i = (off >> 11) & 3;
+    if (r == 0xbc) { s->head_intr[i] &= ~v; irq_update(s); return true; }
+    if (r == 0xc0) { s->head_intr_en[i] = v; irq_update(s); return true; }
+    return false;
+}
+
+/* 60 Hz: head 0 scans out (the console the device shows), so its VBLANK comes */
+static void vblank_tick(void *opaque)
+{
+    NvMockState *s = opaque;
+    if (!s->fallen) {
+        s->head_intr[0] |= 1;
+        irq_update(s);
+    }
+    timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
+}
+
 static const NvMockRange *range_of(NvMockState *s, hwaddr addr)
 {
     for (unsigned i = 0; i < ARRAY_SIZE(nv_mock_ranges); i++) {
@@ -394,6 +715,39 @@ static bool range_read(NvMockState *s, hwaddr addr, unsigned size, uint64_t *v)
     switch (r->kind) {
     case R_PCFG:
         *v = off + size <= PCIE_CONFIG_SPACE_SIZE ? nv_mock_config_read(PCI_DEVICE(s), off, size) : 0;
+        break;
+    case R_PGPIO:
+        *v = pgpio_read(s, (addr - r->start) & ~3u);
+        if (*v == s->unimpl_value) {
+            return false;       /* an unknown PGPIO register: traced as unmodelled */
+        }
+        break;
+    case R_PDISP_INTR:
+        if (!pdisp_intr_read(s, addr - r->start, v)) {
+            return false;
+        }
+        break;
+    case R_PDISP_OR: {
+        uint32_t off = addr - r->start, unit = off / 0x800, reg = off % 0x800;
+        static const uint32_t cap[12] = {
+            0, 0x1, 0, 0,                                       /* DAC0-3: DAC1 is the DVI-I's analog side */
+            0x00000b00, 0x03000b00, 0x03000b00, 0,              /* SOR0 TMDS, SOR1-2 TMDS + DP, SOR3 none */
+            0, 0, 0, 0,                                         /* PIORs: no external encoder on the board */
+        };
+        if (reg == 0) {
+            *v = cap[unit];
+        } else if (reg == 4 || reg == 0x30) {
+            *v = s->or_reg[unit][reg == 4 ? 0 : 1] & ~(1u << 31);      /* a new setting applies at once */
+        } else {
+            return false;
+        }
+        break;
+    }
+    case R_FBPA:
+        if ((addr & 0xffc) != 0x20c) {
+            return false;
+        }
+        *v = (uint32_t)(memory_region_size(&s->vram) / 4 >> 20);
         break;
     case R_PROM:
         /* the ROM BAR's contents; none (no gop=): an erased part reads 0xff */
@@ -424,8 +778,27 @@ static bool range_write(NvMockState *s, hwaddr addr, unsigned size, uint64_t v)
         return false;
     }
     off = addr - r->start;
+    if (r->kind == R_PGPIO && !pgpio_write(s, off & ~3u, v)) {
+        return false;
+    }
+    if (r->kind == R_PDISP_INTR && !pdisp_intr_write(s, off, v)) {
+        return false;
+    }
     trace_nv_mock_bar0_range_write(addr, size, v, r->name);
     switch (r->kind) {
+    case R_PGPIO:
+    case R_PDISP_INTR:
+        break;
+    case R_FBPA:
+        return false;
+    case R_PDISP_OR: {
+        uint32_t unit = off / 0x800, reg = off % 0x800;
+        if (reg != 4 && reg != 0x30) {
+            return false;
+        }
+        s->or_reg[unit][reg == 4 ? 0 : 1] = v;
+        break;
+    }
     case R_PCFG:
         if (off + size <= PCIE_CONFIG_SPACE_SIZE) {
             nv_mock_config_write(PCI_DEVICE(s), off, v, size);
@@ -565,6 +938,11 @@ static uint64_t nv_mock_bar0_read(void *opaque, hwaddr addr, unsigned size)
         trace_nv_mock_bar0_unmodelled_read(addr, size, s->unimpl_value);
         return s->unimpl_value;
     }
+    if (s->reg[i].kind == R_PMC_INTR) {
+        s->val[i] = pmc_intr(s);
+    } else if (s->reg[i].kind == R_POSTED) {
+        s->val[i] = s->posted ? s->reg[i].reset : 0;
+    }
     if (s->reg[i].kind == R_TIME0 || s->reg[i].kind == R_TIME1) {
         uint64_t ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         s->val[i] = s->reg[i].kind == R_TIME0 ? (uint32_t)ns & ~0x1fu : (uint32_t)(ns >> 32) & 0x1fffffff;
@@ -614,6 +992,10 @@ static void nv_mock_bar0_write(void *opaque, hwaddr addr, uint64_t data, unsigne
     trace_nv_mock_bar0_write(addr, size, data, r->name, old, s->val[i]);
 
     switch (r->kind) {
+    case R_PMC_INTR_EN:
+        s->pmc_intr_en = s->val[i];
+        irq_update(s);
+        break;
     case R_EN_SET:
     case R_EN_CLEAR: {
         int t = reg_index(s, r->reset);
@@ -960,6 +1342,7 @@ static void edid_build(NvMockState *s)
 static void nv_mock_set_monitor(Object *obj, const char *value, Error **errp)
 {
     NvMockState *s = NV_MOCK(obj);
+    bool before = s->hpd_pin >= 0 ? gpio_level(s, s->hpd_pin) : false;
     if (!strcmp(value, "none")) {
         s->enable_edid = false;
         memset(s->edid_blob, 0, sizeof(s->edid_blob));
@@ -970,6 +1353,9 @@ static void nv_mock_set_monitor(Object *obj, const char *value, Error **errp)
         edid_build(s);
     }
     trace_nv_mock_monitor(value);
+    if (memory_region_size(&s->bar1)) {
+        hpd_changed(s, before);
+    }
 }
 
 static char *nv_mock_get_monitor(Object *obj, Error **errp)
@@ -1018,8 +1404,9 @@ static bool rom_build(NvMockState *s, Error **errp)
     memset(rom, 0xff, rom_size);
     if (legacy) {
         memcpy(rom, legacy, legacy_len);
-        if (!s->gop_file) {
-            /* nothing follows: the legacy image is the last one (PCIR indicator bit 7) */
+        if (!s->gop_file && legacy_len == (uint64_t)lduw_le_p(legacy + lduw_le_p(legacy + 0x18) + 0x10) * 512) {
+            /* a single image and nothing follows: it is the last one (PCIR indicator bit 7). A full card ROM
+             * (several images and trailing data) is served exactly as it is */
             uint16_t pcir = lduw_le_p(rom + 0x18);
             if (pcir + 0x16 < legacy_len && !memcmp(rom + pcir, "PCIR", 4)) {
                 rom[pcir + 0x15] |= 0x80;
@@ -1027,7 +1414,10 @@ static bool rom_build(NvMockState *s, Error **errp)
         }
     }
     if (!s->gop_file) {
-        pci_register_bar(d, PCI_ROM_SLOT, 0, &s->rom);
+        /* rombar=0: the ROM stays readable through BAR0's PROM window only (the firmware does not see it) */
+        if (d->rom_bar) {
+            pci_register_bar(d, PCI_ROM_SLOT, 0, &s->rom);
+        }
         trace_nv_mock_rom(s->vbios_file, legacy_len, rom_size);
         return true;
     }
@@ -1284,6 +1674,10 @@ ext_done:
         s->fallen = false;
         nv_mock_set_fallen(obj, true, NULL);
     }
+    if (c->family == FAM_MAXWELL) {
+        s->vblank_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vblank_tick, s);
+        timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
+    }
     trace_nv_mock_realize(c->name, s->device_id, s->bar0_size, s->bar1_size, s->bar3_size, s->vram_size,
                           s->bar1_drop_from, s->nregs);
 }
@@ -1300,6 +1694,9 @@ static void nv_mock_exit(PCIDevice *d)
     g_free(s->bar3_mem);
     if (s->array) {
         g_hash_table_destroy(s->array);
+    }
+    if (s->vblank_timer) {
+        timer_free(s->vblank_timer);
     }
 }
 
@@ -1350,6 +1747,11 @@ static const Property nv_mock_properties[] = {
     DEFINE_PROP_UINT32("unmodelled-value", NvMockState, unimpl_value, NV_PRI_DECODE),
     DEFINE_PROP_UINT32("bar0-read-delay-us", NvMockState, read_delay_us, 0),
     DEFINE_PROP_UINT32("bar-stuck-zero", NvMockState, bar_stuck_zero, 0),
+    DEFINE_PROP_UINT32("gpio-in", NvMockState, gpio_in, 0xffffffff),
+    DEFINE_PROP_INT32("hpd-pin", NvMockState, hpd_pin, -1),
+    DEFINE_PROP_BOOL("hpd-active-low", NvMockState, hpd_active_low, true),
+    DEFINE_PROP_INT32("ddc-port", NvMockState, ddc_port, -1),
+    DEFINE_PROP_BOOL("posted", NvMockState, posted, true),
     DEFINE_PROP_STRING("edid-preset", NvMockState, edid_preset),
     DEFINE_PROP_STRING("connector", NvMockState, connector),
     DEFINE_PROP_STRING("gop", NvMockState, gop_file),

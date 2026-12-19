@@ -1,0 +1,11 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: MIT
+# nv-mock client guest: runs the commands in the kernel argument nvc="cmd;cmd;..." (spaces as ~), then powers off.
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null
+cmds=$(sed -n 's/.*nvc=\([^ ]*\).*/\1/p' /proc/cmdline)
+echo "=== client: $(cat /sys/bus/pci/devices/0000:01:00.0/vendor):$(cat /sys/bus/pci/devices/0000:01:00.0/device)"
+echo 1 > /sys/bus/pci/devices/0000:01:00.0/enable 2>/dev/null
+IFS=';'; for c in $cmds; do c=$(echo "$c" | tr '~' ' '); echo "=== $c"; IFS=' '; eval "/bin/nvmock-client $c"; IFS=';'; done
+echo "=== client done"
+poweroff -f

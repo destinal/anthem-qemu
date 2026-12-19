@@ -254,3 +254,76 @@ Results so far:
   (nor, apparently, the BIOS version), although the image follows NVIDIA's BIT and falcon-table formats. NVIDIA's
   public material does not describe Maxwell's devinit PMU data, so the mock cannot be made to match without the real
   970's VBIOS (to be loaded locally with `vbios=`, never committed).
+
+## Maxwell GM204, second stage: the board model, the public VBIOS, 2026-12-18
+
+New for `card=gm204` (Maxwell only). Each value says where it comes from. "ASSUMPTION" means no public source.
+
+| What | Model | Source |
+|---|---|---|
+| Real VBIOS | `vbios=FILE`: a full card ROM (several images) is served byte for byte; `rombar=0` keeps it readable only through PROM (firmware does not see it). Public dump used: name and SHA-256 below, never committed | the owner's local copy of a public dump |
+| PMC interrupts | INTR_HOST 0x100 (computed: PDISPLAY 26, PNVIO 21), INTR_EN_HOST 0x140 (HARDWARE 0) to MSI/INTx; INTR_MASK 0x640/0x644, PBUS/PTIMER INTR_EN as storage | rnndb pmc.xml/pbus/ptimer, names and layout |
+| PGPIO I2C | 10 ports at 0xd000+i*0x20, BITBANG +0x14 (SCL_OUT 0, SDA_OUT 1, MODE 3:2, SCL_IN 4, SDA_IN 5); an E-DDC slave (EDID 0x50, segment 0x30) on `ddc-port=N` while a monitor is attached | rnndb pnvio.xml (layout); VESA E-DDC; the port per connector from the dump's CCB (I2C index = CCB entry, NVIDIA DCB 4.x spec) |
+| PGPIO GPIO | GPIO[i] 0xd610+i*4, IN 14 = the pin's level; `gpio-in` (resting levels, default all high), `hpd-pin=N` with `hpd-active-low` (default on) follows the monitor; GPIO_INTR_0/1 0xdc00/0xdc80 (rise 15:0, fall 31:16, write 1 to clear), _EN +8; AUXCH_INTR(_EN) 0xdc60/0xdc68 (nothing pends) | rnndb pnvio.xml (layout); hot-plug pins and NEG polarity from the dump's GPIO table (via envytools nvbios) |
+| Vblank | head 0 VBLANK every 1/60 s: INTR_HEAD(i) 0x6100bc+i*0x800 bit 0 (write 1 to reset), DSI_RM_INTR_DISPATCH 0x610088; enable INTR_HOST_HEAD_EN 0x6100c0 | NVIDIA disp/v02_04 dev_disp.h; the enable is rnndb g80_pdisplay.xml |
+| Memory topology | PTOP_SCAL_NUM_GPCS 4, TPC_PER_GPC 4, FBPS 4, FBPAS 4, LTC_PER_FBP 2, LTCS 8, FBPA_PER_FBP 1, SLICES_PER_LTC 4; FUSE_STATUS_OPT_FBIO 0; OPT_ROP_L2_FBP(0-3) 0,0,0,0x2; FBPA[i] +0x20c MEM_AMOUNT = 1024 (MiB) | NVIDIA open-gpu-doc gp100-fbpa.txt (the procedure, Maxwell addresses) and tu104 dev_top.ref.txt (addresses, fields); counts from NVIDIA's GTX 980/970 material, the disabled L2 from NVIDIA's January 2015 GTX 970 statement; MiB unit from rnndb gf100_pbfb.xml; SLICES_PER_LTC and which LTC is off are ASSUMPTIONS |
+| MMU_CTRL | 0x100c80 reset PRI_FIFO_EMPTY, PRI_FIFO_SPACE 32 | open-gpu-doc volta pri_mmu_both.ref.txt; same on Maxwell is an ASSUMPTION |
+| Straps | STRAPS0 0x101000 = 0x00408800 (BAR1_SIZE 256MB, DEVICE_ID_0_3 2, ROM_TYPE SPI) | rnndb pstraps.xml layout; RAMCFG 0 and the rest ASSUMPTIONS |
+| Output resources | DAC[4] 0x61a000, SOR[4] 0x61c000, PIOR[4] 0x61e000: CAP (DAC1 RGB; SOR0 TMDS; SOR1-2 TMDS+DP), SOR PWR / DAC DPMS +4 bit 31 completes at once, BLANK +0x30 | rnndb g80_pdisplay.xml names and layout; which resources exist from the dump's DCB; CAP bits per resource and instant completion are ASSUMPTIONS |
+| Head count | PUNITS_DESIGN_HEAD_COUNT 0x22448 = 4 | rnndb name; 4 from NVIDIA's spec (4 displays) |
+| Posted | 0x2240c bit 1 (`posted=off` clears it) | ASSUMPTION found by black-box runs: without it the kext runs devinit on the PMU, which a mock cannot run |
+
+Public VBIOS dump: `NVIDIA.GTX970.4096.140826.rom` (TechPowerUp 165256, 10de:13c2, subsystem 10de:1116),
+SHA-256 28042428d72bd0458b4076e0e6aabd497617b3b1674789745a1709d790602fa7. It starts with nvflash's 2 KiB header, and
+the option ROM is served from offset 2048 (SHA-256 61e4ca90befebf42d18d59aae4d4ae08ccc806c9c4bb2895257db2731d9b9bb2):
+image 0 legacy x86 (0xf800 bytes), image 1 EFI (0x12200, last). Its tables, read with envytools nvbios (flagged):
+- DCB 4.1 at 0x574a:
+  - DVI-I: SOR0 TMDS and DAC1, I2C 0;
+  - DP-1: SOR1, I2C 7;
+  - DP-2 and DP-3: SOR2, I2C 8 and 9;
+  - HDMI: SOR1, I2C 6;
+  - WFD.
+- CCB 4.1 (6-byte header, 15 entries): I2C n is on port n, and 6-9 have AUX 0-3.
+- Hot-plug pins (GPIO table): HPD_0 pin 14, HPD_2 pin 15 (HDMI), HPD_3 pin 17, HPD_4 pin 18, HPD_5 pin 8, all active low.
+- The microcode is not looked at.
+
+Display engine: what is and is not documented. NVIDIA documents for Maxwell's display only the methods (class
+headers cl907c/cl917c/cl917d/cl957d...) and a few PDISP interrupt registers (disp/v02_04). The EVO channel transport
+(push buffers, put/get, channel state), the supervisor protocol, SOR/DP link setup, head raster registers, AUX for
+GF119+, and the display capability block at 0x612004/0x6123xx-0x6125xx are not documented by NVIDIA and are not
+named in rnndb for GF119+. The mock does not model them: they read 0xbadf1100 and show up in the trace as
+unmodelled. Stuck channels and DP training failures need those registers, so their fault knobs wait for real-970
+traces. `fallen=on` (off the bus) already works.
+
+Own client (contrib/nv-mock/client: nvmock-client.c, a static busybox guest, run.sh), Linux guest with no GPU driver,
+public dump loaded, `edid-preset=1080p60,ddc-port=6,hpd-pin=15`:
+- BOOT_0 0x124000a1, BOOT_42 0x124a1000.
+- HPD pin 15 reads 0 (present, active low).
+- EDID over bit-banged I2C port 6: ACKs, header OK, checksum OK, 2 extensions, preferred mode 1920x1080 at 60.00 Hz.
+- Port 7: no ACK.
+- Head 0 VBLANK: 60 in 1000 ms, and the PMC summary bit 26 is set each time.
+- Unplug (`qom-set ... monitor none`): rise on pin 15 in GPIO_INTR_0 (0x00008000), the pin reads 1, EDID no ACK.
+
+AnathemaNouveau 981f9544f01c (`anv=1`) against the public dump (rombar=0, std VGA boot display, runs anv-real1..5):
+
+| Model state | How far the kext gets |
+|---|---|
+| dump, no board model | "bios: version 84.04.1f.00.01" (right); devinit on the PMU → gm200.c:170 timeout, preinit -110, back cleanly |
+| + 0x2240c posted (probe) | gpio: "GPU is missing power" (ATX_POWER_LOW read 0xbadf1100), init -22 |
+| + GPIO/I2C/interrupts | memory config "M0203E type 0f", then a **kernel panic**: page fault at BAR0 + 0x100520c (see below) |
+| + memory topology | init done, "4096 MiB of unknown memory type"; vmmgf100.c:223 timeout (MMU_CTRL); disp nv50.c:208/227 timeouts (SOR PWR pending) |
+| + MMU_CTRL, output resources (now) | init done, 4096 MiB, no timeouts; "outp.c:305 !ior", "display: 0 heads (0), 9 outputs" (the 9 DCB outputs right: DVI-0 SOR0, VGA-0 DAC1, DP-1/DVI-1 SOR1, DP-2/DVI-2/DP-3/DVI-3 SOR2, HDMI-4 SOR1), hot-plug -1 on all, "display failed", back cleanly in 6.8 s. DESIGN_HEAD_COUNT=4 does not change "0 heads" |
+
+**Mock vs kext disagree**, the kext's bugs:
+1. **Kernel panic on a priv-error value.** With PTOP_SCAL_NUM_FBPAS/FBPS and FUSE_STATUS_OPT_FBIO unmodelled, they read
+   0xbadf1100. That is the value class a real card returns on a PRI error. The kext used that value unmasked as the
+   partition count. NVIDIA's layout is VALUE 4:0, so the count is at most 31. The kext read FBPA[i]+0x20c for i up to
+   0xef5, ran off the end of the 16 MiB BAR0 (offset 0x100520c), and panicked the kernel (page fault in
+   net.summyt.anathema.nouveau +161082, boot loop). The kext should mask the field and bound the index by BAR0's size.
+2. With NVIDIA's documented topology the kext finds 4096 MiB but calls the memory type "unknown". The type comes from
+   the dump's memory tables and straps (RAMCFG assumed 0), so it may be the mock's assumption.
+3. "0 heads" and "!ior" with the output resources' CAP registers set: the kext's head and IOR discovery reads the
+   undocumented 0x612004/0x6123xx-0x6125xx block (0xbadf1100 here), not DESIGN_HEAD_COUNT. That is a documentation
+   gap, not a mock bug: it needs a real-970 trace.
+4. "hot-plug -1" on every output, although the dump's connector table names HPD_0/2/3/4/5 and its GPIO table maps
+   them to pins. This may only be because display init stopped first.
