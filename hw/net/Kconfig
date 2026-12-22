@@ -95,11 +95,6 @@ config AR8171_PCI_EXPRESS
     default y if PCI_DEVICES || PCIE_DEVICES
     depends on PCI_EXPRESS && MSI_NONBROKEN
 
-config RTL8126_PCI_EXPRESS
-    bool
-    default y if PCI_DEVICES || PCIE_DEVICES
-    depends on PCI_EXPRESS && MSI_NONBROKEN
-
 config X550_PCI_EXPRESS
     bool
     default y if PCI_DEVICES || PCIE_DEVICES

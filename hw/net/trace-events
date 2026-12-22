@@ -665,23 +665,6 @@ ar8171_sld(void) "station address reloaded from OTP"
 ar8171_load_rings(void) "DMA block load: ring positions back to 0"
 ar8171_mac_reset(void) "MAC reset"
 ar8171_reset(void) "device reset"
-# rtl8126.c
-rtl8126_mmio_read(uint64_t addr, unsigned size, uint64_t val) "addr 0x%"PRIx64" size %u val 0x%"PRIx64
-rtl8126_mmio_write(uint64_t addr, unsigned size, uint64_t val) "addr 0x%"PRIx64" size %u val 0x%"PRIx64
-rtl8126_phy_read(uint16_t reg, uint16_t val) "phy ocp 0x%04x -> 0x%04x"
-rtl8126_phy_write(uint16_t reg, uint16_t val) "phy ocp 0x%04x <- 0x%04x"
-rtl8126_mac_ocp_read(uint16_t reg, uint16_t val) "mac ocp 0x%04x -> 0x%04x"
-rtl8126_mac_ocp_write(uint16_t reg, uint16_t val) "mac ocp 0x%04x <- 0x%04x"
-rtl8126_irq(uint32_t isr, uint32_t imr, bool level) "isr 0x%08x imr 0x%08x level %d"
-rtl8126_link(bool up, uint32_t speed, bool fdx) "link %d speed %u fdx %d"
-rtl8126_tx(size_t len, uint32_t opts1, uint32_t opts2) "tx len %zu opts1 0x%08x opts2 0x%08x"
-rtl8126_rx(size_t len, uint32_t idx) "rx len %zu next %u"
-rtl8126_rx_blocked(uint32_t idx) "rx descriptor %u not ours: waiting"
-rtl8126_irq2(uint32_t isr2, uint32_t imr2) "multi-vector isr 0x%08x imr 0x%08x"
-rtl8126_rx_desc(uint32_t idx, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t g, uint32_t h) "rx desc %u: %08x %08x %08x %08x %08x %08x %08x %08x"
-rtl8126_dma_write(uint64_t addr, uint64_t len) "dma write 0x%"PRIx64" len %"PRIu64
-rtl8126_tx_desc(uint32_t idx, uint32_t opts1, uint32_t opts2, uint64_t buf) "tx desc %u: %08x %08x buf 0x%"PRIx64
-
 # x550.c
 x550_mmio_read(uint64_t addr, uint32_t val) "0x%05"PRIx64" -> 0x%08x"
 x550_mmio_write(uint64_t addr, uint32_t val) "0x%05"PRIx64" <- 0x%08x"
