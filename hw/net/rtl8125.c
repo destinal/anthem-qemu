@@ -890,7 +890,11 @@ static void rtl8125_boot_state(RTL8125State *s)
     s->imr2 = 0x00210001;
     w32(s, R_ISR_V2, 0x00200001);
     w32(s, R_RXCFG, 0x0100070f);
-    w8(s, R_RXDESC_CTRL, s->chip->is8126 ? 0x03 : 0x01);
+    /*
+     * Not bit 0 (FCS strip): neither Linux nor rge(4) clears it, and with it left on neither can receive, which is not
+     * what happens on PCs that were last used by Windows.
+     */
+    w8(s, R_RXDESC_CTRL, s->chip->is8126 ? RXDESC_CTRL_V2 : 0);
     s->mac_ocp[0xeb58 >> 1] = 0x0001;
     s->mac_ocp[0xfc26 >> 1] = 0x8000;           /* its MAC microcode still active */
     w32(s, R_TIMERINT0, 0x2600);
