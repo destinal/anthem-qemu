@@ -758,7 +758,8 @@ static void rtl8125_mac_ocp_write(RTL8125State *s, uint16_t addr, uint16_t val)
 {
     addr &= 0xfffe;
     trace_rtl8125_mac_ocp_write(addr, val);
-    if (addr >= 0xf800 && addr < 0xfc00 && s->strict) {
+    /* 0xf9f8..0xf9fe hold the version of the patch, which rge(4) writes last, with the breakpoints on */
+    if (addr >= 0xf800 && addr < 0xfc00 && (addr & 0xfff8) != 0xf9f8 && s->strict) {
         if (s->mac_ocp[0xfc26 >> 1] & 0x8000) {
             rtl8125_bad(s, BAD_MCU, "MAC microcode 0x%04x written while its breakpoints are on (0xfc26): ignored", addr);
             return;
