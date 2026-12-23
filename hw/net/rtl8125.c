@@ -20,7 +20,8 @@
  *    0x48/0x58 timer interrupt OpenBSD uses for moderation;
  *  - one TX queue (doorbell 0x90 bit 0, processed in a bottom half) and one RX queue, in the 16-byte descriptor
  *    format Linux uses and in the 32-byte format OpenBSD and Apple select (RxConfig bit 24 for RX, MAC OCP 0xeb58
- *    bit 0 for TX); the ring wraps on EOR or at the length given in MAC OCP 0xeb8e/0xeb90 (see rtl8125_next);
+ *    bit 0 for TX), or with 0xd8 bit 1 in the 16-byte RX layout OpenBSD uses on the 8125BP, 8125D and 8126, on every
+ *    revision but the 8125A/B; the ring wraps on EOR or at the length given in MAC OCP 0xeb8e/0xeb90 (see rtl8125_next);
  *  - TX checksum offload (IPv4 header, TCP/UDP over IPv4 and IPv6), TSO (GTSENV4/6), VLAN insertion;
  *  - RX filtering (unicast, broadcast, multicast hash, promiscuous), checksum verification, VLAN strip, FCS drop
  *    (0xd8 bit 0);
@@ -316,17 +317,18 @@ typedef struct RTL8125Chip {
     bool is8126;
     bool no_stop_idle;          /* 8125A: 0xe2 does not report the DMA engines idle */
     bool udp_bug;               /* 8125A/B: a short UDP frame to a PTP port stops the transmitter */
+    bool rx_v2;                 /* 0xd8 bit 1 selects the newer 16-byte RX layout: all but the 8125A/B */
 } RTL8125Chip;
 
 static const RTL8125Chip rtl8125_chips[] = {
-    { 0x609, "RTL8125A",  0x04, 16, 21, 2500, false, true,  true  },
-    { 0x641, "RTL8125B",  0x05, 16, 21, 2500, false, false, true  },
-    { 0x688, "RTL8125D",  0x0c, 16, 18, 2500, false, false, false },
-    { 0x689, "RTL8125D",  0x0c, 16, 18, 2500, false, false, false },
-    { 0x681, "RTL8125BP", 0x05,  0, 29, 2500, false, false, false },
-    { 0x708, "RTL8125CP", 0x05, 27, 29, 2500, false, false, false },
-    { 0x649, "RTL8126A",  0x01, 16, 21, 5000, true,  false, false },
-    { 0x64a, "RTL8126A",  0x02, 16, 21, 5000, true,  false, false },
+    { 0x609, "RTL8125A",  0x04, 16, 21, 2500, false, true,  true,  false },
+    { 0x641, "RTL8125B",  0x05, 16, 21, 2500, false, false, true,  false },
+    { 0x688, "RTL8125D",  0x0c, 16, 18, 2500, false, false, false, true },
+    { 0x689, "RTL8125D",  0x0c, 16, 18, 2500, false, false, false, true },
+    { 0x681, "RTL8125BP", 0x05,  0, 29, 2500, false, false, false, true },
+    { 0x708, "RTL8125CP", 0x05, 27, 29, 2500, false, false, false, true },
+    { 0x649, "RTL8126A",  0x01, 16, 21, 5000, true,  false, false, true },
+    { 0x64a, "RTL8126A",  0x02, 16, 21, 5000, true,  false, false, true },
 };
 
 /* Driver mistakes the model reports; each kind is logged at most 5 times. */
@@ -490,7 +492,11 @@ static uint32_t rtl8125_aud_len(RTL8125State *s, bool rx)
         uint8_t chunk[64 * 32];
 
         a->len = given;
-        for (uint32_t i = 0; i < (given ? MIN(given, AUD_MAX_RING) : AUD_MAX_RING); i++) {
+        /*
+         * Not looked for in a send ring: it may get its end mark only when the driver fills the last descriptor, and
+         * then a stray bit in the memory behind it would be taken for one. rtl8125_audit() sees it go by.
+         */
+        for (uint32_t i = 0; rx && i < (given ? MIN(given, AUD_MAX_RING) : AUD_MAX_RING); i++) {
             if (i % 64 == 0 && pci_dma_read(PCI_DEVICE(s), base + (uint64_t)i * l.stride, chunk, 64 * l.stride)) {
                 break;
             }
@@ -588,13 +594,17 @@ static unsigned rtl8125_audit(RTL8125State *s, RTL8125DmaKind kind, uint64_t add
     if (a->base != base) {
         flags |= AUD_MOVED;
     }
-    if (idx >= rtl8125_aud_len(s, rx)) {
+    /* a send ring's end is not known before its end mark has gone by */
+    if (idx >= (rtl8125_aud_len(s, rx) || rx ? a->len : AUD_MAX_RING)) {
         flags |= AUD_OUTSIDE;
     }
     pci_dma_read(PCI_DEVICE(s), da, desc, l.stride);
     cmd = ldl_le_p(desc + l.cmd);
     if (!(cmd & DESC_OWN)) {
         flags |= AUD_NOTOWNED;
+    }
+    if (!rx && !a->len && (cmd & DESC_EOR)) {
+        a->len = idx + 1;
     }
     if (kind == DMA_RX_DATA) {
         if (ldq_le_p(desc + l.addr) != addr) {
@@ -1595,25 +1605,19 @@ static void rtl8125_rx_csum(const uint8_t *buf, size_t size, RxCsum *c)
 
 static bool rtl8125_rx_v2(RTL8125State *s)
 {
-    return s->chip->is8126 && !(r32(s, R_RXCFG) & RXCFG_DESC_V3) && (r8(s, R_RXDESC_CTRL) & RXDESC_CTRL_V2);
+    return s->chip->rx_v2 && !(r32(s, R_RXCFG) & RXCFG_DESC_V3) && (r8(s, R_RXDESC_CTRL) & RXDESC_CTRL_V2);
 }
 
 static void rtl8125_rx_poll(void *opaque)
 {
     RTL8125State *s = opaque;
-    PCIDevice *d = PCI_DEVICE(s);
-    bool v3 = r32(s, R_RXCFG) & RXCFG_DESC_V3;
-    uint64_t base = ((uint64_t)r32(s, R_RXDESC_HI) << 32) | r32(s, R_RXDESC_LO);
+    RTL8125Layout l = rtl8125_rx_layout(s);
     uint32_t cmdsts = 0;
 
     if (!s->rx_blocked) {
         return;
     }
-    if (v3) {
-        pci_dma_read(d, base + (uint64_t)s->rx_idx * 32 + 28, &cmdsts, 4);
-    } else {
-        pci_dma_read(d, base + (uint64_t)s->rx_idx * 16 + (rtl8125_rx_v2(s) ? 12 : 0), &cmdsts, 4);
-    }
+    pci_dma_read(PCI_DEVICE(s), rtl8125_ring_base(s, true) + (uint64_t)s->rx_idx * l.stride + l.cmd, &cmdsts, 4);
     if (le32_to_cpu(cmdsts) & DESC_OWN) {
         s->rx_blocked = false;
         qemu_flush_queued_packets(qemu_get_queue(s->nic));
@@ -1671,6 +1675,10 @@ static ssize_t rtl8125_receive(NetClientState *nc, const uint8_t *buf, size_t si
     }
     if (!rtl8125_rx_filter(s, buf, size)) {
         return size;
+    }
+    if ((r8(s, R_RXDESC_CTRL) & RXDESC_CTRL_V2) && (v3 || !s->chip->rx_v2)) {
+        rtl8125_bad(s, BAD_RXCFG, "0xd8 bit 1 (newer 16-byte RX descriptors) %s: ignored",
+                    v3 ? "together with RxConfig bit 24 (32-byte ones)" : "on a chip that isn't known to have them");
     }
     if (size > RTL8125_MAX_FRAME) {
         s->tally.rx_err++;

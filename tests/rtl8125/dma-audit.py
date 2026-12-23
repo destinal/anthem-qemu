@@ -206,8 +206,25 @@ def receives(fmt, **k):
 
 
 for dev, rev, fmt in (('rtl8125', 0x641, '32'), ('rtl8125', 0x609, '32'), ('rtl8125', 0x641, 'old'), ('rtl8125', 0x708, '32'),
-                      ('rtl8126', 0x649, 'new'), ('rtl8126', 0x64a, 'new')):
+                      ('rtl8125', 0x688, 'new'), ('rtl8125', 0x689, 'new'), ('rtl8125', 0x681, 'new'), ('rtl8125', 0x708, 'new'),
+                      ('rtl8125', 0x688, 'old'), ('rtl8125', 0x681, '32'), ('rtl8126', 0x649, 'new'), ('rtl8126', 0x64a, 'new')):
     case(f'clean {rev:x} {fmt}', '', receives(fmt), dev=dev, props=f'hwrev={rev},audit-scan=on')
+
+
+def past_end(c):
+    # buffers whose address has bit 31 set, and page-table-like words behind the ring: read with the wrong layout, the
+    # address is taken for the command word, the end mark isn't seen and a frame goes to where those words point
+    c.start('new', buf=0x180000000)
+    c.put(RXR + 16 * N, struct.pack('<QQ', 0x180000063, 0x600063) * 64)
+    for i in range(N + 8):
+        c.net.sendto(c.frame(80), c.dir.name + '/card')
+    time.sleep(.3)
+    assert c.get(0x600000, 4096) == b'\0' * 4096, 'a frame was written to memory never given to the card'
+    assert not c.status(0) & OWN and not c.status(N - 1) & OWN, 'nothing received'
+
+
+for rev in (0x688, 0x681):
+    case(f'high buffers, {rev:x} new', '', past_end, mem='8G', props=f'hwrev={rev}')
 
 
 def txsum(c):
@@ -220,6 +237,40 @@ def txsum(c):
 
 
 case('tx checksum leaves the buffer', '', txsum)
+
+
+def late_end(lose):
+    # the send ring's end mark comes only with its last descriptor, as Linux does it
+    def f(c):
+        c.start()
+        c.put(TXR, b'\0' * 32 * (N + 4))
+        for i in range(3 * N + 2):
+            j = N if lose and i == 2 * N else i % N
+            c.put(TXB, c.frame(80))
+            end = EOR if j == N - 1 and not (lose and i == 2 * N - 1) else 0
+            c.put(TXR + j * 32, struct.pack('<IIQ', OWN | FS | LS | end | 80, 0, TXB))
+            c.w(0x90, 1, 2)
+            c.cmd('clock_step 1000')
+            c.net.recv(65536)
+            if j == N:
+                break
+    return f
+
+
+case('send ring, end mark comes late', '', late_end(False))
+case('send ring, end mark lost', 'OUTSIDE', late_end(True))
+
+
+def stray_mark(c):
+    c.start(buf=TXR + 0x1000)
+    c.put(TXR, b'\0' * 32 * N)
+    c.put(TXR + 0x8000, struct.pack('<I', EOR))
+    c.transmit(c.frame(80))
+    c.send()
+    assert not c.status(0) & OWN
+
+
+case('stray mark behind the send ring', '', stray_mark)
 
 
 def nothing(prepare):
