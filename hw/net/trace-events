@@ -592,6 +592,7 @@ rtl8125_rx(size_t len, uint32_t idx) "rx len %zu next %u"
 rtl8125_rx_blocked(uint32_t idx) "rx descriptor %u not ours: waiting"
 rtl8125_irq2(uint32_t isr2, uint32_t imr2) "multi-vector isr 0x%08x imr 0x%08x"
 rtl8125_rx_desc(uint32_t idx, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t g, uint32_t h) "rx desc %u: %08x %08x %08x %08x %08x %08x %08x %08x"
+rtl8125_dma(const char *what, const char *none) "%s%s"
 rtl8125_dma_write(uint64_t addr, uint64_t len) "dma write 0x%"PRIx64" len %"PRIu64
 rtl8125_tx_desc(uint32_t idx, uint32_t opts1, uint32_t opts2, uint64_t buf) "tx desc %u: %08x %08x buf 0x%"PRIx64
 

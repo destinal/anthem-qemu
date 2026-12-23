@@ -76,6 +76,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(RTL8125State, RTL8125)
 #define RTL8125_MSIX_VECS   32
 #define RTL8125_MSIX_PBA    0x800
 #define RTL8125_MAX_FRAGS   64
+#define RTL8125_TX_BUF      (256 * KiB)     /* the most one packet with segmentation can be, and room to spare */
 #define RTL8125_MAX_FRAME   (16 * KiB)
 
 /* MAC registers (offsets in BAR2) */
@@ -280,6 +281,32 @@ typedef struct RTL8125Tally {
 } RTL8125Tally;
 
 /* What differs between the chips. pci_rev is the config space revision id. */
+/*
+ * The DMA audit: every write the model makes into guest memory goes through rtl8125_dma_out(), which checks it against
+ * what the driver gave the chip. It reads the descriptor and the registers again for that, rather than trusting the
+ * code that does the write.
+ */
+typedef enum { DMA_RX_DATA, DMA_RX_STATUS, DMA_TX_STATUS, DMA_COUNTERS, DMA_MESSAGE } RTL8125DmaKind;
+static const char *const rtl8125_dma_kinds[] = { "rx-data", "rx-status", "tx-status", "counters", "interrupt" };
+
+enum {
+    AUD_LONG = 1 << 0, AUD_NOTOWNED = 1 << 1, AUD_OUTSIDE = 1 << 2, AUD_OFF = 1 << 3, AUD_STALE = 1 << 4,
+    AUD_MOVED = 1 << 5, AUD_BADADDR = 1 << 6, AUD_RINGHIT = 1 << 7, AUD_TWICE = 1 << 8,
+};
+static const char *const rtl8125_aud_names[] = {
+    "LONG", "NOTOWNED", "OUTSIDE", "OFF", "STALE", "MOVED", "BADADDR", "RINGHIT", "TWICE",
+};
+#define AUD_MAX_RING    4096    /* a ring without an end mark within this many descriptors has none */
+#define AUD_MAX_LOG     200     /* lines per device; the counter goes on */
+
+typedef struct RTL8125AudRing {
+    uint64_t base;              /* the address when the engine was turned on */
+    uint32_t len;               /* descriptors up to the end mark; 0: no end mark */
+    uint32_t len_key;           /* the layout len was counted with */
+    bool len_ok;
+    uint8_t halves;             /* address halves written since the last reset or stop: bit 0 low, bit 1 high */
+} RTL8125AudRing;
+
 typedef struct RTL8125Chip {
     uint32_t hwrev;
     const char *name;
@@ -368,7 +395,17 @@ struct RTL8125State {
     uint32_t msi_count, flaps_left;
     uint32_t bad_count[BAD__N], bad_total;
     QEMUTimer *flap_timer;
+
+    RTL8125AudRing aud_rx, aud_tx;
+    bool aud_cntr_hi;           /* counter address high half written since the last reset */
+    bool audit_scan, audit_block;
+    char *x_break;              /* test only: leave out one of the model's own checks, to prove the audit sees it */
+    uint64_t dma_writes, dma_suspicious;
+    uint8_t *tx_buf;
+    QLIST_ENTRY(RTL8125State) next;
 };
+
+static QLIST_HEAD(, RTL8125State) rtl8125_devices = QLIST_HEAD_INITIALIZER(rtl8125_devices);
 
 static inline int64_t now_ns(void) { return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL); }
 
@@ -389,12 +426,6 @@ static void G_GNUC_PRINTF(3, 4) rtl8125_bad(RTL8125State *s, int kind, const cha
 
 /* ---- register file helpers ---- */
 
-static inline void rtl8125_dma_write(PCIDevice *d, uint64_t addr, const void *buf, uint64_t len)
-{
-    trace_rtl8125_dma_write(addr, len);
-    pci_dma_write(d, addr, buf, len);
-}
-
 static inline uint8_t r8(RTL8125State *s, uint32_t a) { return s->regs[a]; }
 static inline uint16_t r16(RTL8125State *s, uint32_t a) { return lduw_le_p(&s->regs[a]); }
 static inline uint32_t r32(RTL8125State *s, uint32_t a) { return ldl_le_p(&s->regs[a]); }
@@ -405,6 +436,261 @@ static inline void w32(RTL8125State *s, uint32_t a, uint32_t v) { stl_le_p(&s->r
 static inline bool touches(hwaddr addr, unsigned size, uint32_t reg, unsigned rsize)
 {
     return addr < reg + rsize && reg < addr + size;
+}
+
+/* ---- DMA audit ---- */
+
+/* Where a descriptor's fields are. One place for the engines, the ready poll and the audit. */
+typedef struct RTL8125Layout {
+    unsigned stride, cmd, addr;
+    const char *name;
+} RTL8125Layout;
+
+static bool rtl8125_rx_v2(RTL8125State *s);
+
+static RTL8125Layout rtl8125_rx_layout(RTL8125State *s)
+{
+    if (r32(s, R_RXCFG) & RXCFG_DESC_V3) {
+        return (RTL8125Layout) { 32, 28, 16, "rx32" };
+    }
+    if (rtl8125_rx_v2(s)) {
+        return (RTL8125Layout) { 16, 12, 0, "rx16-new" };
+    }
+    return (RTL8125Layout) { 16, 0, 8, "rx16-old" };
+}
+
+static RTL8125Layout rtl8125_tx_layout(RTL8125State *s)
+{
+    unsigned stride = (s->mac_ocp[0xeb58 >> 1] & 1) ? 32 : 16;
+
+    return (RTL8125Layout) { stride, 0, 8, stride == 32 ? "tx32" : "tx16" };
+}
+
+static uint64_t rtl8125_ring_base(RTL8125State *s, bool rx)
+{
+    return rx ? ((uint64_t)r32(s, R_RXDESC_HI) << 32) | r32(s, R_RXDESC_LO)
+              : ((uint64_t)r32(s, R_TXDESC_HI) << 32) | r32(s, R_TXDESC_LO);
+}
+
+static bool rtl8125_breaks(RTL8125State *s, const char *what)
+{
+    return s->x_break && !strcmp(s->x_break, what);
+}
+
+/* How long the driver made its ring: counted once per start and layout, before the first write into it. */
+static uint32_t rtl8125_aud_len(RTL8125State *s, bool rx)
+{
+    RTL8125AudRing *a = rx ? &s->aud_rx : &s->aud_tx;
+    RTL8125Layout l = rx ? rtl8125_rx_layout(s) : rtl8125_tx_layout(s);
+    uint32_t given = (s->mac_ocp[0xeb8c >> 1] & 1) ? s->mac_ocp[(rx ? 0xeb8e : 0xeb90) >> 1] * 4 : 0;
+    uint32_t key = given << 8 | l.stride | l.cmd;
+
+    if (!a->len_ok || a->len_key != key) {
+        uint64_t base = rtl8125_ring_base(s, rx);
+        uint8_t chunk[64 * 32];
+
+        a->len = given;
+        for (uint32_t i = 0; i < (given ? MIN(given, AUD_MAX_RING) : AUD_MAX_RING); i++) {
+            if (i % 64 == 0 && pci_dma_read(PCI_DEVICE(s), base + (uint64_t)i * l.stride, chunk, 64 * l.stride)) {
+                break;
+            }
+            if (ldl_le_p(chunk + (i % 64) * l.stride + l.cmd) & DESC_EOR) {
+                a->len = i + 1;
+                break;
+            }
+        }
+        a->len_key = key;
+        a->len_ok = true;
+    }
+    return a->len;
+}
+
+static bool rtl8125_aud_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen)
+{
+    return a < b + blen && b < a + alen;
+}
+
+/* Does [addr, addr + len) touch the descriptor ring of any of these cards? */
+static bool rtl8125_aud_hits_ring(uint64_t addr, uint64_t len)
+{
+    RTL8125State *o;
+
+    QLIST_FOREACH(o, &rtl8125_devices, next) {
+        uint8_t cmd = r8(o, R_CMD);
+
+        if ((cmd & CMD_RXENB) && o->aud_rx.len_ok &&
+            rtl8125_aud_overlap(addr, len, rtl8125_ring_base(o, true),
+                                (uint64_t)o->aud_rx.len * rtl8125_rx_layout(o).stride)) {
+            return true;
+        }
+        if ((cmd & CMD_TXENB) && o->aud_tx.len_ok &&
+            rtl8125_aud_overlap(addr, len, rtl8125_ring_base(o, false),
+                                (uint64_t)o->aud_tx.len * rtl8125_tx_layout(o).stride)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* audit-scan=on: is this memory posted for receiving a second time, on any of these cards? */
+static bool rtl8125_aud_twice(RTL8125State *s, uint32_t idx, uint64_t addr, uint64_t len)
+{
+    static uint8_t ring[AUD_MAX_RING * 32];
+    RTL8125State *o;
+
+    QLIST_FOREACH(o, &rtl8125_devices, next) {
+        RTL8125Layout l = rtl8125_rx_layout(o);
+
+        if (!(r8(o, R_CMD) & CMD_RXENB) || !o->aud_rx.len_ok || !o->aud_rx.len || o->aud_rx.len > AUD_MAX_RING ||
+            pci_dma_read(PCI_DEVICE(o), rtl8125_ring_base(o, true), ring, o->aud_rx.len * l.stride)) {
+            continue;
+        }
+        for (uint32_t i = 0; i < o->aud_rx.len; i++) {
+            const uint8_t *p = ring + i * l.stride;
+            uint32_t cmd = ldl_le_p(p + l.cmd);
+
+            if ((o != s || i != idx) && (cmd & DESC_OWN) &&
+                rtl8125_aud_overlap(addr, len, ldq_le_p(p + l.addr), cmd & RXD_LEN_MASK)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static unsigned rtl8125_audit(RTL8125State *s, RTL8125DmaKind kind, uint64_t addr, uint64_t len, uint32_t idx)
+{
+    bool rx = kind == DMA_RX_DATA || kind == DMA_RX_STATUS;
+    RTL8125AudRing *a = rx ? &s->aud_rx : &s->aud_tx;
+    RTL8125Layout l = rx ? rtl8125_rx_layout(s) : rtl8125_tx_layout(s);
+    uint64_t base = rtl8125_ring_base(s, rx), da = base + (uint64_t)idx * l.stride;
+    unsigned flags = 0;
+    uint8_t desc[32] = { 0 };
+    uint32_t cmd;
+
+    if (addr < 4 * KiB || !address_space_access_valid(pci_get_address_space(PCI_DEVICE(s)), addr, len, true,
+                                                      MEMTXATTRS_UNSPECIFIED)) {
+        flags |= AUD_BADADDR;
+    }
+    if (kind == DMA_MESSAGE) {
+        /* on a PC a message that doesn't go to the interrupt controllers' window is a write into memory */
+        return (addr >> 20) == 0xfee ? 0 : AUD_BADADDR;
+    }
+    if (kind == DMA_COUNTERS) {
+        return flags | (s->aud_cntr_hi ? 0 : AUD_STALE) | (rtl8125_aud_hits_ring(addr, len) ? AUD_RINGHIT : 0);
+    }
+    if (!(r8(s, R_CMD) & (rx ? CMD_RXENB : CMD_TXENB)) || (rx && (r8(s, R_MISC + 2) & MISC_RXDV_GATE))) {
+        flags |= AUD_OFF;
+    }
+    if (a->halves != 3 || s->stopreq) {
+        flags |= AUD_STALE;
+    }
+    if (a->base != base) {
+        flags |= AUD_MOVED;
+    }
+    if (idx >= rtl8125_aud_len(s, rx)) {
+        flags |= AUD_OUTSIDE;
+    }
+    pci_dma_read(PCI_DEVICE(s), da, desc, l.stride);
+    cmd = ldl_le_p(desc + l.cmd);
+    if (!(cmd & DESC_OWN)) {
+        flags |= AUD_NOTOWNED;
+    }
+    if (kind == DMA_RX_DATA) {
+        if (ldq_le_p(desc + l.addr) != addr) {
+            flags |= AUD_NOTOWNED;
+        }
+        if (len > (cmd & RXD_LEN_MASK)) {
+            flags |= AUD_LONG;
+        }
+        if (rtl8125_aud_hits_ring(addr, len)) {
+            flags |= AUD_RINGHIT;
+        }
+        if (s->audit_scan && rtl8125_aud_twice(s, idx, addr, len)) {
+            flags |= AUD_TWICE;
+        }
+    } else if (addr < da || addr + len > da + l.stride) {
+        flags |= AUD_OUTSIDE;
+    }
+    return flags;
+}
+
+/* Checks and records one write. False: audit-block=on and the write is suspicious, don't do it. */
+static bool rtl8125_dma_check(RTL8125State *s, RTL8125DmaKind kind, uint64_t addr, uint64_t len, uint32_t idx,
+                              const uint8_t *raw)
+{
+    PCIDevice *d = PCI_DEVICE(s);
+    unsigned flags = rtl8125_audit(s, kind, addr, len, idx);
+    bool rx = kind == DMA_RX_DATA || kind == DMA_RX_STATUS;
+    g_autoptr(GString) m = NULL;
+
+    trace_rtl8125_dma_write(addr, len);
+    s->dma_writes++;
+    if (flags) {
+        s->dma_suspicious++;
+    }
+    if (!trace_event_get_state_backends(TRACE_RTL8125_DMA) && (!flags || s->dma_suspicious > AUD_MAX_LOG)) {
+        return !flags || !s->audit_block;
+    }
+    m = g_string_new(NULL);
+    g_string_printf(m, "%s %02x:%02x.%x %s t=%.6f #%" PRIu64 " %s 0x%" PRIx64 "+%" PRIu64, s->chip->name,
+                    pci_dev_bus_num(d), PCI_SLOT(d->devfn), PCI_FUNC(d->devfn), DEVICE(d)->id ? DEVICE(d)->id : "-",
+                    now_ns() / 1e9, s->dma_writes, rtl8125_dma_kinds[kind], addr, len);
+    if (kind <= DMA_TX_STATUS) {
+        RTL8125Layout l = rx ? rtl8125_rx_layout(s) : rtl8125_tx_layout(s);
+
+        g_string_append_printf(m, " ring 0x%" PRIx64 "/%u index %u %s desc", rtl8125_ring_base(s, rx),
+                               rtl8125_aud_len(s, rx), idx, l.name);
+        for (unsigned i = 0; i < l.stride; i += 4) {
+            g_string_append_printf(m, " %08x", ldl_le_p(raw + i));
+        }
+    }
+    g_string_append_printf(m, " rx=%s tx=%s flags", !(r8(s, R_CMD) & CMD_RXENB) ? "off" :
+                           (r8(s, R_MISC + 2) & MISC_RXDV_GATE) ? "gated" : s->stopreq ? "stopping" : "on",
+                           !(r8(s, R_CMD) & CMD_TXENB) ? "off" : s->stopreq ? "stopping" : "on");
+    for (unsigned i = 0; i < ARRAY_SIZE(rtl8125_aud_names); i++) {
+        if (flags & (1u << i)) {
+            g_string_append_printf(m, " %s", rtl8125_aud_names[i]);
+        }
+    }
+    trace_rtl8125_dma(m->str, flags ? "" : " none");
+    if (flags && s->dma_suspicious <= AUD_MAX_LOG) {
+        warn_report("suspicious DMA write%s: %s", s->audit_block ? " (blocked)" : "", m->str);
+    }
+    return !flags || !s->audit_block;
+}
+
+static void rtl8125_dma_out(RTL8125State *s, RTL8125DmaKind kind, uint64_t addr, const void *buf, uint64_t len,
+                            uint32_t idx, const uint8_t *raw)
+{
+    if (rtl8125_dma_check(s, kind, addr, len, idx, raw)) {
+        pci_dma_write(PCI_DEVICE(s), addr, buf, len);
+    }
+}
+
+/* Interrupt messages are memory writes of the device too. */
+static void rtl8125_message(RTL8125State *s, unsigned vector)
+{
+    PCIDevice *d = PCI_DEVICE(s);
+    bool x = msix_enabled(d);
+
+    if (x ? !msix_is_masked(d, vector) : !msi_is_masked(d, vector)) {
+        MSIMessage msg = x ? msix_get_message(d, vector) : msi_get_message(d, vector);
+
+        if (!rtl8125_dma_check(s, DMA_MESSAGE, msg.address, 4, vector, NULL)) {
+            return;
+        }
+    }
+    if (x) {
+        msix_notify(d, vector);
+    } else {
+        msi_notify(d, vector);
+    }
+}
+
+/* the one TX fragment is s->tx_buf, which stays */
+static void rtl8125_keep_buf(void *opaque, void *base, size_t len)
+{
 }
 
 static bool rtl8125_multivec(RTL8125State *s)
@@ -435,14 +721,13 @@ static bool rtl8125_msi_lost(RTL8125State *s)
 
 static void rtl8125_update_irq2(RTL8125State *s)
 {
-    PCIDevice *d = PCI_DEVICE(s);
     uint32_t pending = r32(s, R_ISR_V2) & s->imr2;
     uint32_t rise = pending & ~s->irq2_level;
 
     trace_rtl8125_irq2(r32(s, R_ISR_V2), s->imr2);
     for (unsigned v = 0; v < RTL8125_MSIX_VECS; v++) {
         if ((rise & (1u << v)) && !rtl8125_msi_lost(s)) {
-            msix_notify(d, v);
+            rtl8125_message(s, v);
         }
     }
     s->irq2_level = pending;
@@ -459,11 +744,11 @@ static void rtl8125_update_irq(RTL8125State *s)
         rtl8125_update_irq2(s);
     } else if (msix_enabled(d)) {
         if (level && !s->irq_level && !rtl8125_msi_lost(s)) {
-            msix_notify(d, 0);
+            rtl8125_message(s, 0);
         }
     } else if (msi_enabled(d)) {
         if (level && !s->irq_level && !rtl8125_msi_lost(s)) {
-            msi_notify(d, 0);
+            rtl8125_message(s, 0);
         }
     } else {
         pci_set_irq(d, level);
@@ -782,7 +1067,6 @@ static void rtl8125_mac_ocp_write(RTL8125State *s, uint16_t addr, uint16_t val)
 
 static void rtl8125_tally_cmd(RTL8125State *s, uint32_t lo)
 {
-    PCIDevice *d = PCI_DEVICE(s);
     uint64_t addr = ((uint64_t)r32(s, R_CNTR_HI) << 32) | (lo & ~0x3fu);
     RTL8125Tally *t = &s->tally;
 
@@ -810,7 +1094,7 @@ static void rtl8125_tally_cmd(RTL8125State *s, uint32_t lo)
         stq_le_p(b + 0x68, t->tx_multicast);
         stl_le_p(b + 0xb8, t->tdu);
         stl_le_p(b + 0xbc, t->rdu);
-        rtl8125_dma_write(d, addr, b, len);
+        rtl8125_dma_out(s, DMA_COUNTERS, addr, b, len, 0, NULL);
     }
     w32(s, R_CNTR_LO, lo & ~0x9u);
 }
@@ -854,7 +1138,9 @@ static void rtl8125_soft_reset(RTL8125State *s)
     s->rx_idx = 0;
     s->rx_blocked = false;
     timer_del(s->rx_poll_timer);
-    net_tx_pkt_reset(s->tx_pkt, net_tx_pkt_unmap_frag_pci, PCI_DEVICE(s));
+    net_tx_pkt_reset(s->tx_pkt, rtl8125_keep_buf, NULL);
+    s->aud_rx.halves = s->aud_tx.halves = 0;
+    s->aud_cntr_hi = false;
     rtl8125_update_irq(s);
 }
 
@@ -1070,20 +1356,18 @@ static bool rtl8125_tx_one(RTL8125State *s, uint32_t opts1, uint32_t opts2)
 
 /*
  * RTL8125A/B: a UDP frame to port 319 or 320 with fewer than 47 bytes from the UDP header on stops the transmitter;
- * drivers pad it. Only looks at frames whose headers are in the first descriptor.
+ * drivers pad it.
  */
-static bool rtl8125_tx_udp_hang(RTL8125State *s, uint64_t base, uint32_t idx, unsigned stride)
+static bool rtl8125_tx_udp_hang(RTL8125State *s)
 {
-    PCIDevice *d = PCI_DEVICE(s);
     size_t len = net_tx_pkt_get_total_len(s->tx_pkt), l4;
-    uint8_t desc[16], h[128] = { 0 };
+    uint8_t h[128] = { 0 };
     unsigned port;
 
     if (len >= 128 + 47) {
         return false;
     }
-    pci_dma_read(d, base + (uint64_t)idx * stride, desc, 16);
-    pci_dma_read(d, ldq_le_p(desc + 8), h, MIN(ldl_le_p(desc) & 0xffff, sizeof(h)));
+    memcpy(h, s->tx_buf, MIN(len, sizeof(h)));
     if (lduw_be_p(h + 12) == ETH_P_IP && h[23] == IP_PROTO_UDP) {
         l4 = 14 + (h[14] & 0xf) * 4;
     } else if (lduw_be_p(h + 12) == ETH_P_IPV6 && h[20] == IP_PROTO_UDP) {
@@ -1107,7 +1391,7 @@ static void rtl8125_do_tx(RTL8125State *s)
     bool sent = false, err = false;
     int budget = 8192;
 
-    if (!(r8(s, R_CMD) & CMD_TXENB) || s->tx_hung || s->wedged) {
+    if (!(r8(s, R_CMD) & CMD_TXENB) || s->stopreq || s->tx_hung || s->wedged) {
         return;
     }
     if (s->strict && !s->tx_ring_set) {
@@ -1118,6 +1402,7 @@ static void rtl8125_do_tx(RTL8125State *s)
         uint32_t opts1, opts2, first1 = 0, first2 = 0;
         uint8_t desc[16];
         bool complete = false;
+        size_t total = 0;
 
         /* only whole packets: find the descriptor with LS among descriptors we own */
         for (;;) {
@@ -1166,11 +1451,21 @@ static void rtl8125_do_tx(RTL8125State *s)
             if ((i == 0) != !!(opts1 & TXD_FS)) {
                 rtl8125_bad(s, BAD_DESC, "TX descriptor %u: first-segment bit %s", idx, i ? "inside a packet" : "missing");
             }
-            net_tx_pkt_add_raw_fragment_pci(s->tx_pkt, d, buf, opts1 & 0xffff);
+            /*
+             * Copied, not mapped: net_tx_pkt fills in checksums in place, and the chip never writes into a buffer it was
+             * given to send.
+             */
+            if (total + (opts1 & 0xffff) <= RTL8125_TX_BUF) {
+                pci_dma_read(d, buf, s->tx_buf + total, opts1 & 0xffff);
+                total += opts1 & 0xffff;
+            } else {
+                rtl8125_bad(s, BAD_DESC, "TX packet longer than %u bytes: cut", (unsigned)RTL8125_TX_BUF);
+            }
             idx = rtl8125_next(s, idx, opts1, false);
         }
-        if (s->strict && s->chip->udp_bug && rtl8125_tx_udp_hang(s, base, first, stride)) {
-            net_tx_pkt_reset(s->tx_pkt, net_tx_pkt_unmap_frag_pci, d);
+        net_tx_pkt_add_raw_fragment(s->tx_pkt, s->tx_buf, total);
+        if (s->strict && s->chip->udp_bug && rtl8125_tx_udp_hang(s)) {
+            net_tx_pkt_reset(s->tx_pkt, rtl8125_keep_buf, NULL);
             s->tx_hung = true;
             break;
         }
@@ -1180,17 +1475,18 @@ static void rtl8125_do_tx(RTL8125State *s)
             s->tally.tx_err++;
             err = true;
         }
-        net_tx_pkt_reset(s->tx_pkt, net_tx_pkt_unmap_frag_pci, d);
+        net_tx_pkt_reset(s->tx_pkt, rtl8125_keep_buf, NULL);
 
         /* hand the descriptors back: OWN cleared, the rest as the driver wrote it */
         idx = first;
         for (uint32_t i = 0; i < n; i++) {
             uint64_t da = base + (uint64_t)idx * stride;
+            uint8_t raw[32], out[4];
 
-            pci_dma_read(d, da, desc, 4);
-            opts1 = ldl_le_p(desc) & ~DESC_OWN;
-            stl_le_p(desc, opts1);
-            rtl8125_dma_write(d, da, desc, 4);
+            pci_dma_read(d, da, raw, stride);
+            opts1 = ldl_le_p(raw) & ~DESC_OWN;
+            stl_le_p(out, opts1);
+            rtl8125_dma_out(s, DMA_TX_STATUS, da, out, 4, idx, raw);
             idx = rtl8125_next(s, idx, opts1, false);
         }
         s->tx_idx = idx;
@@ -1335,7 +1631,10 @@ static void rtl8125_rx_kick(RTL8125State *s)
 
 static bool rtl8125_rx_enabled(RTL8125State *s)
 {
-    return (r8(s, R_CMD) & CMD_RXENB) && !(r8(s, R_MISC + 2) & 0x08) && s->link_up;
+    if (rtl8125_breaks(s, "off")) {
+        return s->link_up;
+    }
+    return (r8(s, R_CMD) & CMD_RXENB) && !s->stopreq && !(r8(s, R_MISC + 2) & MISC_RXDV_GATE) && s->link_up;
 }
 
 static bool rtl8125_can_receive(NetClientState *nc)
@@ -1405,7 +1704,7 @@ static ssize_t rtl8125_receive(NetClientState *nc, const uint8_t *buf, size_t si
 
         pci_dma_read(d, da, &cmd, 4);
         cmd = le32_to_cpu(cmd);
-        if (!(cmd & DESC_OWN) || !(cmd & RXD_LEN_MASK)) {
+        if ((!(cmd & DESC_OWN) && !rtl8125_breaks(s, "own")) || !(cmd & RXD_LEN_MASK)) {
             s->rx_blocked = true;
             s->tally.rdu++;
             rtl8125_set_isr(s, ISR_RDU);
@@ -1413,27 +1712,29 @@ static ssize_t rtl8125_receive(NetClientState *nc, const uint8_t *buf, size_t si
             trace_rtl8125_rx_blocked(s->rx_idx);
             return 0;
         }
-        left -= MIN(left, cmd & RXD_LEN_MASK);
+        left -= rtl8125_breaks(s, "long") ? left : MIN(left, cmd & RXD_LEN_MASK);
         idx = rtl8125_next(s, idx, cmd, true);
     }
 
     idx = s->rx_idx;
     while (done < len) {
-        uint8_t desc[32];
+        uint8_t desc[32], raw[32];
         uint64_t da = base + (uint64_t)idx * stride;
+        uint64_t sa = da + (rtl8125_breaks(s, "status") ? 64 * KiB : 0);
         uint32_t cmd, ext = 0, chunk;
         uint64_t buf_addr;
         bool first = done == 0, last;
 
         pci_dma_read(d, da, desc, stride);
+        memcpy(raw, desc, stride);
         trace_rtl8125_rx_desc(idx, ldl_le_p(desc), ldl_le_p(desc + 4), ldl_le_p(desc + 8), ldl_le_p(desc + 12),
                               v3 ? ldl_le_p(desc + 16) : 0, v3 ? ldl_le_p(desc + 20) : 0,
                               v3 ? ldl_le_p(desc + 24) : 0, v3 ? ldl_le_p(desc + 28) : 0);
         cmd = ldl_le_p(desc + coff);
         buf_addr = ldq_le_p(desc + (v3 ? 16 : v2 ? 0 : 8));
-        chunk = MIN(len - done, cmd & RXD_LEN_MASK);
+        chunk = rtl8125_breaks(s, "long") ? len - done : MIN(len - done, cmd & RXD_LEN_MASK);
         last = done + chunk == len;
-        rtl8125_dma_write(d, buf_addr, frame + done, chunk);
+        rtl8125_dma_out(s, DMA_RX_DATA, buf_addr, frame + done, chunk, idx, raw);
         done += chunk;
 
         cmd = (cmd & DESC_EOR) | chunk;
@@ -1450,7 +1751,7 @@ static ssize_t rtl8125_receive(NetClientState *nc, const uint8_t *buf, size_t si
             }
             stl_le_p(desc + 24, ext);
             stl_le_p(desc + 28, cmd);
-            rtl8125_dma_write(d, da + 24, desc + 24, 8);
+            rtl8125_dma_out(s, DMA_RX_STATUS, sa + 24, desc + 24, 8, idx, raw);
         } else if (v2) {
             cmd |= (first ? RXD4_SOF : 0) | (last ? RXD4_EOF : 0);
             if (last) {
@@ -1463,7 +1764,7 @@ static ssize_t rtl8125_receive(NetClientState *nc, const uint8_t *buf, size_t si
             }
             stl_le_p(desc + 8, ext);
             stl_le_p(desc + 12, cmd);
-            rtl8125_dma_write(d, da + 8, desc + 8, 8);
+            rtl8125_dma_out(s, DMA_RX_STATUS, sa + 8, desc + 8, 8, idx, raw);
         } else {
             cmd |= (first ? RXD_FS : 0) | (last ? RXD_LS : 0);
             if (last) {
@@ -1482,9 +1783,9 @@ static ssize_t rtl8125_receive(NetClientState *nc, const uint8_t *buf, size_t si
                 }
             }
             stl_le_p(desc + 4, ext);
-            rtl8125_dma_write(d, da + 4, desc + 4, 4);
+            rtl8125_dma_out(s, DMA_RX_STATUS, sa + 4, desc + 4, 4, idx, raw);
             stl_le_p(desc, cmd);
-            rtl8125_dma_write(d, da, desc, 4);
+            rtl8125_dma_out(s, DMA_RX_STATUS, sa, desc, 4, idx, raw);
         }
         idx = rtl8125_next(s, idx, cmd, true);
     }
@@ -1744,7 +2045,7 @@ static void rtl8125_write(void *opaque, hwaddr addr, uint64_t val, unsigned size
         uint8_t cmd = r8(s, R_CMD);
 
         if (cmd & CMD_STOPREQ) {
-            s->stopreq = true;
+            s->stopreq = true;          /* nothing is received or sent until a reset */
         }
         if (cmd & CMD_RESET) {
             if (s->strict && (old_cmd & CMD_RXENB) && s->rx_ring_set && !(r8(s, R_MISC + 2) & MISC_RXDV_GATE)) {
@@ -1757,10 +2058,20 @@ static void rtl8125_write(void *opaque, hwaddr addr, uint64_t val, unsigned size
             if (cmd & ~old_cmd & (CMD_TXENB | CMD_RXENB)) {
                 rtl8125_enable_checks(s, cmd);
             }
+            if ((old_cmd & ~cmd) & CMD_TXENB) {
+                s->aud_tx.halves = 0;
+            }
+            if ((old_cmd & ~cmd) & CMD_RXENB) {
+                s->aud_rx.halves = 0;
+            }
             if (!(old_cmd & CMD_TXENB) && (cmd & CMD_TXENB)) {
                 s->tx_idx = 0;
+                s->aud_tx.base = rtl8125_ring_base(s, false);
+                s->aud_tx.len_ok = false;
             }
             if (!(old_cmd & CMD_RXENB) && (cmd & CMD_RXENB)) {
+                s->aud_rx.base = rtl8125_ring_base(s, true);
+                s->aud_rx.len_ok = false;
                 qemu_flush_queued_packets(qemu_get_queue(s->nic));
             }
             w8(s, R_CMD, cmd & ~CMD_STOPREQ);
@@ -1772,7 +2083,8 @@ static void rtl8125_write(void *opaque, hwaddr addr, uint64_t val, unsigned size
     }
     if (touches(addr, size, R_TXDESC_LO, 8)) {
         s->tx_idx = 0;
-        s->tx_ring_set = true;
+        s->aud_tx.halves |= touches(addr, size, R_TXDESC_LO, 4) ? 1 : 2;
+        s->tx_ring_set = s->tx_ring_set || s->aud_tx.halves == 3;
         if (s->strict && (r32(s, R_TXDESC_LO) & 0xff)) {
             rtl8125_bad(s, BAD_ALIGN, "TX ring at 0x%08x is not 256-byte aligned: low bits dropped", r32(s, R_TXDESC_LO));
             w32(s, R_TXDESC_LO, r32(s, R_TXDESC_LO) & ~0xffu);
@@ -1780,7 +2092,8 @@ static void rtl8125_write(void *opaque, hwaddr addr, uint64_t val, unsigned size
     }
     if (touches(addr, size, R_RXDESC_LO, 8)) {
         s->rx_idx = 0;
-        s->rx_ring_set = true;
+        s->aud_rx.halves |= touches(addr, size, R_RXDESC_LO, 4) ? 1 : 2;
+        s->rx_ring_set = s->rx_ring_set || s->aud_rx.halves == 3;
         if (s->strict && (r32(s, R_RXDESC_LO) & 0xff)) {
             rtl8125_bad(s, BAD_ALIGN, "RX ring at 0x%08x is not 256-byte aligned: low bits dropped", r32(s, R_RXDESC_LO));
             w32(s, R_RXDESC_LO, r32(s, R_RXDESC_LO) & ~0xffu);
@@ -1803,6 +2116,9 @@ static void rtl8125_write(void *opaque, hwaddr addr, uint64_t val, unsigned size
     }
     if (touches(addr, size, R_MISC + 2, 1) && old_gate && !(r8(s, R_MISC + 2) & 0x08)) {
         qemu_flush_queued_packets(qemu_get_queue(s->nic));
+    }
+    if (touches(addr, size, R_CNTR_HI, 4)) {
+        s->aud_cntr_hi = true;
     }
     if (touches(addr, size, R_CNTR_LO, 4) && (r32(s, R_CNTR_LO) & 0x9)) {
         rtl8125_tally_cmd(s, r32(s, R_CNTR_LO));
@@ -1959,6 +2275,11 @@ static void rtl8125_realize(PCIDevice *pdev, Error **errp)
         error_setg(errp, "mcu-fault is none, phy, mac or both");
         return;
     }
+    if (s->x_break && strcmp(s->x_break, "none") && strcmp(s->x_break, "own") && strcmp(s->x_break, "long") &&
+        strcmp(s->x_break, "off") && strcmp(s->x_break, "status")) {
+        error_setg(errp, "x-break is none, own, long, off or status");
+        return;
+    }
     pdev->config[PCI_REVISION_ID] = s->chip->pci_rev;
     pdev->config[PCI_CACHE_LINE_SIZE] = 0x10;
     pdev->config[PCI_INTERRUPT_PIN] = 1;
@@ -2008,6 +2329,8 @@ static void rtl8125_realize(PCIDevice *pdev, Error **errp)
     s->rx_poll_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rtl8125_rx_poll, s);
     s->tx_bh = qemu_bh_new_guarded(rtl8125_tx_bh, s, &dev->mem_reentrancy_guard);
     net_tx_pkt_init(&s->tx_pkt, RTL8125_MAX_FRAGS);
+    s->tx_buf = g_malloc(RTL8125_TX_BUF);
+    QLIST_INSERT_HEAD(&rtl8125_devices, s, next);
 }
 
 static void rtl8125_exit(PCIDevice *pdev)
@@ -2019,7 +2342,9 @@ static void rtl8125_exit(PCIDevice *pdev)
     timer_free(s->flap_timer);
     timer_free(s->rx_poll_timer);
     qemu_bh_delete(s->tx_bh);
-    net_tx_pkt_reset(s->tx_pkt, net_tx_pkt_unmap_frag_pci, pdev);
+    net_tx_pkt_reset(s->tx_pkt, rtl8125_keep_buf, NULL);
+    QLIST_REMOVE(s, next);
+    g_free(s->tx_buf);
     net_tx_pkt_uninit(s->tx_pkt);
     qemu_del_nic(s->nic);
     msix_unuse_all_vectors(pdev);
@@ -2095,6 +2420,9 @@ static const Property rtl8125_properties[] = {
     DEFINE_PROP_UINT32("flap-ms", RTL8125State, flap_ms, 0),
     DEFINE_PROP_UINT32("flap-count", RTL8125State, flap_count, 0),
     DEFINE_PROP_UINT32("aspm-wedge-ms", RTL8125State, aspm_wedge_ms, 0),
+    DEFINE_PROP_BOOL("audit-scan", RTL8125State, audit_scan, false),
+    DEFINE_PROP_BOOL("audit-block", RTL8125State, audit_block, false),
+    DEFINE_PROP_STRING("x-break", RTL8125State, x_break),
     DEFINE_PROP_BOOL("x-tcam-done", RTL8125State, x_tcam_done, true),
 };
 
@@ -2127,6 +2455,8 @@ static void rtl8125_instance_init(Object *obj)
     s->hwrev = object_dynamic_cast(obj, TYPE_RTL8126) ? 0x649 : 0x641;
     object_property_add_uint32_ptr(obj, "hwrev", &s->hwrev, OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "driver-errors", &s->bad_total, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(obj, "dma-writes", &s->dma_writes, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(obj, "dma-suspicious", &s->dma_suspicious, OBJ_PROP_FLAG_READ);
     device_add_bootindex_property(obj, &s->conf.bootindex, "bootindex", "/ethernet-phy@0", DEVICE(obj));
 }
 
