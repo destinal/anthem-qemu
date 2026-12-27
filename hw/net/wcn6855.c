@@ -1108,7 +1108,7 @@ static void ce_flush(WcnState *s)
             uint64_t buf;
 
             wcn_ring_get(s, d, desc);
-            buf = ldl_le_p(desc) | (uint64_t)(ldl_le_p(desc + 4) & 0xff) << 32;
+            buf = wcn_addr(desc, desc + 4, 0xff);
             pci_dma_write(PCI_DEVICE(s), buf, m->data, m->len);
             wcn_tr_htc(s, false, ce, m->data, m->len);
             stl_le_p(e, m->len << 16);
@@ -1218,7 +1218,7 @@ static void ce_run(WcnState *s, Ring *r)
 
     while (wcn_ring_get(s, r, desc)) {
         uint32_t info = ldl_le_p(desc + 4);
-        uint64_t a = ldl_le_p(desc) | (uint64_t)(info & 0xff) << 32;
+        uint64_t a = wcn_addr(desc, desc + 4, 0xff);
         uint32_t n = info >> 16;
         size_t old = m->len;
 

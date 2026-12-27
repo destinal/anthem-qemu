@@ -7,6 +7,7 @@
 #define HW_NET_WCN6855_H
 
 #include "hw/pci/pci_device.h"
+#include "qemu/bswap.h"
 #include "net/net.h"
 #include "qom/object.h"
 #include "anx_wifi_ap.h"
@@ -268,6 +269,12 @@ void wcn_tr_config(WcnState *s, uint32_t addr, uint32_t val, int len);
         wcn_tr_line(s, __VA_ARGS__); \
     } \
 } while (0)
+
+/* an address in two words, of whose second one MASK is the address; (ldl_le_p() is signed: no "|" with it) */
+static inline uint64_t wcn_addr(const uint8_t *low, const uint8_t *high, uint32_t mask)
+{
+    return (uint32_t)ldl_le_p(low) | (uint64_t)((uint32_t)ldl_le_p(high) & mask) << 32;
+}
 
 /* transport */
 const char *wcn_ring_name(RingType t);
