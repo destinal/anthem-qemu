@@ -917,6 +917,20 @@ static MTPData *usb_mtp_get_object_handles(MTPState *s, MTPControl *c,
     return d;
 }
 
+/* Parent handle 0 asks for every object of the storage, at any depth. */
+static void usb_mtp_collect_handles(MTPState *s, MTPObject *o, GArray *a)
+{
+    MTPObject *iter;
+
+    usb_mtp_object_readdir(s, o);
+    QLIST_FOREACH(iter, &o->children, list) {
+        g_array_append_val(a, iter->handle);
+        if (iter->format == FMT_ASSOCIATION) {
+            usb_mtp_collect_handles(s, iter, a);
+        }
+    }
+}
+
 static MTPData *usb_mtp_get_object_info(MTPState *s, MTPControl *c,
                                         MTPObject *o)
 {
@@ -942,7 +956,8 @@ static MTPData *usb_mtp_get_object_info(MTPState *s, MTPControl *c,
     usb_mtp_add_u32(d, 0);
     usb_mtp_add_u32(d, 0);
 
-    if (o->parent) {
+    /* objects at the top of the storage have parent 0, not the root's handle */
+    if (o->parent && o->parent->parent) {
         usb_mtp_add_u32(d, o->parent->handle);
     } else {
         usb_mtp_add_u32(d, 0);
@@ -1310,6 +1325,20 @@ static void usb_mtp_command(MTPState *s, MTPControl *c)
             usb_mtp_queue_result(s, RES_SPEC_BY_FORMAT_UNSUPPORTED,
                                  c->trans, 0, 0, 0, 0);
             return;
+        }
+        if (c->argv[2] == 0x00000000) {
+            g_autoptr(GArray) all = g_array_new(false, false, sizeof(uint32_t));
+
+            usb_mtp_collect_handles(s, QTAILQ_FIRST(&s->objects), all);
+            if (c->code == CMD_GET_NUM_OBJECTS) {
+                nres = 1;
+                res0 = all->len;
+            } else {
+                data_in = usb_mtp_data_alloc(c);
+                usb_mtp_add_u32_array(data_in, all->len,
+                                      (uint32_t *)all->data);
+            }
+            break;
         }
         if (c->argv[2] == 0x00000000 ||
             c->argv[2] == 0xffffffff) {
