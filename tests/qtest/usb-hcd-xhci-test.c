@@ -42,6 +42,9 @@
 
 #define TRB_C                   (1 << 0)
 #define TRB_TR_IOC              (1 << 5)
+#define TRB_TR_IDT              (1 << 6)
+#define TRB_TR_DIR              (1 << 16)
+#define TRB_TR_TRT_IN           (3 << 16)
 #define TRB_TR_SIA              (1U << 31)
 #define TRB_TYPE(t)             ((t) << 10)
 #define TRB_GET_TYPE(control)   (((control) >> 10) & 0x3f)
@@ -49,6 +52,9 @@
 #define TRB_GET_SLOT(control)   ((control) >> 24)
 
 #define TR_NORMAL              1
+#define TR_SETUP               2
+#define TR_DATA                3
+#define TR_STATUS              4
 #define TR_ISOCH                5
 #define CR_ENABLE_SLOT          9
 #define CR_ADDRESS_DEVICE       11
@@ -539,6 +545,70 @@ static void test_xhci_configure_hub_slot(void)
 }
 
 /*
+ * One control transfer on endpoint 0, without data or with up to @len bytes
+ * from the device into @buf. @ring is the next free TRB of the ep0 ring.
+ */
+static void xhci_control(XHCITest *x, uint64_t *ring, uint8_t type,
+                         uint8_t request, uint16_t value, uint16_t index,
+                         uint64_t buf, uint16_t len)
+{
+    uint64_t setup = type | ((uint64_t)request << 8) |
+                     ((uint64_t)value << 16) | ((uint64_t)index << 32) |
+                     ((uint64_t)len << 48);
+    uint32_t status, control;
+
+    xhci_write_trb(x, *ring, setup, 8,
+                   TRB_TYPE(TR_SETUP) | TRB_TR_IDT | TRB_C |
+                   (len ? TRB_TR_TRT_IN : 0));
+    *ring += 16;
+    if (len) {
+        xhci_write_trb(x, *ring, buf, len,
+                       TRB_TYPE(TR_DATA) | TRB_TR_DIR | TRB_C);
+        *ring += 16;
+    }
+    xhci_write_trb(x, *ring, 0, 0,
+                   TRB_TYPE(TR_STATUS) | TRB_TR_IOC | TRB_C |
+                   (len ? 0 : TRB_TR_DIR));
+    *ring += 16;
+    xhci_writel(x, x->doorbell + 4 * x->slot, 1);
+
+    g_assert_true(xhci_next_event(x, &status, &control));
+    g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+}
+
+/*
+ * After Set Port Feature(PORT_RESET) a hub reports C_PORT_RESET and an
+ * enabled port, but not C_PORT_ENABLE.
+ */
+static void test_xhci_hub_port_reset(void)
+{
+    uint64_t ring, buf;
+    uint32_t port_status;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-hub") || !xhci_test_supported("usb-kbd")) {
+        return;
+    }
+
+    xhci_test_start(&x, "-device usb-hub,port=1,bus=xhci.0 "
+                        "-device usb-kbd,port=1.1,bus=xhci.0");
+    ring = qtest_readq(x.qts, x.input_ctx + 0x48) & ~0xfULL;
+    buf = xhci_alloc_page(&x);
+
+    /* SetPortFeature(PORT_RESET), then GetPortStatus, both on port 1 */
+    xhci_control(&x, &ring, 0x23, 3, 4, 1, 0, 0);
+    xhci_control(&x, &ring, 0xa3, 0, 0, 1, buf, 4);
+
+    port_status = qtest_readl(x.qts, buf);
+    g_assert_true(port_status & (1 << 1));              /* PORT_ENABLE */
+    g_assert_true(port_status & (1 << (16 + 4)));       /* C_PORT_RESET */
+    g_assert_false(port_status & (1 << (16 + 1)));      /* C_PORT_ENABLE */
+
+    xhci_test_end(&x);
+}
+
+/*
  * The endpoint type in the endpoint context is whatever the guest says. Tell
  * the controller that the interrupt endpoint of usb-kbd is isoch. The idle
  * keyboard NAKs, and the TD has to stay pending when first the kick timer and
@@ -591,6 +661,7 @@ int main(int argc, char **argv)
                    test_xhci_intr_mfindex_32bit);
     qtest_add_func("/xhci/pci/configure-endpoint/hub-slot",
                    test_xhci_configure_hub_slot);
+    qtest_add_func("/xhci/pci/hub/port-reset", test_xhci_hub_port_reset);
     qtest_add_func("/xhci/pci/isoch/ep-type-mismatch",
                    test_xhci_isoch_ep_type_mismatch);
 

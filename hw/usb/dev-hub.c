@@ -421,7 +421,11 @@ static void usb_hub_handle_control(USBDevice *dev, USBPacket *p,
                 usb_hub_port_clear(port, PORT_STAT_RESET);
                 if (pdev && pdev->attached) {
                     usb_device_reset(pdev);
-                    usb_hub_port_set(port, PORT_STAT_ENABLE);
+                    /*
+                     * A reset does not set C_PORT_ENABLE, which only tells
+                     * of a port disabled by an error (USB 2.0 11.24.2.7.2.2).
+                     */
+                    port->wPortStatus |= PORT_STAT_ENABLE;
                 }
                 usb_wakeup(s->intr, 0);
                 break;
