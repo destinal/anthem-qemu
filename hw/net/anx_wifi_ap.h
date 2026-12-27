@@ -10,6 +10,11 @@
 
 #define ANX_AP_COUNT  5     /* the third (a second "anathema" BSS), fourth (5 GHz) and fifth (hidden) only where a chip model enables them */
 
+/* and two more behind those (5 GHz with WPA2; 6 GHz) for chip models that go through all of them */
+#define ANX_AP_5G_WPA 5
+#define ANX_AP_6G     6
+#define ANX_AP_ALL    7
+
 typedef struct AnxAP {
     const char *ssid;
     const char *password;           /* NULL: an open network */
@@ -17,6 +22,7 @@ typedef struct AnxAP {
     uint8_t channel;                /* 2.4 GHz */
     int8_t rssi;
     uint8_t pmk[32];
+    bool band6;                     /* the channel is one of the 6 GHz band */
     bool hidden;                    /* beacons carry an empty SSID; only probes that name it are answered */
 } AnxAP;
 

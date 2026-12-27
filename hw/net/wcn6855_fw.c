@@ -421,9 +421,10 @@ static uint32_t ap_freq(WcnState *s, const AnxAP *ap)
 
 static bool ap_is_off(WcnState *s, const AnxAP *ap)
 {
-    for (int i = 0; ap && i < ANX_AP_COUNT; i++) {
+    for (int i = 0; ap && i < ANX_AP_ALL; i++) {
         if (anx_ap(i) == ap) {
-            if ((i == 2 && !s->roam_ap) || (i == 3 && !s->ap5) || (i == 4 && !s->hidden_ap)) {
+            if ((i == 2 && !s->roam_ap) || (i == 3 && !s->ap5) || (i == 4 && !s->hidden_ap) ||
+                (i == ANX_AP_5G_WPA && !s->ap5_wpa) || i == ANX_AP_6G) {
                 return true;
             }
             return s->aps_off & (1u << i);
@@ -537,7 +538,7 @@ static void ap_rx_mgmt(WcnState *s, const uint8_t *f, size_t len)
         }
         break;
     case 0x40:                                  /* probe request */
-        for (int i = 0; i < ANX_AP_COUNT; i++) {
+        for (int i = 0; i < ANX_AP_ALL; i++) {
             const AnxAP *a = anx_ap(i);
 
             if (!ap_is_off(s, a) && ap_freq(s, a) == s->fw.chan_mhz) {
@@ -576,12 +577,13 @@ static void wmi_mgmt_tx(WcnState *s, const uint8_t *p, size_t len)
         return;
     }
     flen = ldl_le_p(c + 20);
-    a = ldl_le_p(c + 12) | (uint64_t)ldl_le_p(c + 16) << 32;
+    a = wcn_addr(c + 12, c + 16, UINT32_MAX);
     if (flen < 24 || flen > 4096) {
         return;
     }
     frame = g_malloc(flen);
     pci_dma_read(PCI_DEVICE(s), a, frame, flen);
+    wcn_tr_bytes(s, "air > management frame", frame, flen);
     w[0] = ldl_le_p(c + 4);
     ap = anx_ap_by_bssid(frame + 4);
     heard = !ap || anx_ap_hears_rate(ap, mgmt_rate(s));
@@ -629,7 +631,7 @@ static void scan_tick(void *opaque)
     }
     freq = f->scan_freq[f->scan_i++];
     scan_event(s, SCAN_FOREIGN_CHANNEL, 0, freq);
-    for (int i = 0; i < ANX_AP_COUNT; i++) {
+    for (int i = 0; i < ANX_AP_ALL; i++) {
         const AnxAP *ap = anx_ap(i);
         uint8_t out[ANX_AP_MGMT_MAX];
 
@@ -731,17 +733,20 @@ void wcn_htt_message(WcnState *s, const uint8_t *p, size_t len)
         *r = (LmacRing) {
             .valid = true,
             .id = pdev << 8 | id,
-            .base = ldl_le_p(p + 4) | (uint64_t)ldl_le_p(p + 8) << 32,
+            .base = wcn_addr(p + 4, p + 8, UINT32_MAX),
             .size = i1 & 0xffff,
             .esize = (i1 >> 16) & 0xff,
-            .hp_addr = ldl_le_p(p + 16) | (uint64_t)ldl_le_p(p + 20) << 32,
-            .tp_addr = ldl_le_p(p + 24) | (uint64_t)ldl_le_p(p + 28) << 32,
-            .msi_addr = ldl_le_p(p + 32) | (uint64_t)ldl_le_p(p + 36) << 32,
+            .hp_addr = wcn_addr(p + 16, p + 20, UINT32_MAX),
+            .tp_addr = wcn_addr(p + 24, p + 28, UINT32_MAX),
+            .msi_addr = wcn_addr(p + 32, p + 36, UINT32_MAX),
             .msi_data = ldl_le_p(p + 40),
         };
         r->msi = r->msi_addr != 0;
         DBG(s, "HTT: ring %u of pdev %u at 0x%" PRIx64 ", %u entries", id, pdev, r->base,
             r->esize ? r->size / r->esize : 0);
+        TR(s, "ring > host ring %u of pdev %u: base 0x%" PRIx64 ", %u words in entries of %u, hp 0x%" PRIx64 ", tp 0x%" PRIx64
+           ", message 0x%" PRIx64 " = 0x%x", id, pdev, r->base, r->size, r->esize, r->hp_addr, r->tp_addr, r->msi_addr,
+           r->msi_data);
         break;
     }
     case 0xc:                                   /* what each ring should receive */
@@ -900,7 +905,7 @@ static void queue_setup(WcnState *s, const uint8_t *c, uint32_t l)
         return;
     }
     tid = ldl_le_p(c + 12);
-    a = ldl_le_p(c + 16) | (uint64_t)ldl_le_p(c + 20) << 32;
+    a = wcn_addr(c + 16, c + 20, UINT32_MAX);
     for (int i = 0; i < 4; i++) {
         d[i] = wcn_dma_le32(s, a + i * 4);
     }
@@ -1128,6 +1133,10 @@ static bool refill_get(WcnState *s, uint8_t *e)
         return false;
     }
     pci_dma_read(PCI_DEVICE(s), r->base + r->tp * 4ull, e, 8);
+    if (wcn_tr_more(s, TR_REFILL | r->id)) {
+        wcn_tr_line(s, "refill > ring %u of pdev %u [%u]: %08x %08x", r->id & 0xff, r->id >> 8, r->tp / 2, ldl_le_p(e),
+                    ldl_le_p(e + 4));
+    }
     r->tp += r->esize;
     if (r->tp >= r->size) {
         r->tp = 0;
@@ -1295,7 +1304,7 @@ static bool rx_air(WcnState *s, const WcnAir *a)
     memcpy(buf + l->size + HDR_LEN, air + body, mlen - HDR_LEN);
 
     refill_get(s, e);
-    addr = ldl_le_p(e) | (uint64_t)(ldl_le_p(e + 4) & 0xff) << 32;
+    addr = wcn_addr(e, e + 4, 0xff);
     pci_dma_write(PCI_DEVICE(s), addr, buf, l->size + mlen);
 
     memcpy(rd, e, 8);
@@ -1478,7 +1487,7 @@ static void tcl_run(WcnState *s, Ring *r)
         wcn_ring_get(s, r, d);
         i0 = ldl_le_p(d + 12);
         i1 = ldl_le_p(d + 16);
-        addr = ldl_le_p(d + 4) | (uint64_t)(ba1 & 0xff) << 32;
+        addr = wcn_addr(d + 4, d + 8, 0xff);
         len = i1 & 0xffff;
         if (i0 & 1) {
             qemu_log_mask(LOG_UNIMP, "wcn6855: TCL extension descriptor\n");
@@ -1486,6 +1495,9 @@ static void tcl_run(WcnState *s, Ring *r)
             g_autofree uint8_t *f = g_malloc(len);
 
             pci_dma_read(PCI_DEVICE(s), addr + ((i1 >> 23) & 0x1ff), f, len);
+            if (wcn_tr_more(s, TR_RING | (r - s->rings) | 1u << 16)) {
+                wcn_tr_bytes(s, "air > data frame's first bytes", f, MIN(len, 64));
+            }
             ap_rx_data(s, f, len, (i0 >> 2) & 3, (i0 >> 4) & 0xf, (i1 >> 16) & 0x1f);
         }
         if (wbm && wbm->enabled) {
@@ -1523,7 +1535,7 @@ static void reo_cmd_run(WcnState *s)
         tag = (ldl_le_p(d) >> 1) & 0x1ff;
         info = ldl_le_p(d + 4);
         if (tag == 419) {                               /* a queue's packet number check, on or off */
-            uint64_t a = ldl_le_p(d + 8) | (uint64_t)(ldl_le_p(d + 12) & 0xff) << 32;
+            uint64_t a = wcn_addr(d + 8, d + 12, 0xff);
 
             for (int i = 0; i < WCN_MAX_PEERS * (TID_NON_QOS + 1); i++) {
                 WcnQueue *q = &s->fw.peer[i / (TID_NON_QOS + 1)].q[i % (TID_NON_QOS + 1)];
