@@ -1,0 +1,12 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+/bin/busybox --install -s /bin; mount -t proc p /proc; mount -t sysfs s /sys; mount -t devtmpfs d /dev; export LD_LIBRARY_PATH=/usr/lib
+for m in mc videodev videobuf2-common videobuf2-v4l2 videobuf2-memops videobuf2-vmalloc uvc uvcvideo soundcore snd snd-timer snd-pcm snd-seq-device snd-rawmidi snd-ump snd-hwdep snd-usbmidi-lib snd-usb-audio; do insmod /lib/$m.ko; done
+S=$(sed 's/.*secs=\([0-9]*\).*/\1/' /proc/cmdline); sleep 3
+cat /proc/asound/cards
+for m in "640 480 m" "1280 720 m" "1920 1080 m" "640 480 y" "1280 720 y" "1920 1080 y"; do cap $m $S; done
+for r in 16000 32000 48000; do arecord -q -D hw:0 -f S16_LE -c1 -r $r -d 5 /tmp/a.wav; cap wav /tmp/a.wav $r; done
+echo TOGETHER; arecord -q -D hw:0 -f S16_LE -c1 -r 48000 -d 8 /tmp/a.wav & cap 1920 1080 m 6; wait; cap wav /tmp/a.wav 48000
+arecord -q -D hw:0 -f S16_LE -c1 -r 48000 -d 8 /tmp/a.wav & echo UNPLUG; cap 1280 720 m 200; wait
+echo REPLUGGED; for i in 1 2 3 4 5 6 7 8 9 10; do [ -e /dev/video0 ] && break; sleep 1; done; sleep 2; cap 640 480 m 5; arecord -q -D hw:0 -f S16_LE -c1 -r 48000 -d 3 /tmp/b.wav; cap wav /tmp/b.wav 48000
+dmesg | grep -iE "uvc|usb|xhci|BUG|WARN|Oops" | tail -40; echo ALLDONE; poweroff -f
