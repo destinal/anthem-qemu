@@ -41,6 +41,12 @@
 #endif
 
 #define TRB_LINK_LIMIT  32
+/*
+ * Links within one transfer descriptor.  The hardware has no such limit and a
+ * guest may use small segments, as when it reads 4 MiB through segments of
+ * 15 TRBs.
+ */
+#define TD_LINK_LIMIT   4096
 #define COMMAND_LIMIT   256
 #define TRANSFER_LIMIT  256
 
@@ -802,7 +808,7 @@ static int xhci_ring_chain_length(XHCIState *xhci, const XHCIRing *ring)
         type = TRB_TYPE(trb);
 
         if (type == TR_LINK) {
-            if (++link_cnt > TRB_LINK_LIMIT) {
+            if (++link_cnt > TD_LINK_LIMIT) {
                 return -length;
             }
             dequeue = xhci_mask64(trb.parameter);
