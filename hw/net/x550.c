@@ -29,7 +29,7 @@
  * never coalesced), header split, IPsec, FCoE, PTP, flow control frames,
  * backplane (KX/KX4/KR) links, SFP+ hot plug, NVM writes, Wake-on-LAN.
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: GPL-2.0-only
  */
 
 #include "qemu/osdep.h"

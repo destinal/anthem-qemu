@@ -4,7 +4,7 @@
  *
  * Copyright (c) 2026 The Anthem authors
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Written from Realtek's public RTL8111/8168 datasheets and from what the
  * Linux r8169 and OpenBSD re(4) drivers do with the chip.  QEMU's rtl8139

@@ -3,7 +3,7 @@
  *
  * Copyright (c) 2026 Anthem contributors
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Two USB configurations, as on the real chip:
  *   1. vendor specific (class 0xff): Realtek's own protocol. Registers are read and written with vendor

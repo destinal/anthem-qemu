@@ -5,7 +5,7 @@
  *
  * Copyright (c) 2026 The Anthem authors
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Written from what the Linux sky2 and OpenBSD msk(4) drivers do with the
  * chip and from their register headers; QEMU has no Yukon model to start

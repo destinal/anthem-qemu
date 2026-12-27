@@ -3,7 +3,7 @@
  *
  * Copyright (c) 2026 The Anthem authors
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Written from what the Linux tg3 and OpenBSD bge(4) drivers do with the
  * BCM5776x ("57765 class") Tigon3 parts, so that those drivers and Apple's
