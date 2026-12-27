@@ -423,6 +423,60 @@ static void test_xhci_address_device_dcbaa_read_error(void)
 }
 
 /*
+ * Firmware polls a keyboard, halts the controller and hands over to an
+ * operating system, which reuses the memory of the rings and contexts. A key
+ * pressed before the system resets the controller must not write there: the
+ * endpoint context (state and dequeue pointer) used to land in its memory. A
+ * controller that is only paused delivers the key when it runs again.
+ */
+static void test_xhci_halted_wakeup(void)
+{
+    uint8_t fill[0x1000], saved[0x1000], now[0x1000];
+    uint64_t octx, ring, buf;
+    uint32_t status, control;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return;
+    }
+
+    xhci_test_start(&x, "-device usb-kbd");
+    octx = qtest_readq(x.qts, x.dcbaa + 8 * x.slot);
+    ring = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 7, 8);
+    buf = xhci_alloc_page(&x);
+    xhci_write_trb(&x, ring, buf, 8, TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+    xhci_writel(&x, x.oper + XHCI_USBCMD, 0);
+    g_assert_true(xhci_readl(&x, x.oper + XHCI_USBSTS) & USBSTS_HCH);
+    qtest_memread(x.qts, octx, saved, sizeof(saved));
+    memset(fill, 0xaa, sizeof(fill));
+    qtest_memwrite(x.qts, octx, fill, sizeof(fill));
+    qtest_memwrite(x.qts, buf, fill, sizeof(fill));
+
+    qtest_qmp_assert_success(x.qts, "{'execute': 'input-send-event',"
+        " 'arguments': {'events': [{'type': 'key', 'data': {'down': true,"
+        " 'key': {'type': 'qcode', 'data': 'a'}}}]}}");
+    qtest_clock_step(x.qts, 1000000000);
+    qtest_memread(x.qts, octx, now, sizeof(now));
+    g_assert_cmpmem(now, sizeof(now), fill, sizeof(fill));
+    qtest_memread(x.qts, buf, now, sizeof(now));
+    g_assert_cmpmem(now, sizeof(now), fill, sizeof(fill));
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+    qtest_memwrite(x.qts, octx, saved, sizeof(saved));
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS);
+    g_assert_true(xhci_next_event(&x, &status, &control));
+    g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+    qtest_memread(x.qts, buf, now, 8);
+    g_assert_cmpuint(now[2], ==, 0x04);     /* HID usage of A */
+
+    xhci_test_end(&x);
+}
+
+/*
  * An isoch TD with SIA set is run at the next interval boundary. That has to
  * hold once the microframe index no longer fits in 32 bits as well.
  */
@@ -655,6 +709,7 @@ int main(int argc, char **argv)
     }
     qtest_add_func("/xhci/pci/address-device/dcbaa-read-error",
                    test_xhci_address_device_dcbaa_read_error);
+    qtest_add_func("/xhci/pci/halted/wakeup", test_xhci_halted_wakeup);
     qtest_add_func("/xhci/pci/isoch/mfindex-32bit",
                    test_xhci_isoch_mfindex_32bit);
     qtest_add_func("/xhci/pci/intr/mfindex-32bit",

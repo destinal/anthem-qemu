@@ -1958,6 +1958,16 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
     trace_usb_xhci_ep_kick(epctx->slotid, epctx->epid, streamid);
     assert(!epctx->kick_active);
 
+    /*
+     * A halted controller runs no schedule and owns no guest memory: an
+     * operating system that takes over from the firmware has long reused the
+     * rings and contexts when a device wakes an endpoint.  xhci_kick_pending()
+     * catches up when the controller runs again.
+     */
+    if (!xhci_running(xhci)) {
+        return;
+    }
+
     /* If the device has been detached, but the guest has not noticed this
        yet the 2 above checks will succeed, but we must NOT continue */
     if (!xhci_slot_ok(xhci, epctx->slotid)) {
@@ -3023,10 +3033,33 @@ static uint64_t xhci_oper_read(void *ptr, hwaddr reg, unsigned size)
     return ret;
 }
 
+/* transfers the device had no data for, and may have woken for while halted */
+static void xhci_kick_pending(XHCIState *xhci)
+{
+    int slot, ep;
+
+    for (slot = 0; slot < xhci->numslots; slot++) {
+        for (ep = 0; ep < 31 && xhci->slots[slot].enabled; ep++) {
+            XHCIEPContext *epctx = xhci->slots[slot].eps[ep];
+
+            if (!epctx) {
+                continue;
+            }
+            /* xhci_run() started the microframe index again */
+            epctx->mfindex_last = 0;
+            if (epctx->retry && !epctx->kick_active) {
+                epctx->retry->mfindex_kick = 0;
+                xhci_kick_epctx(epctx, epctx->retry->streamid);
+            }
+        }
+    }
+}
+
 static void xhci_oper_write(void *ptr, hwaddr reg,
                             uint64_t val, unsigned size)
 {
     XHCIState *xhci = XHCI(ptr);
+    bool was_running = xhci_running(xhci);
 
     trace_usb_xhci_oper_write(reg, val);
 
@@ -3049,6 +3082,9 @@ static void xhci_oper_write(void *ptr, hwaddr reg,
         xhci_mfwrap_update(xhci);
         if (val & USBCMD_HCRST) {
             xhci_reset(DEVICE(xhci));
+        }
+        if (!was_running && xhci_running(xhci)) {
+            xhci_kick_pending(xhci);
         }
         xhci_intr_update(xhci, 0);
         break;
