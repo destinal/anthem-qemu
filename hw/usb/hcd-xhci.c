@@ -211,6 +211,11 @@ enum {
 #define SLOT_CONTEXT_ENTRIES_MASK 0x1f
 #define SLOT_CONTEXT_ENTRIES_SHIFT 27
 
+/* slot context fields describing a hub: MTT and Hub, Number of Ports, TTT */
+#define SLOT_HUB_DW0_MASK ((1u << 25) | (1u << 26))
+#define SLOT_HUB_DW1_MASK (0xffu << 24)
+#define SLOT_HUB_DW2_MASK (0x3u << 16)
+
 #define get_field(data, field)                  \
     (((data) >> field##_SHIFT) & field##_MASK)
 
@@ -2348,6 +2353,13 @@ static TRBCCode xhci_configure_slot(XHCIState *xhci, unsigned int slotid,
     slot_ctx[0] &= ~(SLOT_CONTEXT_ENTRIES_MASK << SLOT_CONTEXT_ENTRIES_SHIFT);
     slot_ctx[0] |= islot_ctx[0] & (SLOT_CONTEXT_ENTRIES_MASK <<
                                    SLOT_CONTEXT_ENTRIES_SHIFT);
+    /* Hub, MTT, Number of Ports and TTT, which software sets for a hub */
+    slot_ctx[0] &= ~SLOT_HUB_DW0_MASK;
+    slot_ctx[0] |= islot_ctx[0] & SLOT_HUB_DW0_MASK;
+    slot_ctx[1] &= ~SLOT_HUB_DW1_MASK;
+    slot_ctx[1] |= islot_ctx[1] & SLOT_HUB_DW1_MASK;
+    slot_ctx[2] &= ~SLOT_HUB_DW2_MASK;
+    slot_ctx[2] |= islot_ctx[2] & SLOT_HUB_DW2_MASK;
     DPRINTF("xhci: output slot context: %08x %08x %08x %08x\n",
             slot_ctx[0], slot_ctx[1], slot_ctx[2], slot_ctx[3]);
 

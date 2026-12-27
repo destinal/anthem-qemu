@@ -498,6 +498,47 @@ static void test_xhci_intr_mfindex_32bit(void)
 }
 
 /*
+ * Configure Endpoint has to copy the slot context fields that describe a hub
+ * from the input context to the output context.
+ */
+static void test_xhci_configure_hub_slot(void)
+{
+    const uint32_t dw0 = (3 << 27) | (1 << 26) | (1 << 25);
+    const uint32_t dw1_ports = 8u << 24;
+    const uint32_t dw2_ttt = 3 << 16;
+    uint64_t ring, epctx, octx;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-hub")) {
+        return;
+    }
+
+    xhci_test_start(&x, "-device usb-hub");
+    ring = xhci_alloc_page(&x);
+    epctx = x.input_ctx + 0x20 * 4;
+
+    qtest_memset(x.qts, x.input_ctx, 0, 0x1000);
+    qtest_writel(x.qts, x.input_ctx + 0x04, (1 << 3) | 1);
+    qtest_writel(x.qts, x.input_ctx + 0x20, dw0);
+    qtest_writel(x.qts, x.input_ctx + 0x24, ((x.port + 1) << 16) | dw1_ports);
+    qtest_writel(x.qts, x.input_ctx + 0x28, dw2_ttt);
+    qtest_writel(x.qts, epctx + 0x00, 8 << 16);
+    qtest_writel(x.qts, epctx + 0x04, (2 << 16) | (EP_TYPE_INTR_IN << 3));
+    qtest_writeq(x.qts, epctx + 0x08, ring | 1);
+    xhci_command(&x, x.input_ctx,
+                 TRB_TYPE(CR_CONFIGURE_ENDPOINT) | (x.slot << 24));
+
+    octx = qtest_readq(x.qts, x.dcbaa + 8 * x.slot);
+    g_assert_cmphex(qtest_readl(x.qts, octx) & (0x1fu << 25), ==,
+                    dw0 & (0x1fu << 25));
+    g_assert_cmphex(qtest_readl(x.qts, octx + 4) & (0xffu << 24), ==,
+                    dw1_ports);
+    g_assert_cmphex(qtest_readl(x.qts, octx + 8) & (0x3 << 16), ==, dw2_ttt);
+
+    xhci_test_end(&x);
+}
+
+/*
  * The endpoint type in the endpoint context is whatever the guest says. Tell
  * the controller that the interrupt endpoint of usb-kbd is isoch. The idle
  * keyboard NAKs, and the TD has to stay pending when first the kick timer and
@@ -548,6 +589,8 @@ int main(int argc, char **argv)
                    test_xhci_isoch_mfindex_32bit);
     qtest_add_func("/xhci/pci/intr/mfindex-32bit",
                    test_xhci_intr_mfindex_32bit);
+    qtest_add_func("/xhci/pci/configure-endpoint/hub-slot",
+                   test_xhci_configure_hub_slot);
     qtest_add_func("/xhci/pci/isoch/ep-type-mismatch",
                    test_xhci_isoch_ep_type_mismatch);
 
