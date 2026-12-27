@@ -682,6 +682,7 @@ static void usb_hub_class_initfn(ObjectClass *klass, const void *data)
     uc->realize        = usb_hub_realize;
     uc->product_desc   = "QEMU USB Hub";
     uc->usb_desc       = &desc_hub;
+    uc->handle_attach  = usb_desc_attach; /* the descriptor of the speed the hub got, not always the full speed one */
     uc->find_device    = usb_hub_find_device;
     uc->handle_reset   = usb_hub_handle_reset;
     uc->handle_control = usb_hub_handle_control;
