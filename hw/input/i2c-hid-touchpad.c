@@ -129,6 +129,7 @@ struct TouchpadState {
     qemu_irq irq;
     uint8_t isa_irq;
     int32_t gpio;               /* pin of the amd-gpio controller; -1: none */
+    bool asus;                  /* described as ASUS' laptops do */
     uint32_t speed;             /* Hz, for the _CRS */
     bool pointer;
 
@@ -764,11 +765,33 @@ static void touchpad_build_aml(AcpiDevAmlIf *adev, Aml *scope)
         acpi_laptop_pci_path(PCI_DEVICE(o)) :
         object_property_get_str(o, "acpi-path", &error_abort);
 
-    dev = aml_device("TPD0");
-    aml_append(dev, aml_name_decl("_HID", aml_string("QEMU0050")));
+    dev = aml_device(s->asus ? "ETPD" : "TPD0");
+    if (s->asus) {
+        /* ids chosen at run time, and an _ADR beside them */
+        Aml *ids = aml_package(2);
+
+        aml_append(dev, aml_name_decl("_ADR", aml_int(1)));
+        aml_append(dev, aml_name_decl("TPIF", aml_int(1)));
+        aml_append(dev, aml_name_decl("TPHI", aml_int(1)));
+        aml_append(ids, aml_string("ELAN1201"));
+        aml_append(ids, aml_string("ELAN1200"));
+        aml_append(dev, aml_name_decl("ETPH", ids));
+        method = aml_method("_HID", 0, AML_NOTSERIALIZED);
+        aml_append(method, aml_return(aml_derefof(aml_index(
+            aml_name("ETPH"), aml_name("TPHI")))));
+        aml_append(dev, method);
+        method = aml_method("_STA", 0, AML_NOTSERIALIZED);
+        fn = aml_if(aml_equal(aml_name("TPIF"), aml_int(1)));
+        aml_append(fn, aml_return(aml_int(0x0f)));
+        aml_append(method, fn);
+        aml_append(method, aml_return(aml_int(0)));
+        aml_append(dev, method);
+    } else {
+        aml_append(dev, aml_name_decl("_HID", aml_string("QEMU0050")));
+        aml_append(dev, aml_name_decl("_STA", aml_int(0x0f)));
+    }
     aml_append(dev, aml_name_decl("_CID", aml_string("PNP0C50")));
     aml_append(dev, aml_name_decl("_UID", aml_int(1)));
-    aml_append(dev, aml_name_decl("_STA", aml_int(0x0f)));
     crs = aml_resource_template();
     aml_append(crs, aml_i2c_serial_bus_device_speed(I2C_SLAVE(s)->address,
                                                     s->speed, path));
@@ -909,6 +932,7 @@ static const VMStateDescription vmstate_touchpad = {
 static const Property touchpad_properties[] = {
     DEFINE_PROP_UINT8("irq", TouchpadState, isa_irq, 5),
     DEFINE_PROP_INT32("gpio", TouchpadState, gpio, -1),
+    DEFINE_PROP_BOOL("asus", TouchpadState, asus, false),
     DEFINE_PROP_UINT32("speed", TouchpadState, speed, 100000),
     DEFINE_PROP_BOOL("pointer", TouchpadState, pointer, true),
 };

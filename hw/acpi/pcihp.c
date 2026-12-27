@@ -913,7 +913,16 @@ void build_append_pci_bus_devices(Aml *parent_scope, PCIBus *bus)
 
         /* start to compose PCI device descriptor */
         dev = aml_device("S%.02X", devfn);
-        aml_append(dev, aml_name_decl("_ADR", aml_int(adr)));
+        if (object_property_find(OBJECT(pdev), "adr-method") &&
+            object_property_get_bool(OBJECT(pdev), "adr-method", NULL)) {
+            /* as in the tables of Intel's 11th generation and later */
+            Aml *method = aml_method("_ADR", 0, AML_NOTSERIALIZED);
+
+            aml_append(method, aml_return(aml_int(adr)));
+            aml_append(dev, method);
+        } else {
+            aml_append(dev, aml_name_decl("_ADR", aml_int(adr)));
+        }
 
         call_dev_aml_func(DEVICE(bus->devices[devfn]), dev);
         /* add _DSM if device has acpi-index set */
