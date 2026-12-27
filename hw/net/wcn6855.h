@@ -187,6 +187,7 @@ struct WcnState {
     uint32_t ee;
     uint32_t mhi_state;
     bool ready;
+    QEMUTimer *mhi_timer;               /* runs while an MHI reset is being carried out */
     Chan chan[NUM_CHANNELS];
     uint64_t cmd_rp;
     uint64_t er_wp[NUM_EVENT_RINGS];

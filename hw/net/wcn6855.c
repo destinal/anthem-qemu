@@ -426,6 +426,22 @@ static void bhie_load(WcnState *s, uint32_t seq)
     msi_raise(s, s->low[BHI_INTVEC / 4]);
 }
 
+/*
+ * The reset is over.  A chip whose firmware runs says READY again by itself (Linux waits 20 s for it when it lets go of
+ * the device); one that is still in its first boot loader stays in RESET.  The boot interrupt vector is forgotten.
+ */
+static void mhi_reset_done(void *opaque)
+{
+    WcnState *s = opaque;
+
+    s->low[MHICTRL / 4] = 0;
+    s->low[BHI_INTVEC / 4] = 0;
+    if (s->ee == EE_SBL || s->ee == EE_AMSS) {
+        s->ready = true;
+        mhi_set_state(s, MHI_READY);
+    }
+}
+
 /* everything the host has laid out, as the chip finds it when it is told to run */
 static void trace_contexts(WcnState *s)
 {
@@ -456,7 +472,8 @@ static void mhi_set_ctrl(WcnState *s, uint32_t val)
        want == 3 ? "M1" : want == 4 ? "M2" : want == MHI_M3 ? "M3" : "?");
 
     if (val & MHICTRL_RESET) {
-        s->low[MHICTRL / 4] = 0;        /* the reset is over as soon as it is asked for */
+        s->low[MHICTRL / 4] = MHICTRL_RESET;    /* until mhi_reset_done() */
+        timer_mod(s->mhi_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 3);
         mhi_set_state(s, MHI_RESET);
         s->ready = false;
         wcn_fw_reset(s);
@@ -1272,6 +1289,9 @@ static void wcn_device_reset(WcnState *s)
     s->ready = false;
     s->hello_sent = s->server_sent = false;
     s->host_node = 1;
+    if (s->mhi_timer) {
+        timer_del(s->mhi_timer);
+    }
     s->num_shadow = 0;
     s->cmd_rp = 0;
     s->bdf_bytes = 0;
@@ -1605,6 +1625,7 @@ static void wcn_realize(PCIDevice *pci, Error **errp)
     }
     s->bh = qemu_bh_new_guarded(wcn_bh, s, &DEVICE(s)->mem_reentrancy_guard);
     qemu_macaddr_default_if_unset(&s->conf.macaddr);
+    s->mhi_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, mhi_reset_done, s);
     wcn_fw_create(s);
     memory_region_init_io(&s->bar0, OBJECT(s), &wcn_ops, s, "wcn6855-bar0", BAR0_SIZE);
     pci_register_bar(pci, 0, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64, &s->bar0);
@@ -1621,6 +1642,7 @@ static void wcn_exit(PCIDevice *pci)
     wcn_tr_counts(s);
     wcn_device_reset(s);
     wcn_fw_destroy(s);
+    timer_free(s->mhi_timer);
     qemu_bh_delete(s->bh);
     qemu_del_nic(s->nic);
     g_hash_table_destroy(s->soc);
