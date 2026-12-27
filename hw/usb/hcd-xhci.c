@@ -1545,7 +1545,7 @@ err:
 static void xhci_xfer_report(XHCITransfer *xfer)
 {
     uint32_t edtla = 0;
-    uint32_t td_residual = 0;
+    uint32_t short_residual = 0;
     unsigned int left;
     bool reported = 0;
     bool shortpkt = 0;
@@ -1580,9 +1580,6 @@ static void xhci_xfer_report(XHCITransfer *xfer)
             }
             left -= chunk;
             edtla += chunk;
-            if (shortpkt) {
-                td_residual += (trb->status & 0x1ffff) - chunk;
-            }
             break;
         case TR_STATUS:
             reported = 0;
@@ -1592,11 +1589,11 @@ static void xhci_xfer_report(XHCITransfer *xfer)
         }
 
         /*
-         * xHCI 1.0 (4.10.1.1): after a Short Packet event for a TRB with
-         * ISP, the TD's later IOC TRB still gets its own event. Linux takes
-         * the first event and drops this one (XHCI_SPURIOUS_SUCCESS, set for
-         * every 1.0 host); macOS waits for it and never completes the TD
-         * without it (bulk-in TDs of several TRBs, the first with ISP).
+         * xHCI 1.0 (4.10.1.1.2): after a Short Packet event for a TRB with
+         * ISP only, the TD's later IOC TRB still gets its own event, with
+         * the same completion code and residual. Some guests take the first
+         * event and drop this one; others wait for it and never complete the
+         * TD without it.
          */
         late_ioc = reported && short_isp && (trb->control & TRB_TR_IOC);
 
@@ -1608,12 +1605,7 @@ static void xhci_xfer_report(XHCITransfer *xfer)
             event.epid = xfer->epctx->epid;
             event.length = (trb->status & 0x1ffff) - chunk;
             if (late_ioc) {
-                /*
-                 * The residual of the whole TD: the bytes of the TRBs before
-                 * this one, plus this TRB's length, minus it, is what was
-                 * transferred.
-                 */
-                event.length = td_residual;
+                event.length = short_residual;
             }
             event.flags = 0;
             event.ptr = trb->addr;
@@ -1631,6 +1623,7 @@ static void xhci_xfer_report(XHCITransfer *xfer)
             }
             xhci_event(xhci, &event, TRB_INTR(*trb));
             short_isp = !late_ioc && shortpkt && !(trb->control & TRB_TR_IOC);
+            short_residual = event.length;
             reported = 1;
             if (xfer->status != CC_SUCCESS) {
                 return;
