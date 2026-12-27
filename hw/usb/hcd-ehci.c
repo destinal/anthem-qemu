@@ -911,16 +911,24 @@ static void ehci_caps_write(void *ptr, hwaddr addr,
 {
 }
 
+static void ehci_work_bh(void *opaque);
 static uint64_t ehci_opreg_read(void *ptr, hwaddr addr,
                                 unsigned size)
 {
     EHCIState *s = ptr;
     uint32_t val;
 
+    /*
+     * The hardware's frame index and status move between two of our ticks:
+     * catch up before the guest reads them.
+     */
+    if ((addr == FRINDEX || addr == USBSTS) && ehci_enabled(s) && ehci_periodic_enabled(s)) {
+        ehci_work_bh(s);
+    }
+
     switch (addr) {
     case FRINDEX:
-        /* Round down to mult of 8, else it can go backwards on migration */
-        val = s->frindex & ~7;
+        val = s->frindex;
         break;
     default:
         val = s->opreg[addr >> 2];
