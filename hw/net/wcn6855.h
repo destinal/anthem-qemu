@@ -209,8 +209,16 @@ struct WcnState {
     NICConf conf;
     uint32_t device_id;
     bool debug;
+    /* the card's identity: CARD_DEFAULT is what the chip of that device-id says */
+    uint32_t sub_vendor, sub_device, revision;
+    uint32_t soc_major, soc_minor, soc_sub;     /* registers 0x224 and 0x1910010 */
+    uint32_t chip_id, chip_family, board_id, soc_id, fw_version;        /* what the QMI capability answer says */
+    /* the trace (wcn6855_trace.c) */
+    bool trace;
+    uint32_t trace_limit, tr_seq;
+    GHashTable *tr_count;
     uint32_t aps_off;
-    bool ap5, roam_ap, hidden_ap;
+    bool ap5, ap5_wpa, roam_ap, hidden_ap;
     bool services;                      /* the optional services, as a real firmware has them */
     char *country;                      /* what the access points say about where this is */
     /* how the access points behave (see the properties) */
@@ -235,7 +243,34 @@ static inline bool is_6855(WcnState *s)
     return s->device_id == PCI_DEVICE_WCN6855;
 }
 
+#define CARD_DEFAULT    UINT32_MAX
+
+/* kinds of lines that are counted, above the register's address or the ring's number */
+#define TR_REG_W        (1ull << 60)
+#define TR_REG_R        (2ull << 60)
+#define TR_RING         (3ull << 60)
+#define TR_REFILL       (4ull << 60)
+#define TR_IRQ          (5ull << 60)
+
+void wcn_tr_line(WcnState *s, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
+bool wcn_tr_more(WcnState *s, uint64_t key);
+void wcn_tr_counts(WcnState *s);
+void wcn_tr_words(WcnState *s, const char *what, const void *p, size_t len);
+void wcn_tr_bytes(WcnState *s, const char *what, const void *p, size_t len);
+void wcn_tr_wmi(WcnState *s, bool to_chip, const uint8_t *p, size_t len);
+void wcn_tr_htc(WcnState *s, bool to_chip, int ce, const uint8_t *p, size_t len);
+void wcn_tr_qmi(WcnState *s, bool to_chip, const uint8_t *p, size_t len);
+void wcn_tr_ctx(WcnState *s, const char *kind, int n, uint64_t addr);
+void wcn_tr_config(WcnState *s, uint32_t addr, uint32_t val, int len);
+#define TR(s, ...) do { \
+    if ((s)->trace) { \
+        wcn_tr_line(s, __VA_ARGS__); \
+    } \
+} while (0)
+
 /* transport */
+const char *wcn_ring_name(RingType t);
+void wcn_reg_label(WcnState *s, uint64_t key, char *out, size_t n);
 uint32_t wcn_soc_get(WcnState *s, uint32_t addr);
 uint32_t wcn_dma_le32(WcnState *s, uint64_t addr);
 uint64_t wcn_dma_le64(WcnState *s, uint64_t addr);

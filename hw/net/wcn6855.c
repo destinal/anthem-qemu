@@ -127,6 +127,89 @@ static const char *const ring_names[] = {
     "CE_SRC", "CE_DST", "CE_STATUS", "WBM_IDLE", "SW2WBM", "WBM2SW",
 };
 
+const char *wcn_ring_name(RingType t)
+{
+    return ring_names[t];
+}
+
+#define LOW_REG (1ull << 32)            /* in a trace key: a register of the BAR itself, not on the chip behind the window */
+
+/* what a register is called, for the trace: KEY as in wcn_tr_more() */
+void wcn_reg_label(WcnState *s, uint64_t key, char *out, size_t n)
+{
+    static const struct {
+        uint32_t a;
+        const char *n;
+    } low[] = {
+        { MHIREGLEN, "MHIREGLEN" }, { MHIVER, "MHIVER" }, { MHICFG, "MHICFG" }, { CHDBOFF, "CHDBOFF" },
+        { ERDBOFF, "ERDBOFF" }, { BHIOFF, "BHIOFF" }, { BHIEOFF, "BHIEOFF" }, { MHICTRL, "MHICTRL" },
+        { MHISTATUS, "MHISTATUS" }, { CCABAP, "CCABAP" }, { ECABAP, "ECABAP" }, { CRCBAP, "CRCBAP" }, { CRDB, "CRDB" },
+        { 0x80, "MHICTRLBASE" }, { 0x88, "MHICTRLLIMIT" }, { 0x98, "MHIDATABASE" }, { 0xa0, "MHIDATALIMIT" },
+        { BHI_IMGADDR, "BHI_IMGADDR" }, { BHI_IMGSIZE, "BHI_IMGSIZE" }, { BHI_IMGTXDB, "BHI_IMGTXDB" },
+        { BHI_INTVEC, "BHI_INTVEC" }, { BHI_EXECENV, "BHI_EXECENV" }, { BHI_STATUS, "BHI_STATUS" },
+        { BHI_ERRCODE, "BHI_ERRCODE" }, { BHI_SERIALNU, "BHI_SERIALNU" }, { BHIE_TXVECADDR, "BHIE_TXVECADDR" },
+        { BHIE_TXVECSIZE, "BHIE_TXVECSIZE" }, { BHIE_TXVECDB, "BHIE_TXVECDB" }, { BHIE_TXVECSTATUS, "BHIE_TXVECSTATUS" },
+        { BHIE + 0x60, "BHIE_RXVECADDR" }, { BHIE + 0x68, "BHIE_RXVECSIZE" }, { BHIE_RXVECDB, "BHIE_RXVECDB" },
+        { BHIE_RXVECSTATUS, "BHIE_RXVECSTATUS" }, { REG_HW_VERSION, "SOC_HW_VERSION" }, { REG_WINDOW, "WINDOW" },
+        { REG_SOC_GLOBAL_RESET, "SOC_GLOBAL_RESET" }, { 0x3004, "SOC_WAKE" }, { 0x4040, "SCRATCH_0" },
+    }, soc[] = {
+        { SOC_HW_SUB_VER, "SOC_HW_SUB_VER" }, { 0x1f80504, "WLAON_WARM_SW_ENTRY" }, { 0x1f8060c, "WLAON_SOC_RESET_CAUSE" },
+        { 0x1f80500, "Q6_COOKIE" }, { 0x1e081b0, "PARF_LTSSM" }, { 0x1e08228, "PCIE_INT_ALL_CLEAR" },
+        { 0x1e0c0ac, "QSERDES_SYSCLK_EN_SEL" }, { 0x1e0c628, "PCS_OSC_DTCT_CONFIG1" }, { 0x1e0c62c, "PCS_OSC_DTCT_CONFIG2" },
+        { 0x1e0c634, "PCS_OSC_DTCT_CONFIG4" }, { 0x1f8031c, "WLAON_QFPROM_PWR_CTRL" },
+    };
+    uint32_t a = key;
+
+    *out = 0;
+    if (key >> 60 == TR_IRQ >> 60 || key >> 60 == TR_REFILL >> 60) {
+        return;
+    }
+    if (key & LOW_REG) {
+        for (int i = 0; i < ARRAY_SIZE(low); i++) {
+            if (a == low[i].a || (a == low[i].a + 4 && low[i].n[strlen(low[i].n) - 1] == 'P')) {
+                snprintf(out, n, "%s%s", low[i].n, a == low[i].a ? "" : "+4");
+                return;
+            }
+        }
+        if (a >= CHDB && a < CHDB + NUM_CHANNELS * 8) {
+            snprintf(out, n, "channel %u doorbell%s", (a - CHDB) / 8, a & 4 ? "+4" : "");
+        } else if (a >= ERDB && a < ERDB + NUM_EVENT_RINGS * 8) {
+            snprintf(out, n, "event ring %u doorbell%s", (a - ERDB) / 8, a & 4 ? "+4" : "");
+        }
+        return;
+    }
+    for (int i = 0; i < ARRAY_SIZE(soc); i++) {
+        if (a == soc[i].a) {
+            snprintf(out, n, "%s", soc[i].n);
+            return;
+        }
+    }
+    for (int i = 0; i < s->num_rings; i++) {
+        Ring *r = &s->rings[i];
+
+        if (a == r->r2 || a == r->r2 + 4) {
+            snprintf(out, n, "%s%d.%s", ring_names[r->type], r->num, a == r->r2 ? "hp" : "tp");
+            return;
+        }
+        if (a >= r->r0 && a < r->r0 + 0x58) {
+            snprintf(out, n, "%s%d+0x%02x", ring_names[r->type], r->num, a - r->r0);
+            return;
+        }
+    }
+}
+
+static void trace_reg(WcnState *s, bool write, bool low, uint32_t addr, uint32_t val, const char *how)
+{
+    uint64_t key = (write ? TR_REG_W : TR_REG_R) | (low ? LOW_REG : 0) | addr;
+    char l[48];
+
+    if (wcn_tr_more(s, key)) {
+        wcn_reg_label(s, key, l, sizeof(l));
+        wcn_tr_line(s, "reg %c %s 0x%08x = 0x%08x%s%s%s", write ? 'w' : 'r', low ? "bar" : "soc", addr, val, *l ? " " : "", l,
+                    how);
+    }
+}
+
 /* ------------------------------------------------------------------ interrupts */
 
 static void msi_raise(WcnState *s, uint32_t vec)
@@ -137,6 +220,9 @@ static void msi_raise(WcnState *s, uint32_t vec)
         return;
     }
     vec &= msi_nr_vectors_allocated(d) - 1;
+    if (wcn_tr_more(s, TR_IRQ | vec)) {
+        wcn_tr_line(s, "irq < vector %u", vec);
+    }
     msi_notify(d, vec);
 }
 
@@ -155,6 +241,9 @@ void wcn_ring_irq(WcnState *s, bool msi, uint64_t addr, uint32_t data)
             qemu_log_mask(LOG_GUEST_ERROR, "wcn6855: a ring's interrupt goes to 0x%" PRIx64 " <- 0x%x, and the function's "
                           "message is 0x%" PRIx64 " <- 0x%x\n", addr, data, m.address, m.data);
         }
+    }
+    if (wcn_tr_more(s, TR_IRQ | 1ull << 32 | data)) {
+        wcn_tr_line(s, "irq < ring message 0x%" PRIx64 " = 0x%x", addr, data);
     }
     msi_send_message(d, (MSIMessage) { .address = addr, .data = data });
 }
@@ -195,6 +284,12 @@ void wcn_dma_set32(WcnState *s, uint64_t addr, uint32_t v)
 #define CTX_LEN         20
 #define CTX_RP          28
 
+static const char *event_name(uint32_t type)
+{
+    return type == PKT_STATE_EVENT ? "state" : type == PKT_CMD_DONE ? "command done" : type == PKT_TX_EVENT ? "transfer" :
+           type == PKT_EE_EVENT ? "execution environment" : "?";
+}
+
 static void mhi_flush_events(WcnState *s)
 {
     uint32_t irqs = 0;
@@ -219,6 +314,8 @@ static void mhi_flush_events(WcnState *s)
         stl_le_p(el + 8, e->d0);
         stl_le_p(el + 12, e->d1);
         pci_dma_write(PCI_DEVICE(s), s->er_rp[e->er], el, 16);
+        TR(s, "mhi < event ring %u at 0x%" PRIx64 ": %016" PRIx64 " %08x %08x %s", e->er, s->er_rp[e->er], e->ptr, e->d0, e->d1,
+           event_name((e->d1 >> 16) & 0xff));
         s->er_rp[e->er] += 16;
         if (s->er_rp[e->er] >= base + len) {
             s->er_rp[e->er] = base;
@@ -251,6 +348,9 @@ static void mhi_set_state(WcnState *s, uint32_t st)
 {
     s->mhi_state = st;
     DBG(s, "MHI state %u, EE %u", st, s->ee);
+    TR(s, "mhi < state %s, environment %s", st == MHI_RESET ? "RESET" : st == MHI_READY ? "READY" : st == MHI_M0 ? "M0" :
+       st == MHI_M3 ? "M3" : st == MHI_SYS_ERR ? "SYS_ERR" : "?", s->ee == EE_PBL ? "PBL" : s->ee == EE_SBL ? "SBL" :
+       s->ee == EE_AMSS ? "AMSS" : "RDDM");
 }
 
 static void wcn_fw_reset(WcnState *s);
@@ -279,6 +379,7 @@ static void bhi_load(WcnState *s)
     g_autofree char *sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, buf, size);
     qemu_log("wcn6855: BHI: %u bytes of boot loader, %s, sha256 %s\n", size,
              !memcmp(magic, "\177ELF", 4) ? "ELF" : "NOT AN ELF", sum);
+    TR(s, "bhi > boot loader at 0x%" PRIx64 ", %u bytes, session 0x%x, sha256 %s", addr, size, s->low[BHI_IMGTXDB / 4], sum);
     s->low[BHI_STATUS / 4] = BHI_STATUS_SUCCESS;
     s->ee = EE_SBL;
     s->ready = true;
@@ -299,6 +400,7 @@ static void bhie_load(WcnState *s, uint32_t seq)
         uint64_t a = wcn_dma_le64(s, vec + i * 16), l = wcn_dma_le64(s, vec + i * 16 + 8);
         uint8_t buf[4096];
 
+        TR(s, "bhie > piece %u at 0x%" PRIx64 ": 0x%" PRIx64 ", %" PRIu64 " bytes", i, vec + i * 16, a, l);
         while (l) {
             uint32_t m = MIN(l, sizeof(buf));
             pci_dma_read(PCI_DEVICE(s), a, buf, m);
@@ -313,6 +415,8 @@ static void bhie_load(WcnState *s, uint32_t seq)
     }
     qemu_log("wcn6855: BHIe: %" PRIu64 " bytes of firmware in %u pieces, %s, sha256 %s\n", total, n,
              elf ? "ELF" : "NOT AN ELF", g_checksum_get_string(ck));
+    TR(s, "bhie > firmware by the table at 0x%" PRIx64 " (%u bytes), number 0x%x: %u pieces, %" PRIu64 " bytes, sha256 %s", vec,
+       s->low[BHIE_TXVECSIZE / 4], seq, n, total, g_checksum_get_string(ck));
     g_checksum_free(ck);
     s->low[BHIE_TXVECSTATUS / 4] = (total ? VEC_DONE : VEC_ERROR) | (seq & VEC_SEQ);
     if (total) {
@@ -322,9 +426,34 @@ static void bhie_load(WcnState *s, uint32_t seq)
     msi_raise(s, s->low[BHI_INTVEC / 4]);
 }
 
+/* everything the host has laid out, as the chip finds it when it is told to run */
+static void trace_contexts(WcnState *s)
+{
+    uint32_t cfg = s->low[MHICFG / 4];
+
+    TR(s, "mhi > configuration 0x%08x: %u channels (%u hardware), %u event rings (%u hardware)", cfg, cfg & 0xff,
+       cfg >> 8 & 0xff, cfg >> 16 & 0xff, cfg >> 24);
+    TR(s, "mhi > control memory 0x%" PRIx64 " to 0x%" PRIx64 ", data memory 0x%" PRIx64 " to 0x%" PRIx64, low64(s, 0x80),
+       low64(s, 0x88), low64(s, 0x98), low64(s, 0xa0));
+    for (uint32_t i = 0; low64(s, ECABAP) && i < (cfg >> 16 & 0xff) && i < 32; i++) {
+        wcn_tr_ctx(s, "event ring", i, low64(s, ECABAP) + i * CTX_SIZE);
+    }
+    for (uint32_t i = 0; low64(s, CCABAP) && i < NUM_CHANNELS; i++) {
+        if (wcn_dma_le64(s, low64(s, CCABAP) + i * CTX_SIZE + CTX_BASE)) {
+            wcn_tr_ctx(s, "channel", i, low64(s, CCABAP) + i * CTX_SIZE);
+        }
+    }
+    if (low64(s, CRCBAP)) {
+        wcn_tr_ctx(s, "command ring", 0, low64(s, CRCBAP));
+    }
+}
+
 static void mhi_set_ctrl(WcnState *s, uint32_t val)
 {
     uint32_t want = (val >> 8) & 0xff;
+
+    TR(s, "mhi > asks for %s", val & MHICTRL_RESET ? "RESET" : want == 0 ? "state 0 (RESET)" : want == MHI_M0 ? "M0" :
+       want == 3 ? "M1" : want == 4 ? "M2" : want == MHI_M3 ? "M3" : "?");
 
     if (val & MHICTRL_RESET) {
         s->low[MHICTRL / 4] = 0;        /* the reset is over as soon as it is asked for */
@@ -339,6 +468,9 @@ static void mhi_set_ctrl(WcnState *s, uint32_t val)
     }
     s->low[MHICTRL / 4] = val;
     if (want == MHI_M0 && s->mhi_state != MHI_M0) {
+        if (s->trace) {
+            trace_contexts(s);
+        }
         mhi_set_state(s, MHI_M0);
         mhi_event(s, 0, 0, MHI_M0 << 24, PKT_STATE_EVENT, 0);
         if (s->ee == EE_SBL) {
@@ -367,6 +499,12 @@ static void mhi_commands(WcnState *s, uint64_t wp)
         uint32_t chid = d1 >> 24, type = (d1 >> 16) & 0xff;
         uint64_t at = s->cmd_rp;
 
+        TR(s, "mhi > command at 0x%" PRIx64 ": %016" PRIx64 " %08x %08x %s channel %u", at, wcn_dma_le64(s, at),
+           wcn_dma_le32(s, at + 8), d1, type == CMD_START_CHAN ? "start" : type == CMD_RESET_CHAN ? "reset" :
+           type == CMD_STOP_CHAN ? "stop" : "?", chid);
+        if (s->trace && type == CMD_START_CHAN && chid < NUM_CHANNELS) {
+            wcn_tr_ctx(s, "channel", chid, low64(s, CCABAP) + chid * CTX_SIZE);
+        }
         if (type == CMD_START_CHAN && chid < NUM_CHANNELS) {
             uint64_t cc = low64(s, CCABAP) + chid * CTX_SIZE;
             Chan *c = &s->chan[chid];
@@ -396,6 +534,12 @@ static uint64_t chan_next(Chan *c, uint64_t p)
     return p >= c->base + c->len ? c->base : p;
 }
 
+static void trace_tre(WcnState *s, uint32_t chid, uint64_t at, const uint8_t *tre)
+{
+    TR(s, "mhi > transfer, channel %u at 0x%" PRIx64 ": %016" PRIx64 " %08x %08x", chid, at, ldq_le_p(tre), ldl_le_p(tre + 8),
+       ldl_le_p(tre + 12));
+}
+
 static void mhi_ul(WcnState *s, Chan *c, uint32_t chid)
 {
     g_autoptr(GByteArray) pkt = g_byte_array_new();
@@ -406,6 +550,7 @@ static void mhi_ul(WcnState *s, Chan *c, uint32_t chid)
         uint32_t len;
 
         pci_dma_read(PCI_DEVICE(s), at, tre, 16);
+        trace_tre(s, chid, at, tre);
         len = ldl_le_p(tre + 8) & 0xffff;
         if (len) {
             size_t old = pkt->len;
@@ -435,6 +580,7 @@ static void mhi_dl_flush(WcnState *s)
         uint32_t len;
 
         pci_dma_read(PCI_DEVICE(s), at, tre, 16);
+        trace_tre(s, CHAN_IPCR_DL, at, tre);
         len = MIN(ldl_le_p(tre + 8) & 0xffff, p->len);
         pci_dma_write(PCI_DEVICE(s), ldq_le_p(tre), p->data, len);
         c->rp = chan_next(c, c->rp);
@@ -486,6 +632,12 @@ static void qrtr_send(WcnState *s, uint32_t type, uint32_t src_port, uint32_t ds
     if (len & 3) {
         g_byte_array_append(b, zero, 4 - (len & 3));
     }
+    if (type != QRTR_DATA) {
+        wcn_tr_words(s, "qrtr <", b->data, b->len);
+    } else {
+        wcn_tr_words(s, "qrtr < data, header", b->data, 32);
+        wcn_tr_qmi(s, false, p, len);
+    }
     g_queue_push_tail(&s->dl, b);
     mhi_dl_flush(s);
 }
@@ -518,6 +670,12 @@ static void qrtr_input(WcnState *s, const uint8_t *p, size_t len)
     dst_port = ldl_le_p(p + 28);
     if (size > len - 32) {
         return;
+    }
+    if (type != QRTR_DATA) {
+        wcn_tr_words(s, "qrtr >", p, len);
+    } else {
+        wcn_tr_words(s, "qrtr > data, header", p, 32);
+        wcn_tr_qmi(s, true, p + 32, size);
     }
     DBG(s, "QRTR type %u from %u:%u to port %u, %u bytes%s", type, src_node, src_port, dst_port, size,
         confirm ? ", wants to hear it can go on" : "");
@@ -669,14 +827,14 @@ static void qmi_input(WcnState *s, uint32_t port, const uint8_t *p, size_t len)
             const char *build = is_6855(s) ? "WLAN.HSP.1.1-ANTHEM" : "WLAN.HST.1.0.1-ANTHEM";
             const char *stamp = "2026-12-14 00:00";
 
-            stl_le_p(v, is_6855(s) ? 2 : 0);            /* chip id */
-            stl_le_p(v + 4, is_6855(s) ? 0xb : 0xb);    /* chip family */
+            stl_le_p(v, s->chip_id);
+            stl_le_p(v + 4, s->chip_family);
             tlv(b, 0x10, v, 8);
-            stl_le_p(v, 0xff);                          /* board id: the generic board */
+            stl_le_p(v, s->board_id);
             tlv(b, 0x11, v, 4);
-            stl_le_p(v, is_6855(s) ? 0x400c0210 : 0x40010200);
+            stl_le_p(v, s->soc_id);
             tlv(b, 0x12, v, 4);
-            stl_le_p(ver, is_6855(s) ? 0x1100a3e7 : 0x10121a8a);
+            stl_le_p(ver, s->fw_version);
             ver[4] = strlen(stamp);
             memcpy(ver + 5, stamp, strlen(stamp));
             tlv(b, 0x13, ver, 5 + strlen(stamp));
@@ -796,6 +954,17 @@ static void ring_enable(WcnState *s, Ring *r)
     r->enabled = r->base && r->size && r->esize;
     DBG(s, "ring %s%d at 0x%" PRIx64 ", %u entries of %u words, msi %d (0x%" PRIx64 " <- 0x%x)", ring_names[r->type],
         r->num, r->base, r->esize ? r->size / r->esize : 0, r->esize, r->msi, r->msi_addr, r->msi_data);
+    if (s->trace) {
+        g_autoptr(GString) o = g_string_new(NULL);
+
+        for (int i = 0; i < 0x58; i += 4) {
+            g_string_append_printf(o, " %08x", wcn_soc_get(s, r->r0 + i));
+        }
+        wcn_tr_line(s, "ring > %s%d on: base 0x%" PRIx64 ", %u words in entries of %u (%u entries), %s to 0x%" PRIx64
+                    ", message %s 0x%" PRIx64 " = 0x%x; registers +0x00 to +0x54:%s", ring_names[r->type], r->num, r->base,
+                    r->size, r->esize, r->esize ? r->size / r->esize : 0, r->dst ? "hp" : "tp", r->ptr_addr,
+                    r->msi ? "on" : "off", r->msi_addr, r->msi_data, o->str);
+    }
     if (r->msi) {
         MSIMessage m = msi_get_message(PCI_DEVICE(s), 0);
 
@@ -810,6 +979,9 @@ static void ring_reg_write(WcnState *s, Ring *r, int kind, uint32_t val)
         if (val & MISC_ENABLE) {
             ring_enable(s, r);
         } else {
+            if (r->enabled) {
+                TR(s, "ring > %s%d off", ring_names[r->type], r->num);
+            }
             r->enabled = false;
         }
         return;
@@ -843,6 +1015,16 @@ bool wcn_ring_pending(Ring *r)
     return r->enabled && r->hp != r->tp;
 }
 
+static void trace_entry(WcnState *s, Ring *r, char dir, uint32_t at, const void *entry)
+{
+    char what[48];
+
+    if (wcn_tr_more(s, TR_RING | (r - s->rings))) {
+        snprintf(what, sizeof(what), "entry %c %s%d[%u]", dir, ring_names[r->type], r->num, at / r->esize);
+        wcn_tr_words(s, what, entry, r->esize * 4);
+    }
+}
+
 /* the next entry the host has put in a source ring (at most esize words) */
 bool wcn_ring_get(WcnState *s, Ring *r, void *entry)
 {
@@ -850,6 +1032,7 @@ bool wcn_ring_get(WcnState *s, Ring *r, void *entry)
         return false;
     }
     pci_dma_read(PCI_DEVICE(s), r->base + r->tp * 4ull, entry, r->esize * 4);
+    trace_entry(s, r, '>', r->tp, entry);
     r->tp += r->esize;
     if (r->tp >= r->size) {
         r->tp = 0;
@@ -872,6 +1055,7 @@ void wcn_ring_add(WcnState *s, Ring *r, uint8_t *entry)
 
     stl_le_p(entry + (r->esize - 1) * 4, (last & 0x0fffffff) | (uint32_t)(r->loop & 0xf) << 28);
     pci_dma_write(PCI_DEVICE(s), r->base + r->hp * 4ull, entry, r->esize * 4);
+    trace_entry(s, r, '<', r->hp, entry);
     r->hp += r->esize;
     if (r->hp >= r->size) {
         r->hp = 0;
@@ -909,6 +1093,7 @@ static void ce_flush(WcnState *s)
             wcn_ring_get(s, d, desc);
             buf = ldl_le_p(desc) | (uint64_t)(ldl_le_p(desc + 4) & 0xff) << 32;
             pci_dma_write(PCI_DEVICE(s), buf, m->data, m->len);
+            wcn_tr_htc(s, false, ce, m->data, m->len);
             stl_le_p(e, m->len << 16);
             wcn_ring_add(s, st, e);
             g_byte_array_unref(g_queue_pop_head(&s->ce_tx[ce]));
@@ -992,6 +1177,7 @@ static void ce_input(WcnState *s, int ce, const uint8_t *p, size_t len)
     if (len < 8) {
         return;
     }
+    wcn_tr_htc(s, true, ce, p, len);
     h = ldl_le_p(p);
     ep = h & 0xff;
     len = MIN(len - 8, h >> 16);
@@ -1110,7 +1296,7 @@ static uint32_t soc_read(WcnState *s, uint32_t addr)
     uintptr_t v;
 
     if (addr == SOC_HW_SUB_VER) {
-        return 0;
+        return s->soc_sub;
     }
     v = (uintptr_t)g_hash_table_lookup(s->ring_regs, GSIZE_TO_POINTER(soc_key(addr)));
     if (v) {
@@ -1133,20 +1319,20 @@ static void soc_write(WcnState *s, uint32_t addr, uint32_t val)
     }
 }
 
-static uint64_t wcn_read(void *opaque, hwaddr off, unsigned size)
+static uint32_t window_addr(WcnState *s, hwaddr off)
 {
-    WcnState *s = opaque;
+    uint32_t w = s->low[REG_WINDOW / 4];
+    uint32_t win = off >= 3 * WINDOW_START ? (w >> 12) & 0x3f :
+                   off >= 2 * WINDOW_START ? (w >> 6) & 0x3f : w & 0x3f;
 
-    if (off >= WINDOW_START) {
-        uint32_t w = s->low[REG_WINDOW / 4];
-        uint32_t win = off >= 3 * WINDOW_START ? (w >> 12) & 0x3f :
-                       off >= 2 * WINDOW_START ? (w >> 6) & 0x3f : w & 0x3f;
+    return (win << 19) | (off & WINDOW_MASK);
+}
 
-        return soc_read(s, (win << 19) | (off & WINDOW_MASK));
-    }
+static uint32_t low_read(WcnState *s, hwaddr off)
+{
     switch (off) {
     case REG_HW_VERSION:
-        return is_6855(s) ? 0x0211 : 0x0200;
+        return (s->soc_major & 0xf) << 8 | (s->soc_minor & 0xff);
     case MHIREGLEN:
         return 0x200;
     case MHIVER:
@@ -1171,18 +1357,33 @@ static uint64_t wcn_read(void *opaque, hwaddr off, unsigned size)
     }
 }
 
+static uint64_t wcn_read(void *opaque, hwaddr off, unsigned size)
+{
+    WcnState *s = opaque;
+    bool low = off < WINDOW_START;
+    uint32_t addr = low ? off : window_addr(s, off);
+    uint32_t v = low ? low_read(s, off) : soc_read(s, addr);
+
+    trace_reg(s, false, low, addr, v, "");
+    return v;
+}
+
 static void wcn_write(void *opaque, hwaddr off, uint64_t val64, unsigned size)
 {
     WcnState *s = opaque;
     uint32_t val = val64;
 
     if (off >= WINDOW_START) {
-        uint32_t w = s->low[REG_WINDOW / 4];
-        uint32_t win = off >= 3 * WINDOW_START ? (w >> 12) & 0x3f :
-                       off >= 2 * WINDOW_START ? (w >> 6) & 0x3f : w & 0x3f;
+        uint32_t addr = window_addr(s, off);
 
-        soc_write(s, (win << 19) | (off & WINDOW_MASK), val);
+        trace_reg(s, true, false, addr, val, "");
+        soc_write(s, addr, val);
         return;
+    }
+    if (off >= SHADOW_BASE && off < SHADOW_BASE + s->num_shadow * 4) {
+        trace_reg(s, true, false, s->shadow[(off - SHADOW_BASE) / 4], val, " (by its shadow register)");
+    } else {
+        trace_reg(s, true, true, off, val, "");
     }
     s->low[off / 4] = val;
     switch (off) {
@@ -1290,6 +1491,7 @@ static void ring_layout(WcnState *s)
 
 static void wcn_reset(DeviceState *dev)
 {
+    TR(WCN6855(dev), "pci reset");
     wcn_device_reset(WCN6855(dev));
 }
 
@@ -1300,10 +1502,71 @@ static NetClientInfo wcn_net_info = {
     .receive = wcn_net_receive,
 };
 
+static void wcn_config_write(PCIDevice *pci, uint32_t addr, uint32_t val, int len)
+{
+    wcn_tr_config(WCN6855(pci), addr, val, len);
+    pci_default_write_config(pci, addr, val, len);
+}
+
+/* the capability itself does nothing: registers that keep what is written to MASK's bits */
+static void ext_cap(PCIDevice *pci, uint16_t id, uint8_t ver, uint16_t at, uint16_t size)
+{
+    pcie_add_capability(pci, id, ver, at, size);
+    memset(pci->wmask + at + 4, 0, size - 4);
+}
+
+/* the capabilities where a WCN6855's lspci shows them: PM 0x40, MSI 0x50 (32 vectors, masks, no 64-bit address), PCIe 0x70 */
+static bool wcn_config_init(PCIDevice *pci, Error **errp)
+{
+    uint8_t *c = pci->config;
+
+    if (pci_pm_init(pci, 0x40, errp) < 0) {
+        return false;
+    }
+    pci_set_word(c + 0x40 + PCI_PM_PMC, 3);
+    pci_set_word(c + 0x40 + PCI_PM_CTRL, PCI_PM_CTRL_NO_SOFT_RESET);
+    pci_set_word(pci->wmask + 0x40 + PCI_PM_CTRL, PCI_PM_CTRL_STATE_MASK);
+    if (msi_init(pci, 0x50, 32, false, true, errp) < 0) {
+        return false;
+    }
+    if (pcie_endpoint_cap_init(pci, 0x70) < 0) {
+        error_setg(errp, "wcn6855: no PCI Express capability");
+        msi_uninit(pci);
+        return false;
+    }
+    if (pci_get_long(c + 0x70 + PCI_EXP_LNKCAP)) {      /* (not when it sits on the root bus itself) */
+        pci_long_test_and_set_mask(c + 0x70 + PCI_EXP_LNKCAP, PCI_EXP_LNKCAP_ASPMS | 6 << 15);
+        pci_word_test_and_set_mask(pci->wmask + 0x70 + PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_ASPMC);
+    }
+    if (pci_is_express(pci) && pci_get_long(c + 0x70 + PCI_EXP_LNKCAP)) {
+        if (pcie_aer_init(pci, 2, 0x100, 0x48, errp) < 0) {
+            pcie_cap_exit(pci);
+            msi_uninit(pci);
+            return false;
+        }
+        ext_cap(pci, PCI_EXT_CAP_ID_SECPCI, 1, 0x148, 0x10);
+        ext_cap(pci, 0x17, 1, 0x158, 0x0c);             /* TLP processing hints: nothing on offer */
+        ext_cap(pci, PCI_EXT_CAP_ID_LTR, 1, 0x1e4, 8);
+        pci_set_long(pci->wmask + 0x1e8, 0x1fff1fff);
+        ext_cap(pci, PCI_EXT_CAP_ID_L1SS, 1, 0x1ec, 0x10);
+        pci_set_long(c + 0x1f0, 0x0028ff1f);            /* all four substates, times as other cards have them */
+        pci_set_long(pci->wmask + 0x1f4, 0xe3ffff0f);
+        pci_set_long(pci->wmask + 0x1f8, 0xff);
+    }
+    return true;
+}
+
+static void card_default(uint32_t *v, uint32_t what)
+{
+    if (*v == CARD_DEFAULT) {
+        *v = what;
+    }
+}
+
 static void wcn_realize(PCIDevice *pci, Error **errp)
 {
     WcnState *s = WCN6855(pci);
-    Error *err = NULL;
+    bool n = is_6855(s);
 
     if (s->device_id != PCI_DEVICE_WCN6855 && s->device_id != PCI_DEVICE_QCA6390) {
         error_setg(errp, "wcn6855: device-id must be 0x1103 (WCN6855) or 0x1101 (QCA6390)");
@@ -1312,24 +1575,26 @@ static void wcn_realize(PCIDevice *pci, Error **errp)
     s->dtim = s->dtim ?: 1;
     anx_ap_options(&s->ap_opts);
     pci_config_set_device_id(pci->config, s->device_id);
-    if (is_6855(s)) {
-        /* a Lenovo part, so ath11k finds a real entry for it in board-2.bin (chip id 2, board id 255) */
-        pci_set_word(pci->config + PCI_SUBSYSTEM_VENDOR_ID, 0x17aa);
-        pci_set_word(pci->config + PCI_SUBSYSTEM_ID, 0x9309);
-    } else {
-        pci_set_word(pci->config + PCI_SUBSYSTEM_VENDOR_ID, 0x17cb);
-        pci_set_word(pci->config + PCI_SUBSYSTEM_ID, 0x0108);
-    }
+    /* an OEM part, so ath11k finds a real entry for it in board-2.bin (chip id 2, board id 255) */
+    card_default(&s->sub_vendor, n ? 0x17aa : 0x17cb);
+    card_default(&s->sub_device, n ? 0x9309 : 0x0108);
+    card_default(&s->revision, 0x01);
+    card_default(&s->soc_major, 2);
+    card_default(&s->soc_minor, n ? 0x11 : 0x00);
+    card_default(&s->soc_sub, 0);
+    card_default(&s->chip_id, n ? 2 : 0);
+    card_default(&s->chip_family, 0xb);
+    card_default(&s->board_id, 0xff);                   /* the generic board */
+    card_default(&s->soc_id, n ? 0x400c0210 : 0x40010200);
+    card_default(&s->fw_version, n ? 0x1100a3e7 : 0x10121a8a);
+    pci_set_word(pci->config + PCI_SUBSYSTEM_VENDOR_ID, s->sub_vendor);
+    pci_set_word(pci->config + PCI_SUBSYSTEM_ID, s->sub_device);
+    pci->config[PCI_REVISION_ID] = s->revision;
     pci->config[PCI_INTERRUPT_PIN] = 0;
-    if (pcie_endpoint_cap_init(pci, 0x80) < 0) {
-        error_setg(errp, "wcn6855: no PCI Express capability");
+    if (!wcn_config_init(pci, errp)) {
         return;
     }
-    if (msi_init(pci, 0x50, 32, true, false, &err) < 0) {
-        error_propagate(errp, err);
-        pcie_cap_exit(pci);
-        return;
-    }
+    s->tr_count = g_hash_table_new(NULL, NULL);
     s->soc = g_hash_table_new(NULL, NULL);
     s->ring_regs = g_hash_table_new(NULL, NULL);
     ring_layout(s);
@@ -1353,12 +1618,17 @@ static void wcn_exit(PCIDevice *pci)
 {
     WcnState *s = WCN6855(pci);
 
+    wcn_tr_counts(s);
     wcn_device_reset(s);
     wcn_fw_destroy(s);
     qemu_bh_delete(s->bh);
     qemu_del_nic(s->nic);
     g_hash_table_destroy(s->soc);
     g_hash_table_destroy(s->ring_regs);
+    g_hash_table_destroy(s->tr_count);
+    if (pci->exp.aer_cap) {
+        pcie_aer_exit(pci);
+    }
     msi_uninit(pci);
     pcie_cap_exit(pci);
 }
@@ -1367,8 +1637,24 @@ static const Property wcn_properties[] = {
     DEFINE_NIC_PROPERTIES(WcnState, conf),
     DEFINE_PROP_UINT32("device-id", WcnState, device_id, PCI_DEVICE_WCN6855),
     DEFINE_PROP_BOOL("debug", WcnState, debug, false),
+    /* another card with this chip: the subsystem, the chip's version registers, the QMI capability answer */
+    DEFINE_PROP_UINT32("subsystem-vendor-id", WcnState, sub_vendor, CARD_DEFAULT),
+    DEFINE_PROP_UINT32("subsystem-id", WcnState, sub_device, CARD_DEFAULT),
+    DEFINE_PROP_UINT32("revision", WcnState, revision, CARD_DEFAULT),
+    DEFINE_PROP_UINT32("soc-major", WcnState, soc_major, CARD_DEFAULT),
+    DEFINE_PROP_UINT32("soc-minor", WcnState, soc_minor, CARD_DEFAULT),
+    DEFINE_PROP_UINT32("soc-sub-version", WcnState, soc_sub, CARD_DEFAULT),
+    DEFINE_PROP_UINT32("chip-id", WcnState, chip_id, CARD_DEFAULT),
+    DEFINE_PROP_UINT32("chip-family", WcnState, chip_family, CARD_DEFAULT),
+    DEFINE_PROP_UINT32("board-id", WcnState, board_id, CARD_DEFAULT),
+    DEFINE_PROP_UINT32("soc-id", WcnState, soc_id, CARD_DEFAULT),
+    DEFINE_PROP_UINT32("fw-version", WcnState, fw_version, CARD_DEFAULT),
+    /* everything the driver and the chip tell each other, to the log; see wcn6855_trace.c */
+    DEFINE_PROP_BOOL("trace", WcnState, trace, false),
+    DEFINE_PROP_UINT32("trace-limit", WcnState, trace_limit, 200),
     /* more access points than the two everyone sees, as the AX200 model's */
     DEFINE_PROP_BOOL("ap5", WcnState, ap5, false),
+    DEFINE_PROP_BOOL("ap5-wpa", WcnState, ap5_wpa, false),
     DEFINE_PROP_BOOL("roam-ap", WcnState, roam_ap, false),
     DEFINE_PROP_BOOL("hidden-ap", WcnState, hidden_ap, false),
     /* off: a firmware without any optional service, no second service-ready event, US rules from the start */
@@ -1451,6 +1737,20 @@ static void wcn_set_replay(Object *obj, bool value, Error **errp)
     }
 }
 
+static char *wcn_get_mark(Object *obj, Error **errp)
+{
+    return g_strdup("");
+}
+
+/* a new part of the trace begins */
+static void wcn_set_mark(Object *obj, const char *value, Error **errp)
+{
+    WcnState *s = WCN6855(obj);
+
+    wcn_tr_counts(s);
+    TR(s, "=== %s", value);
+}
+
 static void wcn_get_csa(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
 {
     visit_type_uint32(v, name, &WCN6855(obj)->csa, errp);
@@ -1476,6 +1776,7 @@ static void wcn_instance_init(Object *obj)
     object_property_add_bool(obj, "fw-crash", wcn_get_false, wcn_set_fw_crash);
     object_property_add_bool(obj, "fw-hang", wcn_get_false, wcn_set_fw_hang);
     object_property_add_bool(obj, "replay", wcn_get_false, wcn_set_replay);
+    object_property_add_str(obj, "trace-mark", wcn_get_mark, wcn_set_mark);
     /* the access point we are with announces a move to this channel, and goes there */
     object_property_add(obj, "csa", "uint32", wcn_get_csa, wcn_set_csa, NULL, NULL);
 }
@@ -1487,6 +1788,7 @@ static void wcn_class_init(ObjectClass *klass, const void *data)
 
     k->realize = wcn_realize;
     k->exit = wcn_exit;
+    k->config_write = wcn_config_write;
     k->vendor_id = 0x17cb;
     k->device_id = PCI_DEVICE_WCN6855;
     k->revision = 0x01;

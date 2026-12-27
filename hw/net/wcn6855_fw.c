@@ -421,9 +421,10 @@ static uint32_t ap_freq(WcnState *s, const AnxAP *ap)
 
 static bool ap_is_off(WcnState *s, const AnxAP *ap)
 {
-    for (int i = 0; ap && i < ANX_AP_COUNT; i++) {
+    for (int i = 0; ap && i < ANX_AP_ALL; i++) {
         if (anx_ap(i) == ap) {
-            if ((i == 2 && !s->roam_ap) || (i == 3 && !s->ap5) || (i == 4 && !s->hidden_ap)) {
+            if ((i == 2 && !s->roam_ap) || (i == 3 && !s->ap5) || (i == 4 && !s->hidden_ap) ||
+                (i == ANX_AP_5G_WPA && !s->ap5_wpa) || i == ANX_AP_6G) {
                 return true;
             }
             return s->aps_off & (1u << i);
@@ -537,7 +538,7 @@ static void ap_rx_mgmt(WcnState *s, const uint8_t *f, size_t len)
         }
         break;
     case 0x40:                                  /* probe request */
-        for (int i = 0; i < ANX_AP_COUNT; i++) {
+        for (int i = 0; i < ANX_AP_ALL; i++) {
             const AnxAP *a = anx_ap(i);
 
             if (!ap_is_off(s, a) && ap_freq(s, a) == s->fw.chan_mhz) {
@@ -582,6 +583,7 @@ static void wmi_mgmt_tx(WcnState *s, const uint8_t *p, size_t len)
     }
     frame = g_malloc(flen);
     pci_dma_read(PCI_DEVICE(s), a, frame, flen);
+    wcn_tr_bytes(s, "air > management frame", frame, flen);
     w[0] = ldl_le_p(c + 4);
     ap = anx_ap_by_bssid(frame + 4);
     heard = !ap || anx_ap_hears_rate(ap, mgmt_rate(s));
@@ -629,7 +631,7 @@ static void scan_tick(void *opaque)
     }
     freq = f->scan_freq[f->scan_i++];
     scan_event(s, SCAN_FOREIGN_CHANNEL, 0, freq);
-    for (int i = 0; i < ANX_AP_COUNT; i++) {
+    for (int i = 0; i < ANX_AP_ALL; i++) {
         const AnxAP *ap = anx_ap(i);
         uint8_t out[ANX_AP_MGMT_MAX];
 
@@ -742,6 +744,9 @@ void wcn_htt_message(WcnState *s, const uint8_t *p, size_t len)
         r->msi = r->msi_addr != 0;
         DBG(s, "HTT: ring %u of pdev %u at 0x%" PRIx64 ", %u entries", id, pdev, r->base,
             r->esize ? r->size / r->esize : 0);
+        TR(s, "ring > host ring %u of pdev %u: base 0x%" PRIx64 ", %u words in entries of %u, hp 0x%" PRIx64 ", tp 0x%" PRIx64
+           ", message 0x%" PRIx64 " = 0x%x", id, pdev, r->base, r->size, r->esize, r->hp_addr, r->tp_addr, r->msi_addr,
+           r->msi_data);
         break;
     }
     case 0xc:                                   /* what each ring should receive */
@@ -1128,6 +1133,10 @@ static bool refill_get(WcnState *s, uint8_t *e)
         return false;
     }
     pci_dma_read(PCI_DEVICE(s), r->base + r->tp * 4ull, e, 8);
+    if (wcn_tr_more(s, TR_REFILL | r->id)) {
+        wcn_tr_line(s, "refill > ring %u of pdev %u [%u]: %08x %08x", r->id & 0xff, r->id >> 8, r->tp / 2, ldl_le_p(e),
+                    ldl_le_p(e + 4));
+    }
     r->tp += r->esize;
     if (r->tp >= r->size) {
         r->tp = 0;
@@ -1486,6 +1495,9 @@ static void tcl_run(WcnState *s, Ring *r)
             g_autofree uint8_t *f = g_malloc(len);
 
             pci_dma_read(PCI_DEVICE(s), addr + ((i1 >> 23) & 0x1ff), f, len);
+            if (wcn_tr_more(s, TR_RING | (r - s->rings) | 1u << 16)) {
+                wcn_tr_bytes(s, "air > data frame's first bytes", f, MIN(len, 64));
+            }
             ap_rx_data(s, f, len, (i0 >> 2) & 3, (i0 >> 4) & 0xf, (i1 >> 16) & 0x1f);
         }
         if (wbm && wbm->enabled) {

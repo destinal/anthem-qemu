@@ -45,9 +45,9 @@ static struct {
     bool qos;
     uint8_t rsn[2 + 255];
     size_t rsn_len;
-} ap_state[ANX_AP_COUNT];
+} ap_state[ANX_AP_ALL];
 
-static AnxAP aps[ANX_AP_COUNT] = {
+static AnxAP aps[ANX_AP_ALL] = {
     /* BSSIDs: locally administered, then "anat" and an index */
     { .ssid = "anathema-open", .bssid = { 0x02, 0x61, 0x6e, 0x61, 0x74, 0x02 }, .channel = 6, .rssi = -40 },
     { .ssid = "anathema", .password = "anathema",
@@ -60,6 +60,12 @@ static AnxAP aps[ANX_AP_COUNT] = {
     /* an open network that hides its name (AX200 model: hidden-ap) */
     { .ssid = "anathema-hidden", .bssid = { 0x02, 0x61, 0x6e, 0x61, 0x74, 0x06 }, .channel = 6, .rssi = -45,
       .hidden = true },
+    /* from here on only for chip models that ask for them (ANX_AP_ALL): WPA2 on 5 GHz, and one on 6 GHz (primary
+     * scanning channel 37) that wants SAE, as 6 GHz demands: it can be seen, its key agreement is not modelled */
+    { .ssid = "qemu-test-5g-wpa", .password = "qemu-test",
+      .bssid = { 0x02, 0x51, 0x45, 0x4d, 0x55, 0x07 }, .channel = 36, .rssi = -50 },
+    { .ssid = "qemu-test-6g", .password = "qemu-test", .bssid = { 0x02, 0x51, 0x45, 0x4d, 0x55, 0x08 }, .channel = 37,
+      .rssi = -55, .band6 = true },
 };
 static bool aps_ready;
 
@@ -70,6 +76,19 @@ static const uint8_t rsn_ie[] = { 0x30, 0x14, 0x01, 0x00,
                                   0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,   /* pairwise: CCMP */
                                   0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,   /* key management: PSK */
                                   0x0c, 0x00 };
+
+/* the same for SAE, with management frame protection required (6 GHz) */
+static const uint8_t rsn_sae_ie[] = { 0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+                                      0x01, 0x00, 0x00, 0x0f, 0xac, 0x08, 0xcc, 0x00 };
+/*
+ * What a 6 GHz beacon carries instead of the HT and VHT elements: HE capabilities (two streams, 20 to 80 MHz), HE
+ * operation with the 6 GHz part (primary channel, 20 MHz), the 6 GHz band capabilities; and "hash to element only".
+ */
+static const uint8_t he_cap_ie[] = { 255, 22, 35, 0x01, 0, 0, 0, 0, 0, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                     0xfa, 0xff, 0xfa, 0xff };
+static const uint8_t he_oper_ie[] = { 255, 12, 36, 0, 0, 0x02, 1, 0xfc, 0xff, 0 /* primary */, 0, 0 /* centre */, 0, 6 };
+static const uint8_t he_6g_ie[] = { 255, 3, 59, 0, 0 };
+static const uint8_t rsnx_ie[] = { 244, 1, 0x20 };
 
 void anx_ap_options(const AnxAPOptions *o)
 {
@@ -132,7 +151,7 @@ static void aps_init(void)
     int i;
 
     if (!aps_ready) {
-        for (i = 0; i < ANX_AP_COUNT; i++) {
+        for (i = 0; i < ANX_AP_ALL; i++) {
             if (aps[i].password) {
                 pmk_from_password(aps[i].password, aps[i].ssid, aps[i].pmk);
             }
@@ -144,14 +163,14 @@ static void aps_init(void)
 const AnxAP *anx_ap(int n)
 {
     aps_init();
-    return n >= 0 && n < ANX_AP_COUNT ? &aps[n] : NULL;
+    return n >= 0 && n < ANX_AP_ALL ? &aps[n] : NULL;
 }
 
 const AnxAP *anx_ap_by_bssid(const uint8_t *bssid)
 {
     int i;
 
-    for (i = 0; i < ANX_AP_COUNT; i++) {
+    for (i = 0; i < ANX_AP_ALL; i++) {
         if (!memcmp(aps[i].bssid, bssid, 6)) {
             return anx_ap(i);
         }
@@ -163,7 +182,7 @@ const AnxAP *anx_ap_by_ssid(const uint8_t *ssid, size_t len)
 {
     int i;
 
-    for (i = 0; i < ANX_AP_COUNT; i++) {
+    for (i = 0; i < ANX_AP_ALL; i++) {
         if (strlen(aps[i].ssid) == len && !memcmp(aps[i].ssid, ssid, len)) {
             return anx_ap(i);
         }
@@ -232,7 +251,9 @@ static size_t ap_ies(const AnxAP *ap, uint8_t *out, bool hide)
 
     *p++ = 0; *p++ = n; memcpy(p, ap->ssid, n); p += n;
     p = put(p, rates);
-    *p++ = 3; *p++ = 1; *p++ = ap->channel;
+    if (!ap->band6) {
+        *p++ = 3; *p++ = 1; *p++ = ap->channel;
+    }
     /* traffic indication: a DTIM every other beacon, nothing buffered */
     *p++ = 5; *p++ = 4; *p++ = ap_state[ap_index(ap)].beacons & 1; *p++ = 2; *p++ = 0; *p++ = 0;
     if (ap_state[ap_index(ap)].switch_in) {
@@ -253,7 +274,14 @@ static size_t ap_ies(const AnxAP *ap, uint8_t *out, bool hide)
             memset(p, 0x5a, 194); p += 194;
         }
     }
-    if (ap->password) {
+    if (ap->band6) {
+        p = put(p, rsn_sae_ie);
+        p = put(p, rsnx_ie);
+        p = put(p, he_cap_ie);
+        p = put(p, he_oper_ie);
+        p[-5] = p[-3] = ap->channel;
+        p = put(p, he_6g_ie);
+    } else if (ap->password) {
         memcpy(p, rsn_ie, sizeof(rsn_ie)); p += sizeof(rsn_ie);
     }
     return p - out;
