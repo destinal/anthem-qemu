@@ -95,3 +95,4 @@ system_ss.add(when: ['CONFIG_USB', 'CONFIG_XEN_BUS', libusb], if_true: files('xe
 
 modules += { 'hw-usb': hw_usb_modules }
 system_ss.add(when: 'CONFIG_USB', if_true: files('dev-uvc.c'))
+system_ss.add(when: 'CONFIG_USB', if_true: files('dev-tether.c'))
