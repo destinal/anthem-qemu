@@ -301,6 +301,7 @@ struct XHCIEPContext {
     /* iso xfer scheduling */
     unsigned int interval;
     int64_t mfindex_last;
+    bool iso_idle; /* the ring ran empty since the last iso TD */
     QEMUTimer *kick_timer;
 };
 
@@ -1827,8 +1828,15 @@ static void xhci_calc_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
 {
     if (xfer->trbs[0].control & TRB_TR_SIA) {
         uint64_t asap = ROUND_UP(mfindex, epctx->interval);
-        if (asap >= epctx->mfindex_last &&
-            asap <= epctx->mfindex_last + epctx->interval * 4) {
+        /*
+         * TDs that were queued in time belong to consecutive intervals, also
+         * when we are the ones who come late: starting anew at "now" would
+         * take bandwidth from the guest that a real controller delivers.
+         */
+        if (asap <= epctx->mfindex_last ||
+            asap <= epctx->mfindex_last + epctx->interval * 4 ||
+            (!epctx->iso_idle && epctx->mfindex_last &&
+             asap - epctx->mfindex_last < MAX(256, epctx->interval * 4))) {
             xfer->mfindex_kick = epctx->mfindex_last + epctx->interval;
         } else {
             xfer->mfindex_kick = asap;
@@ -1837,10 +1845,15 @@ static void xhci_calc_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
         xfer->mfindex_kick = ((xfer->trbs[0].control >> TRB_TR_FRAMEID_SHIFT)
                               & TRB_TR_FRAMEID_MASK) << 3;
         xfer->mfindex_kick |= mfindex & ~0x3fff;
-        if (xfer->mfindex_kick + 0x100 < mfindex) {
+        /* up to 0.5 s ago: we are late; anything else lies ahead */
+        if (xfer->mfindex_kick + 0x1000 < mfindex) {
             xfer->mfindex_kick += 0x4000;
+        } else if (xfer->mfindex_kick >= mfindex + 0x3000 &&
+                   xfer->mfindex_kick >= 0x4000) {
+            xfer->mfindex_kick -= 0x4000;
         }
     }
+    epctx->iso_idle = false;
 }
 
 static void xhci_check_intr_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
@@ -2049,6 +2062,7 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
                 ev.epid   = epctx->epid;
                 ev.ptr    = epctx->ring.dequeue;
                 xhci_event(xhci, &ev, xhci->slots[epctx->slotid-1].intr);
+                epctx->iso_idle = true;
             }
             break;
         }
