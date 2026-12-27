@@ -229,6 +229,7 @@ struct WcnState {
     uint32_t csa, tx_fail;
     bool no_msi;
     bool hung;                          /* the firmware has stopped without a word */
+    bool hung_from_start;               /* it never answers, not after a reset either */
     bool said_msi;
     GChecksum *bdf;
     char *bdf_want;
