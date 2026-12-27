@@ -429,7 +429,9 @@ static void kbd_write_data(void *opaque, hwaddr addr,
 
     switch (s->write_cmd) {
     case 0:
-        ps2_write_keyboard(&s->ps2kbd, val);
+        if (!s->empty) {
+            ps2_write_keyboard(&s->ps2kbd, val);
+        }
         /* sending data to the keyboard reenables PS/2 communication */
         s->mode &= ~KBD_MODE_DISABLE_KBD;
         kbd_safe_update_irq(s);
@@ -459,7 +461,9 @@ static void kbd_write_data(void *opaque, hwaddr addr,
         outport_write(s, val);
         break;
     case KBD_CCMD_WRITE_MOUSE:
-        ps2_write_mouse(&s->ps2mouse, val);
+        if (!s->empty) {
+            ps2_write_mouse(&s->ps2mouse, val);
+        }
         /* sending data to the mouse reenables PS/2 communication */
         s->mode &= ~KBD_MODE_DISABLE_MOUSE;
         kbd_safe_update_irq(s);
@@ -872,8 +876,19 @@ static void i8042_realizefn(DeviceState *dev, Error **errp)
         return;
     }
 
-    isa_connect_gpio_out(isadev, I8042_KBD_IRQ, isa_s->kbd_irq);
-    isa_connect_gpio_out(isadev, I8042_MOUSE_IRQ, isa_s->mouse_irq);
+    s->empty = isa_s->wired && !strcmp(isa_s->wired, "empty");
+    if (!isa_s->wired || s->empty) {
+        isa_connect_gpio_out(isadev, I8042_KBD_IRQ, isa_s->kbd_irq);
+        isa_connect_gpio_out(isadev, I8042_MOUSE_IRQ, isa_s->mouse_irq);
+    } else if (!strcmp(isa_s->wired, "inverted")) {
+        qdev_connect_gpio_out(dev, I8042_KBD_IRQ,
+            qemu_irq_invert(isa_get_irq(isadev, isa_s->kbd_irq)));
+        qdev_connect_gpio_out(dev, I8042_MOUSE_IRQ,
+            qemu_irq_invert(isa_get_irq(isadev, isa_s->mouse_irq)));
+    } else if (strcmp(isa_s->wired, "dead")) {
+        error_setg(errp, "wired must be inverted, dead or empty");
+        return;
+    }
 
     isa_register_ioport(isadev, isa_s->io + 0, 0x60);
     isa_register_ioport(isadev, isa_s->io + 1, 0x64);
@@ -913,12 +928,35 @@ static void i8042_build_aml(AcpiDevAmlIf *adev, Aml *scope)
     crs = aml_resource_template();
     aml_append(crs, aml_io(AML_DECODE16, 0x0060, 0x0060, 0x01, 0x01));
     aml_append(crs, aml_io(AML_DECODE16, 0x0064, 0x0064, 0x01, 0x01));
-    aml_append(crs, aml_irq_no_flags(isa_s->kbd_irq));
+    if (isa_s->level_low) {
+        aml_append(crs, aml_irq(isa_s->kbd_irq, AML_LEVEL, AML_ACTIVE_LOW,
+                                AML_EXCLUSIVE));
+    } else {
+        aml_append(crs, aml_irq_no_flags(isa_s->kbd_irq));
+    }
 
-    kbd = aml_device("KBD");
-    aml_append(kbd, aml_name_decl("_HID", aml_eisaid("PNP0303")));
-    aml_append(kbd, aml_name_decl("_STA", aml_int(0xf)));
+    kbd = aml_device(isa_s->asus ? "PS2K" : "KBD");
+    if (isa_s->asus) {
+        /* the maker's id, a compatible one, and no mouse port */
+        Aml *sta = aml_method("_STA", 0, AML_NOTSERIALIZED);
+        Aml *on = aml_if(aml_and(aml_name("IOST"), aml_int(0x0400), NULL));
+
+        aml_append(kbd, aml_name_decl("IOST", aml_int(0xffff)));
+        aml_append(on, aml_return(aml_int(0x0f)));
+        aml_append(sta, on);
+        aml_append(sta, aml_return(aml_int(0)));
+        aml_append(kbd, sta);
+        aml_append(kbd, aml_name_decl("_HID", aml_eisaid("ATK3001")));
+        aml_append(kbd, aml_name_decl("_CID", aml_eisaid("PNP030B")));
+    } else {
+        aml_append(kbd, aml_name_decl("_HID", aml_eisaid("PNP0303")));
+        aml_append(kbd, aml_name_decl("_STA", aml_int(0xf)));
+    }
     aml_append(kbd, aml_name_decl("_CRS", crs));
+    if (isa_s->asus) {
+        aml_append(scope, kbd);
+        return;
+    }
 
     crs = aml_resource_template();
     aml_append(crs, aml_irq_no_flags(isa_s->mouse_irq));
@@ -937,6 +975,12 @@ static const Property i8042_properties[] = {
     DEFINE_PROP_BOOL("kbd-throttle", ISAKBDState, kbd_throttle, false),
     DEFINE_PROP_UINT8("kbd-irq", ISAKBDState, kbd_irq, 1),
     DEFINE_PROP_UINT8("mouse-irq", ISAKBDState, mouse_irq, 12),
+    /* described as ASUS' laptops do: ATK3001, and nothing on the aux port */
+    DEFINE_PROP_BOOL("asus", ISAKBDState, asus, false),
+    /* the keyboard's interrupt is said to be level, active low */
+    DEFINE_PROP_BOOL("level-low", ISAKBDState, level_low, false),
+    /* the lines are "inverted" against the tables, or "dead", or the ports are "empty" */
+    DEFINE_PROP_STRING("wired", ISAKBDState, wired),
 };
 
 static void i8042_class_initfn(ObjectClass *klass, const void *data)

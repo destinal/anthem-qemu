@@ -19,6 +19,7 @@ typedef enum {
     ACPI_LID_STATUS = 0x400,            /* _GPE._E0A */
     ACPI_SLEEP_BUTTON_STATUS = 0x800,   /* _GPE._E0B */
     ACPI_BACKLIGHT_STATUS = 0x1000,     /* _GPE._E0C */
+    ACPI_EC_STATUS = 0x2000,            /* the embedded controller's, no method */
 } AcpiEventStatusBits;
 
 #define TYPE_ACPI_DEVICE_IF "acpi-device-interface"

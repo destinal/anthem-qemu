@@ -38,6 +38,7 @@ typedef struct KBDState {
     qemu_irq irqs[2];
     qemu_irq a20_out;
     hwaddr mask;
+    bool empty;             /* nothing plugged in */
 } KBDState;
 
 /*
@@ -61,6 +62,9 @@ struct ISAKBDState {
     MemoryRegion io[2];
     uint8_t kbd_irq;
     uint8_t mouse_irq;
+    bool asus;
+    bool level_low;
+    char *wired;
 };
 
 /*

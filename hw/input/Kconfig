@@ -38,3 +38,8 @@ config I2C_HID_TOUCHPAD
     bool
     default y
     depends on I2C && ACPI_LAPTOP
+
+config TOUCH_PANEL
+    bool
+    default y
+    depends on I2C && ACPI_LAPTOP && USB

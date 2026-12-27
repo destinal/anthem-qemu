@@ -42,6 +42,7 @@ struct IntelLpssI2CState {
     uint32_t priv[LPSS_PRIV_SIZE / 4];
     uint16_t device_id;
     uint16_t class_id;
+    bool adr_method;
 };
 
 static void lpss_set_irq(void *opaque, int n, int level)
@@ -173,6 +174,30 @@ static void lpss_realize(PCIDevice *pci, Error **errp)
                              PCI_BASE_ADDRESS_MEM_TYPE_64, &s->bar);
 }
 
+/*
+ * Whether the function is in D3hot. Set while the firmware's boot loader runs
+ * it stands for firmware that hands the function over asleep: no firmware
+ * here does, and OVMF writes D0 to every function it finds.
+ */
+static bool lpss_get_d3(Object *obj, Error **errp)
+{
+    PCIDevice *pci = PCI_DEVICE(obj);
+
+    return pci->pm_cap && (pci_get_word(pci->config + pci->pm_cap +
+                                        PCI_PM_CTRL) & PCI_PM_CTRL_STATE_MASK);
+}
+
+static void lpss_set_d3(Object *obj, bool on, Error **errp)
+{
+    PCIDevice *pci = PCI_DEVICE(obj);
+
+    if (!pci->pm_cap) {
+        error_setg(errp, "only on a running machine");
+        return;
+    }
+    pci_default_write_config(pci, pci->pm_cap + PCI_PM_CTRL, on ? 3 : 0, 2);
+}
+
 static void lpss_instance_init(Object *obj)
 {
     IntelLpssI2CState *s = INTEL_LPSS_I2C(obj);
@@ -207,6 +232,7 @@ static void lpss_build_aml(AcpiDevAmlIf *adev, Aml *scope)
 static const Property lpss_properties[] = {
     DEFINE_PROP_UINT16("device-id", IntelLpssI2CState, device_id, 0x9d60),
     DEFINE_PROP_UINT16("class-id", IntelLpssI2CState, class_id, 0),
+    DEFINE_PROP_BOOL("adr-method", IntelLpssI2CState, adr_method, false),
 };
 
 static void lpss_class_init(ObjectClass *klass, const void *data)
@@ -226,6 +252,7 @@ static void lpss_class_init(ObjectClass *klass, const void *data)
     device_class_set_props(dc, lpss_properties);
     set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
     ACPI_DEV_AML_IF_CLASS(klass)->build_dev_aml = lpss_build_aml;
+    object_class_property_add_bool(klass, "d3", lpss_get_d3, lpss_set_d3);
 }
 
 static const TypeInfo lpss_info = {
