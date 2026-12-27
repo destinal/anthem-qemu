@@ -41,6 +41,12 @@
 #endif
 
 #define TRB_LINK_LIMIT  32
+/*
+ * Links within one transfer descriptor.  The hardware has no such limit and a
+ * guest may use small segments, as when it reads 4 MiB through segments of
+ * 15 TRBs.
+ */
+#define TD_LINK_LIMIT   4096
 #define COMMAND_LIMIT   256
 #define TRANSFER_LIMIT  256
 
@@ -211,6 +217,11 @@ enum {
 #define SLOT_CONTEXT_ENTRIES_MASK 0x1f
 #define SLOT_CONTEXT_ENTRIES_SHIFT 27
 
+/* slot context fields describing a hub: MTT and Hub, Number of Ports, TTT */
+#define SLOT_HUB_DW0_MASK ((1u << 25) | (1u << 26))
+#define SLOT_HUB_DW1_MASK (0xffu << 24)
+#define SLOT_HUB_DW2_MASK (0x3u << 16)
+
 #define get_field(data, field)                  \
     (((data) >> field##_SHIFT) & field##_MASK)
 
@@ -290,6 +301,7 @@ struct XHCIEPContext {
     /* iso xfer scheduling */
     unsigned int interval;
     int64_t mfindex_last;
+    bool iso_idle; /* the ring ran empty since the last iso TD */
     QEMUTimer *kick_timer;
 };
 
@@ -797,7 +809,7 @@ static int xhci_ring_chain_length(XHCIState *xhci, const XHCIRing *ring)
         type = TRB_TYPE(trb);
 
         if (type == TR_LINK) {
-            if (++link_cnt > TRB_LINK_LIMIT) {
+            if (++link_cnt > TD_LINK_LIMIT) {
                 return -length;
             }
             dequeue = xhci_mask64(trb.parameter);
@@ -1540,7 +1552,7 @@ err:
 static void xhci_xfer_report(XHCITransfer *xfer)
 {
     uint32_t edtla = 0;
-    uint32_t td_residual = 0;
+    uint32_t short_residual = 0;
     unsigned int left;
     bool reported = 0;
     bool shortpkt = 0;
@@ -1575,9 +1587,6 @@ static void xhci_xfer_report(XHCITransfer *xfer)
             }
             left -= chunk;
             edtla += chunk;
-            if (shortpkt) {
-                td_residual += (trb->status & 0x1ffff) - chunk;
-            }
             break;
         case TR_STATUS:
             reported = 0;
@@ -1587,11 +1596,11 @@ static void xhci_xfer_report(XHCITransfer *xfer)
         }
 
         /*
-         * xHCI 1.0 (4.10.1.1): after a Short Packet event for a TRB with
-         * ISP, the TD's later IOC TRB still gets its own event. Linux takes
-         * the first event and drops this one (XHCI_SPURIOUS_SUCCESS, set for
-         * every 1.0 host); macOS waits for it and never completes the TD
-         * without it (bulk-in TDs of several TRBs, the first with ISP).
+         * xHCI 1.0 (4.10.1.1.2): after a Short Packet event for a TRB with
+         * ISP only, the TD's later IOC TRB still gets its own event, with
+         * the same completion code and residual. Some guests take the first
+         * event and drop this one; others wait for it and never complete the
+         * TD without it.
          */
         late_ioc = reported && short_isp && (trb->control & TRB_TR_IOC);
 
@@ -1603,12 +1612,7 @@ static void xhci_xfer_report(XHCITransfer *xfer)
             event.epid = xfer->epctx->epid;
             event.length = (trb->status & 0x1ffff) - chunk;
             if (late_ioc) {
-                /*
-                 * The residual of the whole TD: the bytes of the TRBs before
-                 * this one, plus this TRB's length, minus it, is what was
-                 * transferred.
-                 */
-                event.length = td_residual;
+                event.length = short_residual;
             }
             event.flags = 0;
             event.ptr = trb->addr;
@@ -1626,6 +1630,7 @@ static void xhci_xfer_report(XHCITransfer *xfer)
             }
             xhci_event(xhci, &event, TRB_INTR(*trb));
             short_isp = !late_ioc && shortpkt && !(trb->control & TRB_TR_IOC);
+            short_residual = event.length;
             reported = 1;
             if (xfer->status != CC_SUCCESS) {
                 return;
@@ -1823,8 +1828,15 @@ static void xhci_calc_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
 {
     if (xfer->trbs[0].control & TRB_TR_SIA) {
         uint64_t asap = ROUND_UP(mfindex, epctx->interval);
-        if (asap >= epctx->mfindex_last &&
-            asap <= epctx->mfindex_last + epctx->interval * 4) {
+        /*
+         * TDs that were queued in time belong to consecutive intervals, also
+         * when we are the ones who come late: starting anew at "now" would
+         * take bandwidth from the guest that a real controller delivers.
+         */
+        if (asap <= epctx->mfindex_last ||
+            asap <= epctx->mfindex_last + epctx->interval * 4 ||
+            (!epctx->iso_idle && epctx->mfindex_last &&
+             asap - epctx->mfindex_last < MAX(256, epctx->interval * 4))) {
             xfer->mfindex_kick = epctx->mfindex_last + epctx->interval;
         } else {
             xfer->mfindex_kick = asap;
@@ -1833,10 +1845,15 @@ static void xhci_calc_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
         xfer->mfindex_kick = ((xfer->trbs[0].control >> TRB_TR_FRAMEID_SHIFT)
                               & TRB_TR_FRAMEID_MASK) << 3;
         xfer->mfindex_kick |= mfindex & ~0x3fff;
-        if (xfer->mfindex_kick + 0x100 < mfindex) {
+        /* up to 0.5 s ago: we are late; anything else lies ahead */
+        if (xfer->mfindex_kick + 0x1000 < mfindex) {
             xfer->mfindex_kick += 0x4000;
+        } else if (xfer->mfindex_kick >= mfindex + 0x3000 &&
+                   xfer->mfindex_kick >= 0x4000) {
+            xfer->mfindex_kick -= 0x4000;
         }
     }
+    epctx->iso_idle = false;
 }
 
 static void xhci_check_intr_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
@@ -1960,6 +1977,16 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
     trace_usb_xhci_ep_kick(epctx->slotid, epctx->epid, streamid);
     assert(!epctx->kick_active);
 
+    /*
+     * A halted controller runs no schedule and owns no guest memory: an
+     * operating system that takes over from the firmware has long reused the
+     * rings and contexts when a device wakes an endpoint.  xhci_kick_pending()
+     * catches up when the controller runs again.
+     */
+    if (!xhci_running(xhci)) {
+        return;
+    }
+
     /* If the device has been detached, but the guest has not noticed this
        yet the 2 above checks will succeed, but we must NOT continue */
     if (!xhci_slot_ok(xhci, epctx->slotid)) {
@@ -2035,6 +2062,7 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
                 ev.epid   = epctx->epid;
                 ev.ptr    = epctx->ring.dequeue;
                 xhci_event(xhci, &ev, xhci->slots[epctx->slotid-1].intr);
+                epctx->iso_idle = true;
             }
             break;
         }
@@ -2348,6 +2376,13 @@ static TRBCCode xhci_configure_slot(XHCIState *xhci, unsigned int slotid,
     slot_ctx[0] &= ~(SLOT_CONTEXT_ENTRIES_MASK << SLOT_CONTEXT_ENTRIES_SHIFT);
     slot_ctx[0] |= islot_ctx[0] & (SLOT_CONTEXT_ENTRIES_MASK <<
                                    SLOT_CONTEXT_ENTRIES_SHIFT);
+    /* Hub, MTT, Number of Ports and TTT, which software sets for a hub */
+    slot_ctx[0] &= ~SLOT_HUB_DW0_MASK;
+    slot_ctx[0] |= islot_ctx[0] & SLOT_HUB_DW0_MASK;
+    slot_ctx[1] &= ~SLOT_HUB_DW1_MASK;
+    slot_ctx[1] |= islot_ctx[1] & SLOT_HUB_DW1_MASK;
+    slot_ctx[2] &= ~SLOT_HUB_DW2_MASK;
+    slot_ctx[2] |= islot_ctx[2] & SLOT_HUB_DW2_MASK;
     DPRINTF("xhci: output slot context: %08x %08x %08x %08x\n",
             slot_ctx[0], slot_ctx[1], slot_ctx[2], slot_ctx[3]);
 
@@ -3018,10 +3053,33 @@ static uint64_t xhci_oper_read(void *ptr, hwaddr reg, unsigned size)
     return ret;
 }
 
+/* transfers the device had no data for, and may have woken for while halted */
+static void xhci_kick_pending(XHCIState *xhci)
+{
+    int slot, ep;
+
+    for (slot = 0; slot < xhci->numslots; slot++) {
+        for (ep = 0; ep < 31 && xhci->slots[slot].enabled; ep++) {
+            XHCIEPContext *epctx = xhci->slots[slot].eps[ep];
+
+            if (!epctx) {
+                continue;
+            }
+            /* xhci_run() started the microframe index again */
+            epctx->mfindex_last = 0;
+            if (epctx->retry && !epctx->kick_active) {
+                epctx->retry->mfindex_kick = 0;
+                xhci_kick_epctx(epctx, epctx->retry->streamid);
+            }
+        }
+    }
+}
+
 static void xhci_oper_write(void *ptr, hwaddr reg,
                             uint64_t val, unsigned size)
 {
     XHCIState *xhci = XHCI(ptr);
+    bool was_running = xhci_running(xhci);
 
     trace_usb_xhci_oper_write(reg, val);
 
@@ -3044,6 +3102,9 @@ static void xhci_oper_write(void *ptr, hwaddr reg,
         xhci_mfwrap_update(xhci);
         if (val & USBCMD_HCRST) {
             xhci_reset(DEVICE(xhci));
+        }
+        if (!was_running && xhci_running(xhci)) {
+            xhci_kick_pending(xhci);
         }
         xhci_intr_update(xhci, 0);
         break;

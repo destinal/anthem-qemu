@@ -42,6 +42,9 @@
 
 #define TRB_C                   (1 << 0)
 #define TRB_TR_IOC              (1 << 5)
+#define TRB_TR_IDT              (1 << 6)
+#define TRB_TR_DIR              (1 << 16)
+#define TRB_TR_TRT_IN           (3 << 16)
 #define TRB_TR_SIA              (1U << 31)
 #define TRB_TYPE(t)             ((t) << 10)
 #define TRB_GET_TYPE(control)   (((control) >> 10) & 0x3f)
@@ -49,6 +52,9 @@
 #define TRB_GET_SLOT(control)   ((control) >> 24)
 
 #define TR_NORMAL              1
+#define TR_SETUP               2
+#define TR_DATA                3
+#define TR_STATUS              4
 #define TR_ISOCH                5
 #define CR_ENABLE_SLOT          9
 #define CR_ADDRESS_DEVICE       11
@@ -417,6 +423,60 @@ static void test_xhci_address_device_dcbaa_read_error(void)
 }
 
 /*
+ * Firmware polls a keyboard, halts the controller and hands over to an
+ * operating system, which reuses the memory of the rings and contexts. A key
+ * pressed before the system resets the controller must not write there: the
+ * endpoint context (state and dequeue pointer) used to land in its memory. A
+ * controller that is only paused delivers the key when it runs again.
+ */
+static void test_xhci_halted_wakeup(void)
+{
+    uint8_t fill[0x1000], saved[0x1000], now[0x1000];
+    uint64_t octx, ring, buf;
+    uint32_t status, control;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return;
+    }
+
+    xhci_test_start(&x, "-device usb-kbd");
+    octx = qtest_readq(x.qts, x.dcbaa + 8 * x.slot);
+    ring = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 7, 8);
+    buf = xhci_alloc_page(&x);
+    xhci_write_trb(&x, ring, buf, 8, TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+    xhci_writel(&x, x.oper + XHCI_USBCMD, 0);
+    g_assert_true(xhci_readl(&x, x.oper + XHCI_USBSTS) & USBSTS_HCH);
+    qtest_memread(x.qts, octx, saved, sizeof(saved));
+    memset(fill, 0xaa, sizeof(fill));
+    qtest_memwrite(x.qts, octx, fill, sizeof(fill));
+    qtest_memwrite(x.qts, buf, fill, sizeof(fill));
+
+    qtest_qmp_assert_success(x.qts, "{'execute': 'input-send-event',"
+        " 'arguments': {'events': [{'type': 'key', 'data': {'down': true,"
+        " 'key': {'type': 'qcode', 'data': 'a'}}}]}}");
+    qtest_clock_step(x.qts, 1000000000);
+    qtest_memread(x.qts, octx, now, sizeof(now));
+    g_assert_cmpmem(now, sizeof(now), fill, sizeof(fill));
+    qtest_memread(x.qts, buf, now, sizeof(now));
+    g_assert_cmpmem(now, sizeof(now), fill, sizeof(fill));
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+    qtest_memwrite(x.qts, octx, saved, sizeof(saved));
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS);
+    g_assert_true(xhci_next_event(&x, &status, &control));
+    g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+    qtest_memread(x.qts, buf, now, 8);
+    g_assert_cmpuint(now[2], ==, 0x04);     /* HID usage of A */
+
+    xhci_test_end(&x);
+}
+
+/*
  * An isoch TD with SIA set is run at the next interval boundary. That has to
  * hold once the microframe index no longer fits in 32 bits as well.
  */
@@ -498,6 +558,111 @@ static void test_xhci_intr_mfindex_32bit(void)
 }
 
 /*
+ * Configure Endpoint has to copy the slot context fields that describe a hub
+ * from the input context to the output context.
+ */
+static void test_xhci_configure_hub_slot(void)
+{
+    const uint32_t dw0 = (3 << 27) | (1 << 26) | (1 << 25);
+    const uint32_t dw1_ports = 8u << 24;
+    const uint32_t dw2_ttt = 3 << 16;
+    uint64_t ring, epctx, octx;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-hub")) {
+        return;
+    }
+
+    xhci_test_start(&x, "-device usb-hub");
+    ring = xhci_alloc_page(&x);
+    epctx = x.input_ctx + 0x20 * 4;
+
+    qtest_memset(x.qts, x.input_ctx, 0, 0x1000);
+    qtest_writel(x.qts, x.input_ctx + 0x04, (1 << 3) | 1);
+    qtest_writel(x.qts, x.input_ctx + 0x20, dw0);
+    qtest_writel(x.qts, x.input_ctx + 0x24, ((x.port + 1) << 16) | dw1_ports);
+    qtest_writel(x.qts, x.input_ctx + 0x28, dw2_ttt);
+    qtest_writel(x.qts, epctx + 0x00, 8 << 16);
+    qtest_writel(x.qts, epctx + 0x04, (2 << 16) | (EP_TYPE_INTR_IN << 3));
+    qtest_writeq(x.qts, epctx + 0x08, ring | 1);
+    xhci_command(&x, x.input_ctx,
+                 TRB_TYPE(CR_CONFIGURE_ENDPOINT) | (x.slot << 24));
+
+    octx = qtest_readq(x.qts, x.dcbaa + 8 * x.slot);
+    g_assert_cmphex(qtest_readl(x.qts, octx) & (0x1fu << 25), ==,
+                    dw0 & (0x1fu << 25));
+    g_assert_cmphex(qtest_readl(x.qts, octx + 4) & (0xffu << 24), ==,
+                    dw1_ports);
+    g_assert_cmphex(qtest_readl(x.qts, octx + 8) & (0x3 << 16), ==, dw2_ttt);
+
+    xhci_test_end(&x);
+}
+
+/*
+ * One control transfer on endpoint 0, without data or with up to @len bytes
+ * from the device into @buf. @ring is the next free TRB of the ep0 ring.
+ */
+static void xhci_control(XHCITest *x, uint64_t *ring, uint8_t type,
+                         uint8_t request, uint16_t value, uint16_t index,
+                         uint64_t buf, uint16_t len)
+{
+    uint64_t setup = type | ((uint64_t)request << 8) |
+                     ((uint64_t)value << 16) | ((uint64_t)index << 32) |
+                     ((uint64_t)len << 48);
+    uint32_t status, control;
+
+    xhci_write_trb(x, *ring, setup, 8,
+                   TRB_TYPE(TR_SETUP) | TRB_TR_IDT | TRB_C |
+                   (len ? TRB_TR_TRT_IN : 0));
+    *ring += 16;
+    if (len) {
+        xhci_write_trb(x, *ring, buf, len,
+                       TRB_TYPE(TR_DATA) | TRB_TR_DIR | TRB_C);
+        *ring += 16;
+    }
+    xhci_write_trb(x, *ring, 0, 0,
+                   TRB_TYPE(TR_STATUS) | TRB_TR_IOC | TRB_C |
+                   (len ? 0 : TRB_TR_DIR));
+    *ring += 16;
+    xhci_writel(x, x->doorbell + 4 * x->slot, 1);
+
+    g_assert_true(xhci_next_event(x, &status, &control));
+    g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+}
+
+/*
+ * After Set Port Feature(PORT_RESET) a hub reports C_PORT_RESET and an
+ * enabled port, but not C_PORT_ENABLE.
+ */
+static void test_xhci_hub_port_reset(void)
+{
+    uint64_t ring, buf;
+    uint32_t port_status;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-hub") || !xhci_test_supported("usb-kbd")) {
+        return;
+    }
+
+    xhci_test_start(&x, "-device usb-hub,port=1,bus=xhci.0 "
+                        "-device usb-kbd,port=1.1,bus=xhci.0");
+    ring = qtest_readq(x.qts, x.input_ctx + 0x48) & ~0xfULL;
+    buf = xhci_alloc_page(&x);
+
+    /* SetPortFeature(PORT_RESET), then GetPortStatus, both on port 1 */
+    xhci_control(&x, &ring, 0x23, 3, 4, 1, 0, 0);
+    xhci_control(&x, &ring, 0xa3, 0, 0, 1, buf, 4);
+
+    port_status = qtest_readl(x.qts, buf);
+    g_assert_true(port_status & (1 << 1));              /* PORT_ENABLE */
+    g_assert_true(port_status & (1 << (16 + 4)));       /* C_PORT_RESET */
+    g_assert_false(port_status & (1 << (16 + 1)));      /* C_PORT_ENABLE */
+
+    xhci_test_end(&x);
+}
+
+/*
  * The endpoint type in the endpoint context is whatever the guest says. Tell
  * the controller that the interrupt endpoint of usb-kbd is isoch. The idle
  * keyboard NAKs, and the TD has to stay pending when first the kick timer and
@@ -544,10 +709,14 @@ int main(int argc, char **argv)
     }
     qtest_add_func("/xhci/pci/address-device/dcbaa-read-error",
                    test_xhci_address_device_dcbaa_read_error);
+    qtest_add_func("/xhci/pci/halted/wakeup", test_xhci_halted_wakeup);
     qtest_add_func("/xhci/pci/isoch/mfindex-32bit",
                    test_xhci_isoch_mfindex_32bit);
     qtest_add_func("/xhci/pci/intr/mfindex-32bit",
                    test_xhci_intr_mfindex_32bit);
+    qtest_add_func("/xhci/pci/configure-endpoint/hub-slot",
+                   test_xhci_configure_hub_slot);
+    qtest_add_func("/xhci/pci/hub/port-reset", test_xhci_hub_port_reset);
     qtest_add_func("/xhci/pci/isoch/ep-type-mismatch",
                    test_xhci_isoch_ep_type_mismatch);
 

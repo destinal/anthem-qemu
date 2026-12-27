@@ -8,6 +8,7 @@
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "qemu/module.h"
+#include "system/runstate.h"
 
 #define TYPE_ACPI_LID "acpi-lid"
 OBJECT_DECLARE_SIMPLE_TYPE(AcpiLidState, ACPI_LID)
@@ -17,6 +18,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(AcpiSleepButtonState, ACPI_SLEEP_BUTTON)
 
 #define LID_NAME "LID0"
 #define SLEEP_BUTTON_NAME "SLPB"
+
+/* the GPE, and S3 as the deepest state it wakes the machine from */
+static void can_wake(Aml *dev, int gpe)
+{
+    Aml *pkg = aml_package(2);
+
+    aml_append(pkg, aml_int(gpe));
+    aml_append(pkg, aml_int(3));
+    aml_append(dev, aml_name_decl("_PRW", pkg));
+}
 
 static void notify_only(Aml *scope, const char *gpe, const char *path)
 {
@@ -74,6 +85,7 @@ static void lid_build_aml(AcpiDevAmlIf *adev, Aml *scope)
     method = aml_method("_LID", 0, AML_NOTSERIALIZED);
     aml_append(method, aml_return(aml_name("OPEN")));
     aml_append(dev, method);
+    can_wake(dev, 0x0a);
     aml_append(scope, dev);
     notify_only(scope, "_E0A", path);
 }
@@ -89,7 +101,10 @@ static void lid_set_open(Object *obj, bool value, Error **errp)
 
     if (value != s->open) {
         s->open = value;
-        acpi_laptop_event(DEVICE(s), ACPI_LID_STATUS);
+        /* closing the lid does not wake a machine that sleeps */
+        if (value || !runstate_check(RUN_STATE_SUSPENDED)) {
+            acpi_laptop_event(DEVICE(s), ACPI_LID_STATUS);
+        }
     }
 }
 
@@ -152,6 +167,7 @@ static void sleep_button_build_aml(AcpiDevAmlIf *adev, Aml *scope)
     aml_append(dev, aml_name_decl("_HID", aml_eisaid("PNP0C0E")));
     aml_append(dev, aml_name_decl("_UID", aml_int(1)));
     aml_append(dev, aml_name_decl("_STA", aml_int(0x0f)));
+    can_wake(dev, 0x0b);
     aml_append(scope, dev);
     notify_only(scope, "_E0B", path);
 }
