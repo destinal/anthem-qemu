@@ -2836,7 +2836,7 @@ static void iwl_set_tx_hold(Object *obj, bool value, Error **errp)
     Iwl9State *s = IWL_9000_BASE(obj);
 
     s->tx_hold = value;
-    if (!value) {
+    if (!value && s->bh) {                      /* (set with -device: there is no queue yet) */
         qemu_bh_schedule(s->bh);
     }
 }

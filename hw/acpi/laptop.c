@@ -22,9 +22,12 @@ char *acpi_laptop_pci_path(PCIDevice *pdev)
 
 char *acpi_laptop_path(ISADevice *dev, const char *name)
 {
-    PCIDevice *bridge = PCI_DEVICE(isa_bus_from_device(dev)->parent_obj.parent);
-    g_autofree char *path = acpi_laptop_pci_path(bridge);
+    g_autofree char *path = NULL;
 
+    if (!qdev_get_parent_bus(DEVICE(dev))) {
+        return g_strdup("");                        /* only created so far: it is nowhere yet */
+    }
+    path = acpi_laptop_pci_path(PCI_DEVICE(isa_bus_from_device(dev)->parent_obj.parent));
     return g_strdup_printf("%s.%s", path, name);
 }
 
