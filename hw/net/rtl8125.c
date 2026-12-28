@@ -32,7 +32,7 @@
  * 0x2200/0x2208 on the 8125CP; nothing is ever delivered there), hardware interrupt moderation (0x0a00..), EEE,
  * wake-on-LAN, ASPM, DASH/OOB, PTP, the MAC/PHY microcode (patches are stored and ignored), TX "no close" mode.
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: GPL-2.0-only
  */
 #include "qemu/osdep.h"
 #include "qemu/log.h"

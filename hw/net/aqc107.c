@@ -50,7 +50,7 @@
  *  - TX interrupt moderation per ring at 0x7c28 + 0x40 n; a 128 KiB BAR0.
  *
  * Copyright (c) 2026 the Anathema contributors
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: GPL-2.0-only
  */
 #include "qemu/osdep.h"
 #include "qemu/log.h"

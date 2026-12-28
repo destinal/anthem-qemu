@@ -9,7 +9,7 @@
  * run. What the drivers expect was read from Linux's ath11k, mhi and qrtr, and OpenBSD's qwx(4); no code was taken
  * from them. The access points are the simulated ones the other Wi-Fi models use (anx_wifi_ap.c).
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: GPL-2.0-only
  */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
