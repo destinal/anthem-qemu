@@ -2711,7 +2711,7 @@ static void iwl_set_tx_hold(Object *obj, bool value, Error **errp)
 
     s->tx_hold = value;
     DBG(s, "tx-hold %s", value ? "on" : "off");
-    if (!value) {
+    if (!value && s->bh) {                      /* (set with -device: there is no queue yet) */
         qemu_bh_schedule(s->bh);
     }
 }

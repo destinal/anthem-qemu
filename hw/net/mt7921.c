@@ -2407,7 +2407,7 @@ static void mt_set_tx_hold(Object *obj, bool value, Error **errp)
     Mt7921State *s = MT7921(obj);
 
     s->tx_hold = value;
-    if (!value) {
+    if (!value && s->bh) {                      /* (set with -device: there is no queue yet) */
         qemu_bh_schedule(s->bh);
     }
 }
