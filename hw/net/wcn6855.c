@@ -1296,7 +1296,8 @@ static void wcn_device_reset(WcnState *s)
     s->cmd_rp = 0;
     s->bdf_bytes = 0;
     g_clear_pointer(&s->bdf, g_checksum_free);
-    s->hung = s->said_msi = false;
+    s->hung = s->hung_from_start;
+    s->said_msi = false;
     memset(s->low, 0, sizeof(s->low));
     memset(s->chan, 0, sizeof(s->chan));
     memset(s->er_init, 0, sizeof(s->er_init));
@@ -1749,6 +1750,11 @@ static void wcn_set_fw_hang(Object *obj, bool value, Error **errp)
 
     DBG(s, "firmware hang asked for");
     s->hung = value;
+    if (!DEVICE(s)->realized) {
+        s->hung_from_start = value;     /* given with -device: nothing is set up yet, and a reset must not end it */
+        return;
+    }
+    s->hung_from_start &= value;
     wcn_kick(s);
 }
 
