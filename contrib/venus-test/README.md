@@ -43,3 +43,9 @@ NVIDIA's driver (seen with 620.85.02) wakes `vkWaitForFences` on such a fence on
 that submits once per frame and waits tops out near 290 frames a second, whatever the GPU could do. `vktest render`
 with `VKTEST_EXPORT_FENCE=1` shows the same cap natively on the host. Making those fences plain (a virglrenderer
 change; QEMU never asks for fence fds) brings the guest to the host's own frame rate.
+
+## Closing
+
+`quit-test.sh OUT ROUNDS QEMU...` starts QEMU with `virtio-vga-gl` and no guest, sends `quit` and reads the exit code.
+On a Radeon (Mesa 26.3.3) a QEMU without "ui/egl: fix render node cleanup order" fails every round: SIGSEGV in
+libgallium, or a hang where freed memory is filled with a pattern. The GBM device went before the EGL display that uses it.
